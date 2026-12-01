@@ -265,8 +265,8 @@ export const canConfirmRxLine = (line: OpdRxLine) => rxMissing(line).length === 
  */
 const ALLERGY_CLASSES: { id: string; label: string; triggers: RegExp; members: RegExp }[] = [
   { id: "penicillin", label: "Penicillins",
-    triggers: /penicillin|amoxy?cillin|ampicillin|amoxiclav|augmentin|clavam|moxclav|cloxacillin|piperacillin|benzathine/,
-    members: /penicillin|amoxy?cillin|ampicillin|amoxiclav|co-?amoxiclav|augmentin|clavam|moxclav|cloxacillin|flucloxacillin|piperacillin|benzathine|piptaz|tazobactam/ },
+    triggers: /penicillin|amox[iy]?cillin|ampicillin|amoxiclav|augmentin|clavam|moxclav|cloxacillin|piperacillin|benzathine/,
+    members: /penicillin|amox[iy]?cillin|ampicillin|amoxiclav|co-?amoxiclav|augmentin|clavam|moxclav|cloxacillin|flucloxacillin|piperacillin|benzathine|piptaz|tazobactam/ },
   { id: "cephalosporin", label: "Cephalosporins",
     triggers: /cephalosporin|\bcef|\bceph|monocef|taxim|zifi/,
     members: /\bcef|\bceph|monocef|taxim|zifi/ },
@@ -338,7 +338,13 @@ export function printBlockers(v: OpdVisit): string[] {
 }
 
 /** Must be empty before the visit can be signed. */
-export const signBlockers = (v: OpdVisit): string[] => rxSafetyBlockers(v);
+export const signBlockers = (v: OpdVisit): string[] => {
+  const out = rxSafetyBlockers(v);
+  const n = (v.mergeConflicts || []).length;
+  // Residual R6 (1 Dec 2026): never sign a record holding two unresolved versions of the same field.
+  if (n) out.push(`${n} edit${n === 1 ? "" : "s"} conflict with a version saved on another device — choose which to keep.`);
+  return out;
+};
 
 /** Signing is allowed with these (shown as warnings, not blockers). */
 export function signWarnings(v: OpdVisit): string[] {

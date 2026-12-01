@@ -11,7 +11,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import { sanitizeForFirestore } from "../utils/firestoreSanitizer";
-import { threeWayMerge } from "../utils/docMerge";
+import { planMergedWrite } from "../utils/mergedWrite";
 import type { OpdClinic, OpdPatient, OpdSpecialty, OpdVisit, OpdVisitType } from "./opdTypes";
 import {
   carryForwardVisit, clinicCodeFor, formatFollowUpCode, generateFollowUpCode, localDateKey, newId, newVisit,
@@ -154,44 +154,46 @@ export async function startFollowUpVisit(args: {
 export interface SaveResult<T> { saved: T; conflicts: string[] }
 
 /**
- * Concurrency-safe visit save (Audit P0-03, 1 Dec 2026). In one transaction: read what is saved now; if
- * another device saved since `base`, merge field by field (threeWayMerge). A field both devices changed keeps
- * the already-saved value and is listed in `conflicts` so the doctor is told. Never a silent overwrite.
+ * Concurrency-safe visit save (Audit P0-03; residual R5–R7, 1 Dec 2026). In one transaction: read what is saved
+ * now; if another device saved since `base`, merge (item-by-item for lists). A field both devices changed:
+ *   - normal saves keep the saved value AND a `mergeConflicts` record with both versions (doctor decides later;
+ *     signing is refused until then);
+ *   - `abortOnConflict` (OPD preview Apply) writes NOTHING and throws MergeConflictError instead.
  */
-async function writeVisitMerged(base: OpdVisit | null, local: OpdVisit, finalize?: (v: OpdVisit) => OpdVisit): Promise<SaveResult<OpdVisit>> {
+export const VISIT_MERGE_IGNORE = new Set(["updatedAt", "rev", "ccPreview", "openFlagCount", "unconfirmedRxCount"]);
+
+async function writeVisitMerged(
+  base: OpdVisit | null, local: OpdVisit, opts: { finalize?: (v: OpdVisit) => OpdVisit; abortOnConflict?: boolean } = {},
+): Promise<SaveResult<OpdVisit>> {
   const uid = uidOrThrow();
   const ref = doc(visitsCol(uid), local.id);
   return runTransaction(db, async (tx) => {
     const snap = await tx.get(ref);
     const remote = snap.exists() ? (snap.data() as OpdVisit) : null;
-    if (remote && remote.status === "signed") throw new Error("This visit was signed on another device and can no longer be edited.");
-    let merged: OpdVisit = local;
-    let conflicts: string[] = [];
-    if (remote && base && ((remote as any).rev || 0) !== ((base as any).rev || 0)) {
-      const m = threeWayMerge<OpdVisit>(base, local, remote, new Set(["updatedAt", "rev", "ccPreview", "openFlagCount", "unconfirmedRxCount"]));
-      merged = m.merged;
-      conflicts = m.conflicts;
-    }
-    let next = refreshBadges({ ...merged, updatedAt: new Date().toISOString() });
-    if (finalize) next = refreshBadges(finalize(next));
-    (next as any).rev = (((remote as any)?.rev) || 0) + 1;
-    tx.set(ref, sanitizeForFirestore(next));
-    return { saved: next, conflicts };
+    const plan = planMergedWrite<OpdVisit>({
+      base, local, remote, ignore: VISIT_MERGE_IGNORE,
+      signedMessage: "This visit was signed on another device and can no longer be edited.",
+      abortOnConflict: opts.abortOnConflict, post: refreshBadges, finalize: opts.finalize,
+    });
+    tx.set(ref, sanitizeForFirestore(plan.next));
+    return { saved: plan.next, conflicts: plan.conflicts };
   });
 }
 
-export async function saveVisit(base: OpdVisit | null, v: OpdVisit): Promise<SaveResult<OpdVisit>> {
+export async function saveVisit(base: OpdVisit | null, v: OpdVisit, opts: { abortOnConflict?: boolean } = {}): Promise<SaveResult<OpdVisit>> {
   if (v.status === "signed") throw new Error("This visit is signed and can no longer be edited.");
-  return writeVisitMerged(base, v);
+  return writeVisitMerged(base, v, { abortOnConflict: opts.abortOnConflict });
 }
 
 /** Signs only if the prescription safety checks pass on the MERGED version (Audit P0-04). */
 export async function signVisit(base: OpdVisit | null, v: OpdVisit): Promise<SaveResult<OpdVisit>> {
-  return writeVisitMerged(base, v, (n) => {
-    const blocked = signBlockers(n);
-    if (blocked.length) throw new Error(`Finish the prescription before signing: ${blocked.join(" ")}`);
-    const now = new Date().toISOString();
-    return { ...n, status: "signed" as const, signedAt: now, updatedAt: now };
+  return writeVisitMerged(base, v, {
+    finalize: (n) => {
+      const blocked = signBlockers(n);
+      if (blocked.length) throw new Error(`Resolve before signing: ${blocked.join(" ")}`);
+      const now = new Date().toISOString();
+      return { ...n, status: "signed" as const, signedAt: now, updatedAt: now };
+    },
   });
 }
 

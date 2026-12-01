@@ -111,15 +111,19 @@ export function isCaseEligibleFor24hArchive(c: ClinicalCase, now = new Date()): 
 }
 
 /**
- * A patient who is still in the department: not archived/discharged/transferred/finalized and
- * with no disposition set. Single source of truth for "who is on the floor right now".
+ * A patient who is still in the department: not archived/discharged/transferred and with no disposition set.
+ * Single source of truth for "who is on the floor right now" (census, handover, bed occupancy).
+ *
+ * Residual R1 (1 Dec 2026): a FINALIZED discharge summary is a DOCUMENT state, not a patient movement. A summary
+ * can be finalised while the patient is still physically in the ER (awaiting transport, pharmacy, a relative…),
+ * so it is NOT a reason on its own to drop the patient from the census, handover or bed occupancy. The patient
+ * leaves only through status (Discharged / Transferred / Completed / Archived), archive, or a recorded disposition.
  */
 export function isCaseOperationallyActive(c: ClinicalCase): boolean {
   if (!c || !c.id) return false;
   if (c.archivedAt || (c as any).isArchived) return false;
   if (c.status === "Discharged" || (c.status as string) === "Transferred" || (c.status as string) === "Completed" || (c.status as string) === "Archived") return false;
   if (c.status !== "Active" && c.status !== "Triage") return false;
-  if (c.dischargeInfo?.summaryStatus === "FINALIZED") return false;
   const dispType = c.dispositionDetails?.dispositionType;
   if (dispType && ["Discharge", "Admit", "Refer", "LAMA", "Absconded", "Death"].includes(dispType)) return false;
   return true;

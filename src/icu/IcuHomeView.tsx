@@ -4,7 +4,8 @@ import { HeartPulse, Plus, BedDouble, AlertTriangle, X, Stethoscope } from "luci
 import type { UserProfile, WorkArea } from "../types";
 import ModeSwitcher from "../components/shared/ModeSwitcher";
 import { ICU_SOURCES, ICU_UNIT_TYPES, type IcuAdmission, type IcuAdmissionSource, type IcuUnit, type IcuUnitType } from "./icuTypes";
-import { admitPatient, createUnit, subscribeActiveAdmissions, subscribeUnits } from "./icuStore";
+import { admitPatient, createUnit, migrateBedLocks, subscribeActiveAdmissions, subscribeUnits } from "./icuStore";
+import { findDuplicateOccupancy } from "./icuBedLocks";
 import { icuDayNumber } from "./icuLogic";
 import { DischargePasteRow } from "../components/dischargepasterow";
 import { guardPro } from "../lib/entitlements";
@@ -60,6 +61,15 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
     }
     return () => { u1(); u2(); };
   }, []);
+
+  // Residual R3: give admissions made before bed locks existed their lock (idempotent; once per opening).
+  const migrated = React.useRef(false);
+  useEffect(() => {
+    if (migrated.current) return;
+    migrated.current = true;
+    migrateBedLocks().catch((e) => console.warn("[ICU] bed lock migration skipped", e));
+  }, []);
+  const duplicateBeds = useMemo(() => findDuplicateOccupancy(admissions), [admissions]);
 
   useEffect(() => {
     if (units && units.length && (!unitId || !units.some((u) => u.id === unitId))) setUnitId(units[0].id);
@@ -134,6 +144,19 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
             onPrepare={onPrepareDischargeFromText}
             onMoreOptions={() => onOpenDischargeIntake?.()}
           />
+        </div>
+      )}
+
+      {duplicateBeds.length > 0 && (
+        <div className="rounded-2xl border-2 border-rose-400 dark:border-rose-700 bg-rose-50 dark:bg-rose-950/30 p-3 space-y-1" role="alert">
+          <p className="text-sm font-bold text-rose-900 dark:text-rose-100 flex items-center gap-1.5">
+            <AlertTriangle className="w-4 h-4" aria-hidden="true" /> Two patients recorded in one bed
+          </p>
+          {duplicateBeds.map((d) => (
+            <p key={d.key} className="text-xs text-rose-900 dark:text-rose-200">
+              {d.unitName} Bed {d.bed}: {d.admissions.map((a) => a.patientLabel).join(", ")} — open one and use Move bed or Shift out. Nobody was moved automatically.
+            </p>
+          ))}
         </div>
       )}
 

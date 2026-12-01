@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { describeConflicts, threeWayMerge } from "../utils/docMerge";
+import { describeConflicts, resolveConflictRecord } from "../utils/docMerge";
+import MergeConflictsCard from "../components/shared/MergeConflictsCard";
+import { concurrentFromError, planPreviewApply, resolveConcurrentDraft, type ConcurrentState } from "./opdApplyPlan";
 import {
   ArrowLeft, AlertTriangle, Check, ClipboardCopy, Copy, FileSignature, Keyboard, MessageSquare, Plus, Printer,
   ShieldAlert, Trash2, TrendingUp, X,
@@ -16,7 +18,7 @@ import { OPD_SPECIALTIES } from "./opdTypes";
 import {
   EXAM_SYSTEMS, OPD_NORMAL_PHRASES, ATTESTABLE_SYSTEMS, allergyClassLabel, allergyHits, buildOpdEmrSections,
   buildOpdNoteText, canConfirmRxLine, clean, computeReviewDate, formatFollowUpCode, formatObservation, isPaediatric, newId,
-  printBlockers, refreshBadges, rxMissing, sanitizeExtraction, signBlockers, signWarnings, visitGapSummary,
+  printBlockers, refreshBadges, rxMissing, rxSafetyBlockers, sanitizeExtraction, signBlockers, signWarnings, visitGapSummary,
 } from "./opdLogic";
 import { CHRONIC_ITEMS, MEDICINE_BLOCK_ID, SCREEN_ITEMS, activeBlockFor, plannedBlockFor } from "./opdSpecialty";
 import { markPrinted, saveVisit, signVisit, subscribePatientVisits } from "./opdStore";
@@ -79,6 +81,9 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
         const mine = list.find((x) => x.id === visit.id);
         // Adopt the saved version only if it is newer; it then becomes the merge base (Audit P0-03).
         if (mine) setVisit((cur) => {
+          // Residual R6: local edits not yet confirmed saved are never replaced by the remote copy. The base
+          // stays put, so the next save merges both devices' changes (conflicts kept as records).
+          if (unsavedRef.current && mine.status !== "signed") return cur;
           if (mine.updatedAt > cur.updatedAt) { baseRef.current = mine; return mine; }
           return cur;
         });
@@ -102,20 +107,26 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
   // another device saved meanwhile. baseRef = the version this screen last loaded or saved.
   const baseRef = useRef<OpdVisit | null>(initialVisit);
   const saveChain = useRef<Promise<unknown>>(Promise.resolve());
+  const unsavedRef = useRef(false);
+  const [unsaved, setUnsaved] = useState(false);
   const reportConflicts = (conflicts: string[], saved: OpdVisit) => {
     if (!conflicts.length) return;
     setVisit(saved);
-    notify("Changed on another device", `Kept the version already saved for: ${describeConflicts(conflicts)}. Please check and re-enter your change if needed.`, "warning");
+    notify("Changed on another device", `Both versions of ${describeConflicts(conflicts)} are kept — choose which to keep (top of the note).`, "warning");
   };
   const persist = async (next: OpdVisit) => {
     if (next.status === "signed") return;
     setVisit(next);
+    unsavedRef.current = true;
     saveChain.current = saveChain.current.then(async () => {
       try {
         const r = await saveVisit(baseRef.current, next);
         baseRef.current = r.saved;
+        unsavedRef.current = false;
+        setUnsaved(false);
         reportConflicts(r.conflicts, r.saved);
       } catch (e: any) {
+        setUnsaved(true); // edits stay on screen and are saved with the next change or Retry
         notify("Not saved", e?.message || "Check your connection and try again.", "warning");
       }
     });
@@ -130,16 +141,21 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     void persist(refreshBadges(next));
   };
 
-  /** Save exactly this version (no optimistic UI). Resolves true only after Firestore confirmed the write. */
-  const saveExact = async (base: OpdVisit | null, next: OpdVisit): Promise<{ ok: boolean; saved?: OpdVisit; conflicts?: string[]; error?: string }> => {
-    let out: { ok: boolean; saved?: OpdVisit; conflicts?: string[]; error?: string } = { ok: false };
+  /**
+   * Save exactly this version (no optimistic UI), ALL OR NOTHING: if the save finds a conflict with another
+   * device it writes nothing and returns the conflict (Residual R7). Resolves ok only after Firestore confirmed.
+   */
+  type ExactResult = { ok: boolean; saved?: OpdVisit; error?: string; concurrent?: ConcurrentState };
+  const saveExact = async (base: OpdVisit | null, next: OpdVisit): Promise<ExactResult> => {
+    let out: ExactResult = { ok: false };
     saveChain.current = saveChain.current.then(async () => {
       try {
-        const r = await saveVisit(base, next);
+        const r = await saveVisit(base, next, { abortOnConflict: true });
         baseRef.current = r.saved;
-        out = { ok: true, saved: r.saved, conflicts: r.conflicts };
+        out = { ok: true, saved: r.saved };
       } catch (e: any) {
-        out = { ok: false, error: e?.message || "Check your connection and try again." };
+        const c = concurrentFromError(e);
+        out = c ? { ok: false, concurrent: c } : { ok: false, error: e?.message || "Check your connection and try again." };
       }
     });
     await saveChain.current;
@@ -204,9 +220,10 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
   const resolveConcurrent = (use: "mine" | "theirs") => {
     const cur = reviewRef.current;
     if (!cur?.concurrent) return;
-    let draft = cur.concurrent.merged;
-    if (use === "mine") for (const p of cur.concurrent.paths) draft = setPath(draft, p, getPath(cur.draft, p));
-    setReviewBoth({ ...cur, base: cur.concurrent.remote, draft: refreshBadges(draft), concurrent: null });
+    // The other device's version becomes the new base; each conflicting field takes the doctor's choice.
+    const remote = cur.concurrent.remote;
+    if (!baseRef.current || ((remote as any).rev || 0) > ((baseRef.current as any).rev || 0)) baseRef.current = remote;
+    setReviewBoth({ ...cur, base: cur.concurrent.remote, draft: resolveConcurrentDraft(cur.concurrent, use), concurrent: null });
   };
 
   const discardReview = () => {
@@ -221,41 +238,26 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     await new Promise((r) => setTimeout(r, 0));
     const cur = reviewRef.current;
     if (!cur || cur.saving) return false;
-    if (cur.conflicts.length) { setReviewBoth({ ...cur, saveError: "Decide the highlighted conflicts first." }); return false; }
-    if (cur.concurrent) { setReviewBoth({ ...cur, saveError: "This visit changed on another device — choose which version to keep first." }); return false; }
-    const latest = baseRef.current;
-    if (visit.status === "signed" || latest?.status === "signed") {
-      setReviewBoth({ ...cur, saveError: "This visit is signed and can no longer be changed. Your preview was not saved." });
+    const plan = planPreviewApply({
+      base: cur.base, draft: cur.draft,
+      latest: visit.status === "signed" && baseRef.current?.status !== "signed" ? visit : baseRef.current,
+      openPreviewConflicts: cur.conflicts.length, openConcurrent: !!cur.concurrent,
+    });
+    if (plan.kind === "blocked") { setReviewBoth({ ...cur, saveError: plan.error }); return false; }
+    if (plan.kind === "concurrent") { setReviewBoth({ ...cur, concurrent: plan.concurrent, saveError: null }); return false; }
+    setReviewBoth({ ...cur, draft: plan.draft, saving: true, saveError: null });
+    const r = await saveExact(plan.base, plan.draft);
+    const now = reviewRef.current || cur;
+    if (r.concurrent) {
+      // Another device saved during the save itself. NOTHING was written; the doctor chooses, then applies again.
+      setReviewBoth({ ...now, draft: plan.draft, saving: false, saveError: null, concurrent: r.concurrent });
       return false;
     }
-    // Another device saved while the preview was open: merge, and stop for a decision if the same field changed.
-    let draft = cur.draft;
-    if (latest && latest !== cur.base && ((latest as any).rev || 0) !== ((cur.base as any).rev || 0)) {
-      const m = threeWayMerge<OpdVisit>(cur.base, cur.draft, latest, MERGE_IGNORE);
-      if (m.conflicts.length) {
-        setReviewBoth({ ...cur, concurrent: { remote: latest, merged: m.merged, paths: m.conflicts }, saveError: null });
-        return false;
-      }
-      draft = refreshBadges(m.merged);
-    }
-    setReviewBoth({ ...cur, draft, saving: true, saveError: null });
-    const r = await saveExact(latest || cur.base, draft);
-    const now = reviewRef.current;
     if (!r.ok || !r.saved) {
-      if (now) setReviewBoth({ ...now, saving: false, saveError: `Not saved: ${r.error}. Your preview is kept — try again.` });
+      setReviewBoth({ ...now, saving: false, saveError: `Not saved: ${r.error}. Your preview is kept — try again.` });
       return false;
     }
     setVisit(r.saved);
-    if (r.conflicts && r.conflicts.length) {
-      // Lost a race inside the save itself: the other device's values were kept for these fields.
-      // Keep the preview open with the doctor's values so nothing is lost; they choose and apply again.
-      setReviewBoth({
-        ...(now || cur), base: r.saved, saving: false, saveError: null,
-        concurrent: { remote: r.saved, merged: r.saved, paths: r.conflicts },
-      });
-      notify("Changed on another device", `Saved, but kept the other device's version of: ${describeConflicts(r.conflicts)}. Choose in the preview.`, "warning");
-      return false;
-    }
     setReviewBoth(null);
     notify("Saved to note", "Check the Rx tab — every line needs your tick before printing or signing.", "success");
     return true;
@@ -265,8 +267,9 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     // Audit P0-04: prescription safety must be complete BEFORE signing (a signed visit is read-only).
     const blocked = signBlockers(visit);
     if (blocked.length) {
-      notify("Finish the prescription before signing", blocked.join(" "), "warning");
-      setTab("rx");
+      const conflictsOnly = rxSafetyBlockers(visit).length === 0;
+      notify(conflictsOnly ? "Choose between the two versions first" : "Finish the prescription before signing", blocked.join(" "), "warning");
+      if (!conflictsOnly) setTab("rx");
       return;
     }
     const w = signWarnings(visit);
@@ -350,6 +353,16 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
       </div>
 
       <div className="px-4 pt-3 space-y-4">
+        {unsaved && !readOnly && (
+          <div className="rounded-2xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 p-3 flex items-center gap-2" role="alert">
+            <p className="flex-1 text-xs font-semibold text-amber-900 dark:text-amber-100">Your latest changes are not saved yet. They are kept on this screen.</p>
+            <button type="button" onClick={() => void persist(visit)} className="min-h-[40px] px-3 rounded-xl bg-amber-600 text-white text-xs font-semibold">Retry save</button>
+          </div>
+        )}
+        {(visit.mergeConflicts || []).length > 0 && (
+          <MergeConflictsCard records={visit.mergeConflicts || []} readOnly={readOnly}
+            onResolve={(id, keep) => update((v) => { Object.assign(v, resolveConflictRecord(v, id, keep)); })} />
+        )}
         {gaps.openFlags > 0 && <FlagsCard visit={visit} readOnly={readOnly} update={update} />}
         {tab === "note" && <NoteTab visit={visit} readOnly={readOnly} update={update} />}
         {tab === "specialty" && <SpecialtyTab visit={visit} readOnly={readOnly} update={update} />}
@@ -398,7 +411,7 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
 
       {review && !entry && (
         <OpdScribePreview draft={review.draft} lastExtraction={review.lastExt} spoken={review.spoken}
-          dictationConflicts={review.conflicts} concurrent={review.concurrent ? { paths: review.concurrent.paths } as ConcurrentChange : null}
+          dictationConflicts={review.conflicts} concurrent={review.concurrent ? { paths: review.concurrent.details.map((d) => d.path) } as ConcurrentChange : null}
           editedCount={review.edited.size} saving={review.saving} saveError={review.saveError}
           onEdit={editReviewField} onResolveConflict={resolveReviewConflict} onResolveConcurrent={resolveConcurrent}
           onApply={applyReview} onDiscard={discardReview}
@@ -997,19 +1010,7 @@ interface ReviewState {
   spoken: string[];
   lastExt: OpdExtraction;
   conflicts: PreviewConflict[];
-  concurrent: { remote: OpdVisit; merged: OpdVisit; paths: string[] } | null;
+  concurrent: ConcurrentState | null;
   saving: boolean;
   saveError: string | null;
-}
-const MERGE_IGNORE = new Set(["updatedAt", "rev", "ccPreview", "openFlagCount", "unconfirmedRxCount"]);
-function getPath(obj: any, path: string): any {
-  return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
-}
-function setPath<T>(obj: T, path: string, value: any): T {
-  const out: any = JSON.parse(JSON.stringify(obj));
-  const keys = path.split(".");
-  let o = out;
-  for (let i = 0; i < keys.length - 1; i++) { if (o[keys[i]] == null || typeof o[keys[i]] !== "object") o[keys[i]] = {}; o = o[keys[i]]; }
-  if (value === undefined) delete o[keys[keys.length - 1]]; else o[keys[keys.length - 1]] = value;
-  return out;
 }

@@ -7,7 +7,10 @@
 import {
   collection, doc, onSnapshot, orderBy, query, setDoc, updateDoc, where, getDocs, limit, runTransaction,
 } from "firebase/firestore";
-import { threeWayMerge } from "../utils/docMerge";
+import { planMergedWrite } from "../utils/mergedWrite";
+import {
+  assertAdmissionUnchanged, bedIsHeld, closeOpenStays, desiredLock, lockAfterLeaving, planBedLockMigration, sameLock, type BedLock,
+} from "./icuBedLocks";
 import { auth, db } from "../firebase";
 import { sanitizeForFirestore } from "../utils/firestoreSanitizer";
 import type { IcuAdmission, IcuAdmissionSource, IcuNote, IcuOutcome, IcuUnit, IcuUnitType } from "./icuTypes";
@@ -30,18 +33,27 @@ const notesCol = (uid: string, admId: string) => collection(db, "users", uid, "i
  * put two patients in the same bed. The client-side occupied check stays as a first, friendly check.
  */
 const bedsCol = (uid: string) => collection(db, "users", uid, "icuBeds");
-export const bedKey = (unitId: string, bed: string) => `${unitId}__${bed}`;
+export { bedKey } from "./icuBedLocks";
+import { bedKey } from "./icuBedLocks";
 
-/** Lock is held only if it points to an admission that is still active in that same bed. */
+/** Lock is held if it points to another admission still active in that bed, or records duplicate occupancy. */
 async function bedHeldByOther(tx: any, uid: string, unitId: string, bed: string, selfAdmId: string | null): Promise<boolean> {
   const lockSnap = await tx.get(doc(bedsCol(uid), bedKey(unitId, bed)));
   if (!lockSnap.exists()) return false;
-  const holder = (lockSnap.data() as any)?.admissionId as string | undefined;
-  if (!holder || holder === selfAdmId) return false;
-  const holderSnap = await tx.get(doc(admCol(uid), holder));
-  if (!holderSnap.exists()) return false;
-  const h = holderSnap.data() as IcuAdmission;
-  return h.status === "active" && h.unitId === unitId && h.bed === bed;
+  const lock = lockSnap.data() as BedLock;
+  let holder: IcuAdmission | null = null;
+  if (lock.admissionId && lock.admissionId !== selfAdmId && !(lock.duplicateIds && lock.duplicateIds.length > 1)) {
+    const holderSnap = await tx.get(doc(admCol(uid), lock.admissionId));
+    holder = holderSnap.exists() ? (holderSnap.data() as IcuAdmission) : null;
+  }
+  return bedIsHeld(lock, holder, unitId, bed, selfAdmId);
+}
+
+/** Write what should happen to a bed's lock when `admId` leaves it (reads already done). */
+function releaseLock(tx: any, uid: string, lockRef: any, lock: BedLock | null, admId: string) {
+  const r = lockAfterLeaving(lock, admId);
+  if (r.action === "delete") tx.delete(lockRef);
+  else if (r.action === "set") tx.set(lockRef, sanitizeForFirestore(r.lock));
 }
 
 // ── Units ─────────────────────────────────────────────────────
@@ -125,32 +137,76 @@ export async function moveBed(adm: IcuAdmission, unit: IcuUnit, bed: string, occ
   if (adm.unitId === unit.id && adm.bed === bed) return;
   if (occupiedBeds.has(`${unit.id}|${bed}`)) throw new Error(`${unit.name} Bed ${bed} is occupied.`);
   const now = new Date().toISOString();
-  const stays = adm.stays.map((s) => (s.outAt ? s : { ...s, outAt: now }));
-  stays.push({ unitId: unit.id, unitName: unit.name, bed, inAt: now, outAt: null });
   await runTransaction(db, async (tx) => {
+    // Residual R4: act only on the admission as it is saved NOW (not the copy on screen).
+    const admRef = doc(admCol(uid), adm.id);
+    const curSnap = await tx.get(admRef);
+    const cur = assertAdmissionUnchanged(curSnap.exists() ? (curSnap.data() as IcuAdmission) : null, adm);
     if (await bedHeldByOther(tx, uid, unit.id, bed, adm.id)) {
       throw new Error(`${unit.name} Bed ${bed} was just taken on another device. Pick another bed.`);
     }
-    const oldLockRef = doc(bedsCol(uid), bedKey(adm.unitId, adm.bed));
-    const oldLock = await tx.get(oldLockRef);
+    const oldLockRef = doc(bedsCol(uid), bedKey(cur.unitId, cur.bed));
+    const oldLockSnap = await tx.get(oldLockRef);
+    const stays = closeOpenStays(cur, now);
+    stays.push({ unitId: unit.id, unitName: unit.name, bed, inAt: now, outAt: null });
     tx.set(doc(bedsCol(uid), bedKey(unit.id, bed)), { admissionId: adm.id, unitId: unit.id, bed, since: now });
-    if (oldLock.exists() && (oldLock.data() as any)?.admissionId === adm.id) tx.delete(oldLockRef);
-    tx.update(doc(admCol(uid), adm.id), sanitizeForFirestore({
-      unitId: unit.id, unitName: unit.name, unitType: unit.type, bed, stays, updatedAt: now,
-    }));
+    releaseLock(tx, uid, oldLockRef, oldLockSnap.exists() ? (oldLockSnap.data() as BedLock) : null, adm.id);
+    tx.update(admRef, sanitizeForFirestore({ unitId: unit.id, unitName: unit.name, unitType: unit.type, bed, stays, updatedAt: now }));
   });
 }
 
 export async function closeAdmission(adm: IcuAdmission, outcome: IcuOutcome): Promise<void> {
   const uid = uidOrThrow();
   const now = new Date().toISOString();
-  const stays = adm.stays.map((s) => (s.outAt ? s : { ...s, outAt: now }));
   await runTransaction(db, async (tx) => {
-    const lockRef = doc(bedsCol(uid), bedKey(adm.unitId, adm.bed));
-    const lock = await tx.get(lockRef);
-    tx.update(doc(admCol(uid), adm.id), { status: "closed", outcome, outcomeAt: now, stays, updatedAt: now });
-    if (lock.exists() && (lock.data() as any)?.admissionId === adm.id) tx.delete(lockRef); // bed released
+    // Residual R4: re-read and validate the admission inside the transaction.
+    const admRef = doc(admCol(uid), adm.id);
+    const curSnap = await tx.get(admRef);
+    const cur = assertAdmissionUnchanged(curSnap.exists() ? (curSnap.data() as IcuAdmission) : null, adm);
+    const lockRef = doc(bedsCol(uid), bedKey(cur.unitId, cur.bed));
+    const lockSnap = await tx.get(lockRef);
+    tx.update(admRef, { status: "closed", outcome, outcomeAt: now, stays: closeOpenStays(cur, now), updatedAt: now });
+    releaseLock(tx, uid, lockRef, lockSnap.exists() ? (lockSnap.data() as BedLock) : null, adm.id); // bed released
   });
+}
+
+/**
+ * Residual R3: create bed locks for admissions made before locks existed. Safe to run any number of times:
+ * each bed is re-checked inside its own transaction against what is saved now, and nothing is written when the
+ * lock is already right. Beds with more than one active patient get a lock listing all of them (nobody is moved);
+ * the ICU home shows them for the doctor to sort out.
+ */
+export async function migrateBedLocks(): Promise<{ written: number; duplicateBeds: number }> {
+  const uid = uidOrThrow();
+  const [admSnap, lockSnap] = await Promise.all([
+    getDocs(query(admCol(uid), where("status", "==", "active"))),
+    getDocs(bedsCol(uid)),
+  ]);
+  const active = admSnap.docs.map((d) => d.data() as IcuAdmission);
+  const locks = lockSnap.docs.map((d) => d.data() as BedLock);
+  const plan = planBedLockMigration(active, locks, new Date().toISOString());
+  let written = 0;
+  let duplicateBeds = 0;
+  for (const item of plan) {
+    const did = await runTransaction(db, async (tx) => {
+      const lockRef = doc(bedsCol(uid), bedKey(item.unitId, item.bed));
+      const ls = await tx.get(lockRef);
+      const existing = ls.exists() ? (ls.data() as BedLock) : null;
+      const ids = new Set([...item.admissionIds, ...(existing ? [existing.admissionId, ...(existing.duplicateIds || [])] : [])]);
+      const fresh: IcuAdmission[] = [];
+      for (const id of ids) {
+        const s = await tx.get(doc(admCol(uid), id));
+        if (s.exists()) fresh.push(s.data() as IcuAdmission);
+      }
+      const want = desiredLock(item.unitId, item.bed, fresh, existing, new Date().toISOString());
+      if (sameLock(want, existing)) return { wrote: false, dup: !!want?.duplicateIds };
+      if (want) tx.set(lockRef, sanitizeForFirestore(want)); else tx.delete(lockRef);
+      return { wrote: true, dup: !!want?.duplicateIds };
+    });
+    if (did.wrote) written++;
+    if (did.dup) duplicateBeds++;
+  }
+  return { written, duplicateBeds };
 }
 
 // ── Notes ─────────────────────────────────────────────────────
@@ -191,26 +247,23 @@ export interface SaveResult<T> { saved: T; conflicts: string[] }
  * a field both devices changed keeps the already-saved value and is returned in `conflicts`.
  * `base` = the version this device last loaded/saved (null for a note this device just created).
  */
+export const NOTE_MERGE_IGNORE = new Set(["updatedAt", "rev"]);
+
 async function writeNoteMerged(base: IcuNote | null, local: IcuNote, finalize?: (n: IcuNote) => IcuNote): Promise<SaveResult<IcuNote>> {
   const uid = uidOrThrow();
   const ref = doc(notesCol(uid, local.admissionId), local.id);
   const result = await runTransaction(db, async (tx) => {
     const snap = await tx.get(ref);
     const remote = snap.exists() ? (snap.data() as IcuNote) : null;
-    if (remote && remote.status === "signed") throw new Error("This note was signed on another device and can no longer be edited.");
-    let merged: IcuNote = local;
-    let conflicts: string[] = [];
-    if (remote && base && ((remote as any).rev || 0) !== ((base as any).rev || 0)) {
-      const m = threeWayMerge<IcuNote>(base, local, remote);
-      merged = m.merged;
-      conflicts = m.conflicts;
-    }
-    const now = new Date().toISOString();
-    let next: IcuNote = { ...merged, updatedAt: now };
-    if (finalize) next = finalize(next);
-    (next as any).rev = (((remote as any)?.rev) || 0) + 1;
-    tx.set(ref, sanitizeForFirestore(next));
-    return { saved: next, conflicts };
+    // Residual R5/R6: lists merge item by item; a real conflict keeps BOTH versions on the note
+    // (mergeConflicts) until the doctor chooses, and a note with open conflicts cannot be signed.
+    const plan = planMergedWrite<IcuNote>({
+      base, local, remote, ignore: NOTE_MERGE_IGNORE,
+      signedMessage: "This note was signed on another device and can no longer be edited.",
+      finalize,
+    });
+    tx.set(ref, sanitizeForFirestore(plan.next));
+    return { saved: plan.next, conflicts: plan.conflicts };
   });
   await refreshCensus(local.admissionId, result.saved);
   return result;

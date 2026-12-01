@@ -516,7 +516,8 @@ service cloud.firestore {
             && request.resource.data.admissionId == admissionId
             && request.resource.data.authorUid == resource.data.authorUid
             && (
-              (resource.data.status == 'draft' && request.resource.data.status in ['draft','signed'])
+              (resource.data.status == 'draft' && request.resource.data.status in ['draft','signed']
+                && (request.resource.data.status == 'draft' || !('mergeConflicts' in request.resource.data) || request.resource.data.mergeConflicts.size() == 0))
               || (resource.data.status == 'signed'
                   && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['tasks','updatedAt']))
             );
@@ -530,7 +531,8 @@ service cloud.firestore {
       match /icuBeds/{bedId} {
         allow read, delete: if isLoggedIn() && isOwner(userId);
         allow create, update: if isLoggedIn() && isOwner(userId)
-          && request.resource.data.keys().hasOnly(['admissionId', 'unitId', 'bed', 'since'])
+          && request.resource.data.keys().hasOnly(['admissionId', 'unitId', 'bed', 'since', 'duplicateIds'])
+          && (!('duplicateIds' in request.resource.data) || (request.resource.data.duplicateIds is list && request.resource.data.duplicateIds.size() >= 2 && request.resource.data.duplicateIds.size() <= 20))
           && request.resource.data.admissionId is string && request.resource.data.admissionId.size() > 0
           && request.resource.data.unitId is string && request.resource.data.bed is string
           && bedId == request.resource.data.unitId + '__' + request.resource.data.bed
@@ -575,7 +577,9 @@ service cloud.firestore {
           && request.resource.data.patientId == resource.data.patientId
           && !request.resource.data.keys().hasAny(['name','patientName','patientLabel','uhid','phone','mobile','address'])
           && (
-            (resource.data.status == 'draft' && request.resource.data.status in ['draft','signed'])
+            (resource.data.status == 'draft' && request.resource.data.status in ['draft','signed']
+              // never sign while two versions of an edit are still waiting for the doctor's choice
+              && (request.resource.data.status == 'draft' || !('mergeConflicts' in request.resource.data) || request.resource.data.mergeConflicts.size() == 0))
             || (resource.data.status == 'signed'
                 && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['printedAt','updatedAt']))
           );

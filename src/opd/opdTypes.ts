@@ -16,6 +16,8 @@
  * including drug dose, frequency, duration, route and food timing.
  */
 
+import type { MergeConflictRecord } from "../utils/docMerge";
+
 export type OpdSpecialty =
   | "GEN_MED" | "PAEDS" | "OBG"
   | "GEN_SURG" | "ORTHO" | "UROLOGY" | "NEUROSURGERY" | "CTVS_VASCULAR" | "PLASTICS" | "SURG_ONC"
@@ -230,6 +232,8 @@ export interface OpdVisit {
   flags: OpdFlag[];
   /** Section wording the doctor edited in the Preview tab (key = EMR section key). */
   emrEdits?: Record<string, string>;
+  /** Edits that conflicted with a version saved on another device; both values kept until the doctor decides. Blocks signing. */
+  mergeConflicts?: MergeConflictRecord[];
   printedAt: string | null;
   // list badges
   ccPreview: string | null;

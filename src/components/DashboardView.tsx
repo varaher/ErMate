@@ -22,7 +22,7 @@ import DischargeSummariesPanel from "./DischargeSummariesPanel";
 import DrugDilutionsView from "./DrugDilutionsView";
 import { guardPro } from "../lib/entitlements";
 import { getCasePendingStatus } from "../utils/caseHelper";
-import { getCaseCreationTimestamp, isCaseEligibleFor24hArchive } from "../utils/caseLifecycle";
+import { getCaseCreationTimestamp, isCaseEligibleFor24hArchive, isCaseOperationallyActive } from "../utils/caseLifecycle";
 import { triggerPrintWithTip } from "../utils/printWithTip";
 import { doc, updateDoc } from "firebase/firestore";
 import { db, auth } from "../firebase";
@@ -139,22 +139,8 @@ export default function DashboardView({
   // PLANNED DUTY: Shared rota / team shift (suggestion only)
   const plannedShiftId = currentUserMember?.shift || "morning";
 
-  // Operational active department cases (Patch H1 & Final Data Integrity Check)
-  // Strictly excludes discharged, transferred, completed, archived, and finalized records,
-  // preventing inactive patients from remaining in Current Cases solely because bedNo is populated.
-  const isCaseOperationallyActive = (c: ClinicalCase): boolean => {
-    if (!c || !c.id) return false;
-    if (c.archivedAt || (c as any).isArchived) return false;
-    if (c.status === "Discharged" || (c.status as string) === "Transferred" || (c.status as string) === "Completed" || (c.status as string) === "Archived") return false;
-    if (c.status !== "Active" && c.status !== "Triage") return false;
-    if (c.dischargeInfo?.summaryStatus === "FINALIZED") return false;
-    const dispType = c.dispositionDetails?.dispositionType;
-    if (dispType && ["Discharge", "Admit", "Refer", "LAMA", "Absconded", "Death"].includes(dispType)) {
-      return false;
-    }
-    return true;
-  };
-
+  // Operational active department cases: ONE shared rule (src/utils/caseLifecycle.ts) for the dashboard,
+  // handover, bed occupancy and MATE. A finalised discharge summary alone does not remove a patient (Residual R1).
   const activeDepartmentCases = cases.filter(isCaseOperationallyActive);
 
   // CURRENT LIST VISIBILITY (what the doctor SEES on Home), separate from bed census.

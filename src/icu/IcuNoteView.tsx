@@ -23,7 +23,8 @@ import { closeAdmission, moveBed, saveNote, saveTasks, signNote, startNote, subs
 import IcuEntryChoice, { type IcuEntryMode } from "./IcuEntryChoice";
 import IcuScribePreview from "./IcuScribePreview";
 import { requestTour } from "../lib/coachTours";
-import { describeConflicts } from "../utils/docMerge";
+import { describeConflicts, openConflictCount, resolveConflictRecord } from "../utils/docMerge";
+import MergeConflictsCard from "../components/shared/MergeConflictsCard";
 
 const IcuTrendsView = React.lazy(() => import("./IcuTrendsView"));
 const CaseChatWorkspace = React.lazy(() => import("../components/CaseChatWorkspace"));
@@ -54,7 +55,8 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     entryIntent === "manual" ? null : { mode: entryIntent === "voice" ? "speak" : "choose", text: "" };
   const [notes, setNotes] = useState<IcuNote[] | null>(null);
   const [note, setNote] = useState<IcuNote | null>(null);
-  const baseRef = React.useRef<IcuNote | null>(null); // merge base for concurrency-safe saves (Audit P0-03)
+  const baseRef = React.useRef<IcuNote | null>(null);
+  const unsavedRef = React.useRef(false); // local edits not yet confirmed saved (Residual R6) // merge base for concurrency-safe saves (Audit P0-03)
   const [tab, setTab] = useState<Tab>("note");
   const [pending, setPending] = useState<{ ext: IcuExtraction; text: string } | null>(null);
   const [extracting, setExtracting] = useState(false);
@@ -85,6 +87,8 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     const latest = notes[0];
     // Adopt the saved version only if it is newer; it then becomes the merge base (Audit P0-03).
     setNote((cur) => {
+      // Residual R6: unsaved local edits are never replaced; the next save merges both devices' changes.
+      if (cur && cur.id === latest.id && unsavedRef.current && latest.status !== "signed") return cur;
       if (!cur || cur.id !== latest.id || latest.updatedAt > cur.updatedAt) { baseRef.current = latest; return latest; }
       return cur;
     });
@@ -131,20 +135,25 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
   // Concurrency-safe saving (Audit P0-03): saves run one after another and merge with changes
   // another device saved meanwhile. baseRef = the version this screen last loaded or saved.
   const saveChain = React.useRef<Promise<unknown>>(Promise.resolve());
+  const [unsaved, setUnsaved] = useState(false);
   const reportConflicts = (conflicts: string[], saved: IcuNote) => {
     if (!conflicts.length) return;
     setNote(saved);
-    notify("Changed on another device", `Kept the version already saved for: ${describeConflicts(conflicts)}. Please check and re-enter your change if needed.`, "warning");
+    notify("Changed on another device", `Both versions of ${describeConflicts(conflicts)} are kept — choose which to keep (top of the note).`, "warning");
   };
   const persist = async (next: IcuNote) => {
     if (next.status === "signed") return;
     setNote(next);
+    unsavedRef.current = true;
     saveChain.current = saveChain.current.then(async () => {
       try {
         const r = await saveNote(baseRef.current, next);
         baseRef.current = r.saved;
+        unsavedRef.current = false;
+        setUnsaved(false);
         reportConflicts(r.conflicts, r.saved);
       } catch (e: any) {
+        setUnsaved(true); // edits stay on screen and are saved with the next change or Retry
         notify("Not saved", e?.message || "Check your connection and try again.", "warning");
       }
     });
@@ -212,6 +221,11 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
 
   const handleSign = async () => {
     if (!note || !gaps) return;
+    // Residual R6: never sign while two versions of an edit are waiting for the doctor's choice.
+    if (openConflictCount(note) > 0) {
+      notify("Choose between the two versions first", `${openConflictCount(note)} edits conflict with a version saved on another device.`, "warning");
+      return;
+    }
     const warnings: string[] = [];
     if (gaps.fastHugsGaps) warnings.push(`${gaps.fastHugsGaps} FAST HUGS items not reviewed`);
     if (gaps.openFlags) warnings.push(`${gaps.openFlags} orders need clarification`);
@@ -326,6 +340,16 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
           </div>
         )}
 
+        {note && unsaved && !readOnly && (
+          <div className="rounded-2xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 p-3 flex items-center gap-2" role="alert">
+            <p className="flex-1 text-xs font-semibold text-amber-900 dark:text-amber-100">Your latest changes are not saved yet. They are kept on this screen.</p>
+            <button type="button" onClick={() => void persist(note)} className="min-h-[40px] px-3 rounded-xl bg-amber-600 text-white text-xs font-semibold">Retry save</button>
+          </div>
+        )}
+        {note && openConflictCount(note) > 0 && (
+          <MergeConflictsCard records={note.mergeConflicts || []} readOnly={readOnly}
+            onResolve={(id, keep) => update((n) => { Object.assign(n, resolveConflictRecord(n, id, keep)); })} />
+        )}
         {note && tab === "note" && <NoteTab note={note} readOnly={readOnly} update={update} />}
         {note && tab === "fasthugs" && <FastHugsTab note={note} readOnly={readOnly} update={update} />}
         {note && tab === "plan" && <PlanTab note={note} readOnly={readOnly} update={update} onToggleTask={toggleTask} />}

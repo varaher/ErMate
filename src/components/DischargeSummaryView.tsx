@@ -1138,7 +1138,7 @@ export default function DischargeSummaryView({
         <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 p-4 rounded-xl flex items-center gap-2 text-sm font-semibold no-print">
           <CheckCircle className="w-5 h-5 text-emerald-500 shrink-0" />
           <span>
-            {summaryStatus === "FINALIZED" ? "Discharge summary finalised and saved. The patient is marked Discharged." : "Discharge summary saved as a draft."}
+            {summaryStatus === "FINALIZED" ? "Discharge summary finalised and saved. Record the disposition to take the patient off the active list." : "Discharge summary saved as a draft."}
             {" "}Find it under <strong>Discharge summaries</strong> on the Dashboard and in Cases — listed there for 24 hours, and always in the case record.
           </span>
         </div>

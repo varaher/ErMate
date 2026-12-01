@@ -10,6 +10,8 @@
  * renders as "Not documented" / "Not reviewed". Nothing here carries a clinical default.
  */
 
+import type { MergeConflictRecord } from "../utils/docMerge";
+
 export type IcuUnitType =
   | "MICU"
   | "SICU"
@@ -245,6 +247,8 @@ export interface IcuNote {
   devices: IcuDevice[];
   /** Section wording the doctor changed in the Preview tab (key = EMR section key). Wins over the generated text until reset. */
   emrEdits?: Record<string, string>;
+  /** Edits that conflicted with a version saved on another device; both values kept until the doctor decides. Blocks signing. */
+  mergeConflicts?: MergeConflictRecord[];
 }
 
 /** Shape returned by /api/icu/extract after client-side sanitising. */

@@ -21,6 +21,7 @@ import {
   VitalsRecord, PrimarySurvey, getInitialPrimarySurvey, isPendingApprovalStatus, isActiveMembershipStatus
 } from "./types";
 import { isCaseEligibleFor24hArchive, filterActiveNonArchivedCases, isCaseArchived } from "./utils/caseLifecycle";
+import { archiveIfStillEligible } from "./utils/caseArchive";
 import { saveHandoverPatient } from "./utils/handoverUtils";
 import { clearHandoverLocalCache, enforceHandoverCacheOwner } from "./utils/handoverLocalCache";
 import { triggerPrintWithTip } from "./utils/printWithTip";
@@ -1611,24 +1612,12 @@ useEffect(() => {
         processedArchiveIdsRef.current.add(c.id);
 
         try {
-          const nowIso = now.toISOString();
-          await updateDoc(doc(db, "cases", c.id), {
-            archivedAt: nowIso,
-            archivedBy: "system",
-            archiveReason: "incomplete_case_24h"
-          });
-          // Optimistically update local case state
+          // Residual R2: re-read the case inside a transaction and archive only if it is STILL eligible
+          // (someone may have documented on it, set a disposition or archived it since this copy was loaded).
+          const r = await archiveIfStillEligible((fn) => runTransaction(db, fn as any), doc(db, "cases", c.id), c.id, now);
+          if (!r.archived) { processedArchiveIdsRef.current.delete(c.id); continue; } // re-checked on a later pass
           setCases((prev) =>
-            prev.map((existing) =>
-              existing.id === c.id
-                ? {
-                    ...existing,
-                    archivedAt: nowIso,
-                    archivedBy: "system",
-                    archiveReason: "incomplete_case_24h"
-                  }
-                : existing
-            )
+            prev.map((existing) => (existing.id === c.id ? { ...existing, ...r.fields } : existing))
           );
         } catch (err) {
           console.error("Failed to soft-archive case:", c.id, err);
