@@ -524,6 +524,19 @@ service cloud.firestore {
         }
       }
 
+      // ── ICU bed occupancy locks (Audit P0-02, 1 Dec 2026) ───────────────
+      // One doc per bed: {unitId}__{bed} → the admission holding it. Written only inside the
+      // admit / move / close transactions in src/icu/icuStore.ts.
+      match /icuBeds/{bedId} {
+        allow read, delete: if isLoggedIn() && isOwner(userId);
+        allow create, update: if isLoggedIn() && isOwner(userId)
+          && request.resource.data.keys().hasOnly(['admissionId', 'unitId', 'bed', 'since'])
+          && request.resource.data.admissionId is string && request.resource.data.admissionId.size() > 0
+          && request.resource.data.unitId is string && request.resource.data.bed is string
+          && bedId == request.resource.data.unitId + '__' + request.resource.data.bed
+          && request.resource.data.since is string;
+      }
+
       // ── OPD Mode (Phase 1, personal workspace) ───────────────────────────
       // Owner-only, like ICU Phase 1. Identity is a random follow-up code — no name, UHID or phone, ever.
       match /opdClinics/{clinicId} {

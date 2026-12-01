@@ -1,4 +1,3 @@
-// FILE: src/opd/opdLogic.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — OPD Mode pure logic (no Firebase, no React). Tested by verify_opd_mode.ts.
  *
@@ -7,7 +6,7 @@
  *    route or food timing that was not said. "No known allergies" only when dictated.
  *  - Identity: no name / UHID / phone. Random follow-up code links visits; no code = no link.
  *  - Rx: every line needs the doctor's tick; a tick needs dose + frequency + duration (+ route for injections).
- *    Allergy match → red warning; printing needs an override reason. Paediatric (< 16) Rx needs weight.
+ *    Allergy match → red warning; printing needs an override reason. Paediatric (≤ 16) Rx needs weight.
  *  - Attested-normal expansion only for CVS / RS / abdomen — never general, neuro, MSK, skin.
  *  - Follow-up visits carry diagnoses, current meds, allergies and chronic status as "carried — confirm".
  *    Vitals, exam, reports, Rx, advice and review are NEVER carried.
@@ -19,8 +18,10 @@ import type {
 } from "./opdTypes";
 import { CHRONIC_ITEMS, MEDICINE_BLOCK_ID, SCREEN_ITEMS, emptySpecialtyData } from "./opdSpecialty";
 
-export const PEDIATRIC_AGE_CUTOFF = 16; // same value as NewPatientEntryMenu.PEDIATRIC_AGE_CUTOFF
-export const isPaediatric = (age: number | null | undefined) => typeof age === "number" && age < PEDIATRIC_AGE_CUTOFF;
+// Locked rule: paediatric = age 0–16 INCLUSIVE — identical to ER's recomputeIsPediatric()
+// (NewPatientEntryMenu.tsx: ageYears <= PEDIATRIC_AGE_CUTOFF). Audit P0-05, 1 Dec 2026: OPD used "< 16".
+export const PEDIATRIC_AGE_CUTOFF = 16;
+export const isPaediatric = (age: number | null | undefined) => typeof age === "number" && Number.isFinite(age) && age <= PEDIATRIC_AGE_CUTOFF;
 
 // ── ids ───────────────────────────────────────────────────────
 let idCounter = 0;
@@ -313,10 +314,13 @@ export function allergyClassLabel(allergy: string): string | null {
 
 const hasWeight = (v: OpdVisit) => v.core.vitals.some((o) => /^weight$/i.test(o.name) && /\d/.test(o.value));
 
-/** Everything stopping the Rx slip from printing. Empty list = may print. */
-export function printBlockers(v: OpdVisit): string[] {
+/**
+ * Prescription-safety problems that must be resolved before the visit can be SIGNED (Audit P0-04, 1 Dec 2026).
+ * Previously a visit could be signed with these open; a signed visit is read-only, so the Rx slip could then
+ * never print — a dead end. Now signing requires the same checks printing does.
+ */
+export function rxSafetyBlockers(v: OpdVisit): string[] {
   const out: string[] = [];
-  if (v.status !== "signed") out.push("Sign the visit note first.");
   const unconfirmed = v.rx.filter((r) => !r.confirmed).length;
   if (unconfirmed) out.push(`${unconfirmed} prescription ${unconfirmed === 1 ? "line is" : "lines are"} not confirmed.`);
   const allergyLines = v.rx.filter((r) => allergyHits(r, v.core.allergies).length && !clean(r.allergyOverride));
@@ -326,15 +330,23 @@ export function printBlockers(v: OpdVisit): string[] {
   return out;
 }
 
-/** Signing is allowed with gaps (shown as warnings); these are the warnings. */
+/** Everything stopping the Rx slip from printing. Empty list = may print. */
+export function printBlockers(v: OpdVisit): string[] {
+  const out: string[] = [];
+  if (v.status !== "signed") out.push("Sign the visit note first.");
+  return out.concat(rxSafetyBlockers(v));
+}
+
+/** Must be empty before the visit can be signed. */
+export const signBlockers = (v: OpdVisit): string[] => rxSafetyBlockers(v);
+
+/** Signing is allowed with these (shown as warnings, not blockers). */
 export function signWarnings(v: OpdVisit): string[] {
   const g = visitGapSummary(v);
   const w: string[] = [];
   if (g.openFlags) w.push(`${g.openFlags} ${g.openFlags === 1 ? "item needs" : "items need"} clarification`);
-  if (g.unconfirmedRx) w.push(`${g.unconfirmedRx} prescription ${g.unconfirmedRx === 1 ? "line" : "lines"} not confirmed (slip will not print until confirmed)`);
   if (g.carriedUnconfirmed) w.push(`${g.carriedUnconfirmed} carried-forward ${g.carriedUnconfirmed === 1 ? "item" : "items"} not confirmed`);
   if (v.core.allergies.status === "not_documented") w.push("Allergies not documented");
-  if (isPaediatric(v.ageYears) && v.rx.length && !hasWeight(v)) w.push("Paediatric prescription without weight");
   return w;
 }
 
@@ -421,15 +433,27 @@ export function applyExtraction(visit: OpdVisit, ext: OpdExtraction, now = new D
     if (c.allergies.status !== "documented" || c.allergies.carried) c.allergies = { status: "nkda", items: [], carried: false };
   }
 
+  // Repeated dictation (e.g. "Add more" re-stating a value) must not duplicate an observation, but genuine
+  // serial measurements (different value or time) stay separate. Identity = name + value + unit + time.
+  const obsKey = (o: { name: string; value: string; unit: string | null; time: string | null }) =>
+    [lc(o.name), lc(o.value), lc(o.unit || ""), lc(o.time || "")].join("|");
+  const seenVitals = new Set(c.vitals.map(obsKey));
   for (const o of ext.vitals) {
     const value = clean(o.value);
     if (!value) continue;
-    c.vitals.push({ id: newId("vt"), name: clean(o.name) || "Other", value, unit: clean(o.unit), time: clean(o.time) });
+    const obs = { id: newId("vt"), name: clean(o.name) || "Other", value, unit: clean(o.unit), time: clean(o.time) };
+    if (seenVitals.has(obsKey(obs))) continue;
+    seenVitals.add(obsKey(obs));
+    c.vitals.push(obs);
   }
+  const seenReports = new Set(c.reports.map(obsKey));
   for (const o of ext.reports) {
     const value = clean(o.value); const name = clean(o.name);
     if (!value || !name) continue;
-    c.reports.push({ id: newId("lab"), name, value, unit: clean(o.unit), time: clean(o.time) });
+    const obs = { id: newId("lab"), name, value, unit: clean(o.unit), time: clean(o.time) };
+    if (seenReports.has(obsKey(obs))) continue;
+    seenReports.add(obsKey(obs));
+    c.reports.push(obs);
   }
 
   for (const sys of Object.keys(ext.exam) as OpdExamSystem[]) {

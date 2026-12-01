@@ -1,5 +1,6 @@
 // FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
 // FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
+// FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
 import { displayTimeForUpdate } from "./mate/clinicianUpdateStamp";
 import { resolveWorkspaceForUser } from "./utils/workspaceResolver";
 import { resolveDraftHpi } from "./utils/historyFields";
@@ -3308,24 +3309,45 @@ const handleDeleteAllCases = async () => {
     dischargeInfo: DischargeInfo
   ): Promise<ClinicalCase> => {
     const editRole = (profile.role || "").toLowerCase().includes("hod") ? "hod" : ((profile.role || "").toLowerCase().includes("consultant") ? "consultant" : "resident");
-    const editUid = auth.currentUser?.uid || "uid_priya";
+    const editUid = auth.currentUser?.uid;
+    if (!editUid) throw new Error("You are signed out. Please sign in again to save this discharge summary.");
     const editName = (profile.name || "").startsWith("Dr. ") ? profile.name : "Dr. " + (profile.name || "Doctor");
 
-    // Discharge Summary finalization transitions case status to Discharged
-    const isFinalized = dischargeInfo.summaryStatus === "FINALIZED";
+    // Audit P0-06 (1 Dec 2026): the DOCUMENT lifecycle (draft → prepared → finalized) is separate from the
+    // PATIENT lifecycle. Finalizing a discharge summary no longer marks the patient "Discharged" — the patient
+    // leaves the active list only through the clinician's recorded disposition (discharge / admit / refer /
+    // LAMA / death), which isCaseOperationallyActive() and the Cases filters already read.
+    const editedAt = new Date().toISOString();
     const updated: ClinicalCase = {
       ...targetCase,
       dischargeInfo,
-      status: isFinalized ? "Discharged" : targetCase.status,
       hospital: targetCase.hospital || profile.hospital,
       lastEditedBy: editUid,
       lastEditedByName: editName,
       lastEditedByRole: editRole,
-      lastEditedAt: new Date().toISOString()
+      lastEditedAt: editedAt
     };
 
-    // 1. Primary write to Firestore cases collection - MUST throw on failure
-    await setDoc(doc(db, "cases", updated.id), sanitizeForFirestore(updated), { merge: true });
+    // 1. Primary write — ONLY the discharge fields, so a stale copy of the case can never overwrite
+    //    clinical updates another clinician saved meanwhile (Audit P0-06 / concurrency). MUST throw on failure.
+    const dischargePatch: Record<string, any> = {
+      dischargeInfo,
+      lastEditedBy: editUid,
+      lastEditedByName: editName,
+      lastEditedByRole: editRole,
+      lastEditedAt: editedAt,
+    };
+    if (!targetCase.hospital && profile.hospital) dischargePatch.hospital = profile.hospital;
+    try {
+      await updateDoc(doc(db, "cases", updated.id), sanitizeForFirestore(dischargePatch) as any);
+    } catch (patchErr: any) {
+      // A brand-new quick-discharge case is not in Firestore yet: create it in full (nothing to overwrite).
+      if (patchErr?.code === "not-found") {
+        await setDoc(doc(db, "cases", updated.id), sanitizeForFirestore(updated), { merge: true });
+      } else {
+        throw patchErr;
+      }
+    }
 
     // 2. Secondary department index write if applicable
     if (updated.departmentId) {
@@ -3365,22 +3387,26 @@ const handleDeleteAllCases = async () => {
   };
 
   // Finalize discharge summary
- const handleSaveDischarge = async (dischargeInfo: DischargeInfo) => {
-    if (!showDischargeSummaryId) return;
+  // Returns true only after the case write is confirmed (Audit P1-01: no "saved" banner before that).
+ const handleSaveDischarge = async (dischargeInfo: DischargeInfo): Promise<boolean> => {
+    if (!showDischargeSummaryId) return false;
     // A quick-discharge case may not be in the synced list yet: save it from the copy on screen (25 Nov 2026).
     const targetCase = cases.find(c => c.id === showDischargeSummaryId)
       || (quickDischargeCase?.id === showDischargeSummaryId ? quickDischargeCase : null);
     if (!targetCase) {
       triggerNotification("Save Failed", "This discharge summary could not be saved: its case was not found. Please try again.", "warning");
-      return;
+      return false;
     }
     try {
       const saved = await persistDischargeInfo(targetCase, dischargeInfo);
       if (quickDischargeCase?.id === saved.id) setQuickDischargeCase(saved);
       if (!cases.some(c => c.id === saved.id)) setCases(prev => [saved, ...prev.filter(c => c.id !== saved.id)]);
+      return true;
     } catch (err: any) {
       console.error("Error updating discharge summary in Firestore:", err);
-      handleFirestoreError(err, OperationType.WRITE, "cases");
+      triggerNotification("Not saved", err?.message || "The discharge summary was NOT saved. Check your connection and try again.", "warning");
+      try { handleFirestoreError(err, OperationType.WRITE, "cases"); } catch { /* already reported above */ }
+      return false;
     }
   };
  

@@ -1,3 +1,4 @@
+// FILE: src/components/DischargeSummaryView.tsx   (REPLACE WHOLE FILE — copy everything)
 import { missingDischargeItems, mayAiFillDischargeField, type AiDischargeField } from "../mate/mateDischargeIntent";
 import React, { useState, useEffect, useRef } from "react";
 import { formatAgeLong } from "../utils/ageLabel";
@@ -41,7 +42,8 @@ import { useWritingStyle } from "../lib/writingStyleBackend";
 interface DischargeSummaryViewProps {
   currentCase: ClinicalCase;
   onBack: () => void;
-  onSaveDischarge: (dischargeInfo: DischargeInfo) => void;
+  /** Resolve to false when the save failed — the view then stays in edit mode and shows no "saved" banner. */
+  onSaveDischarge: (dischargeInfo: DischargeInfo) => void | boolean | Promise<boolean | void>;
   profile?: UserProfile;
   onDeleteCase?: (caseId: string) => void;
   previewMode?: boolean;
@@ -827,7 +829,7 @@ export default function DischargeSummaryView({
     }
   };
 
-  const handleSave = (statusToSave?: DischargeSummaryStatus) => {
+  const handleSave = async (statusToSave?: DischargeSummaryStatus) => {
     // Defensive safety guard: true preview mode MUST NOT write or persist anything
     if (previewMode) {
       console.warn("[DischargeSummaryView] Save action blocked: Discharge Summary is in Preview Mode.");
@@ -843,7 +845,6 @@ export default function DischargeSummaryView({
 
     // Determine the lifecycle status
     const effectiveStatus: DischargeSummaryStatus = statusToSave || (isManuallyEdited ? "MANUALLY_EDITED" : (summaryStatus === "FINALIZED" ? "FINALIZED" : "PREPARED"));
-    setSummaryStatus(effectiveStatus);
 
     if (aiDrafted && currentCase?.dischargeInfo) {
       const caseAny = currentCase as any;
@@ -856,7 +857,18 @@ export default function DischargeSummaryView({
     }
 
     const info = buildCurrentDischargeInfo(effectiveStatus);
-    onSaveDischarge(info);
+    // Audit P1-01 (1 Dec 2026): wait for the confirmed save before showing "saved" or leaving edit mode.
+    let ok: boolean | void;
+    try {
+      ok = await onSaveDischarge(info);
+    } catch {
+      ok = false;
+    }
+    if (ok === false) {
+      setIsEditing(true); // keep the doctor's text on screen; the app already showed "Not saved"
+      return;
+    }
+    setSummaryStatus(effectiveStatus);
     setIsEditing(false);
     setEditedNotSaved(false);
     setSaveBanner(true);

@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { describeConflicts, threeWayMerge } from "../utils/docMerge";
 import {
   ArrowLeft, AlertTriangle, Check, ClipboardCopy, Copy, FileSignature, Keyboard, MessageSquare, Plus, Printer,
   ShieldAlert, Trash2, TrendingUp, X,
@@ -13,16 +14,17 @@ import type {
 } from "./opdTypes";
 import { OPD_SPECIALTIES } from "./opdTypes";
 import {
-  EXAM_SYSTEMS, OPD_NORMAL_PHRASES, ATTESTABLE_SYSTEMS, allergyClassLabel, allergyHits, applyExtraction, buildOpdEmrSections,
+  EXAM_SYSTEMS, OPD_NORMAL_PHRASES, ATTESTABLE_SYSTEMS, allergyClassLabel, allergyHits, buildOpdEmrSections,
   buildOpdNoteText, canConfirmRxLine, clean, computeReviewDate, formatFollowUpCode, formatObservation, isPaediatric, newId,
-  printBlockers, refreshBadges, rxMissing, sanitizeExtraction, signWarnings, visitGapSummary,
+  printBlockers, refreshBadges, rxMissing, sanitizeExtraction, signBlockers, signWarnings, visitGapSummary,
 } from "./opdLogic";
 import { CHRONIC_ITEMS, MEDICINE_BLOCK_ID, SCREEN_ITEMS, activeBlockFor, plannedBlockFor } from "./opdSpecialty";
 import { markPrinted, saveVisit, signVisit, subscribePatientVisits } from "./opdStore";
 import { printRxSlip } from "./opdRxSlip";
 import { buildOpdDiscussRecord } from "./opdDiscussContext";
 import OpdEntryChoice, { type OpdEntryMode } from "./OpdEntryChoice";
-import OpdScribePreview from "./OpdScribePreview";
+import OpdScribePreview, { type ConcurrentChange } from "./OpdScribePreview";
+import { RX_FIELDS, editRxField, mergeDictationIntoDraft, setOpdField, type PreviewConflict, type RxField } from "./opdPreviewEdit";
 
 const OpdTrendsView = React.lazy(() => import("./OpdTrendsView"));
 const CaseChatWorkspace = React.lazy(() => import("../components/CaseChatWorkspace"));
@@ -49,7 +51,13 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
   const [visit, setVisit] = useState<OpdVisit>(initialVisit);
   const [history, setHistory] = useState<OpdVisit[]>([initialVisit]);
   const [tab, setTab] = useState<Tab>("note");
-  const [pending, setPending] = useState<{ ext: OpdExtraction; text: string } | null>(null);
+  // Editable scribe preview (OPD Phase 1, 1 Dec 2026). The reviewed draft is the single source of truth
+  // until Apply: nothing is written to Firestore, nothing is signed or confirmed while it is open.
+  //   base    = the saved visit the draft started from (to detect changes made on another device)
+  //   edited  = fields the doctor corrected in the preview (protected from later dictation)
+  const [review, setReview] = useState<ReviewState | null>(null);
+  const reviewRef = useRef<ReviewState | null>(null);
+  const setReviewBoth = (r: ReviewState | null) => { reviewRef.current = r; setReview(r); };
   const [extracting, setExtracting] = useState(false);
   const [entry, setEntry] = useState<{ mode: OpdEntryMode; text: string } | null>(null);
   const [showTrends, setShowTrends] = useState(false);
@@ -69,7 +77,11 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
       unsub = subscribePatientVisits(visit.patientId, (list) => {
         setHistory(list.length ? list : [visit]);
         const mine = list.find((x) => x.id === visit.id);
-        if (mine) setVisit((cur) => (mine.updatedAt > cur.updatedAt ? mine : cur));
+        // Adopt the saved version only if it is newer; it then becomes the merge base (Audit P0-03).
+        if (mine) setVisit((cur) => {
+          if (mine.updatedAt > cur.updatedAt) { baseRef.current = mine; return mine; }
+          return cur;
+        });
       }, (e) => notify("Could not load visits", e.message, "warning"));
     } catch (e: any) {
       notify("Could not load visits", e?.message || "", "warning");
@@ -86,11 +98,28 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     setEntry({ mode: entryIntent === "voice" ? "speak" : "choose", text: "" });
   }, [visit.status, visit.createdAt, visit.updatedAt]);
 
+  // Concurrency-safe saving (Audit P0-03): saves run one after another and merge with changes
+  // another device saved meanwhile. baseRef = the version this screen last loaded or saved.
+  const baseRef = useRef<OpdVisit | null>(initialVisit);
+  const saveChain = useRef<Promise<unknown>>(Promise.resolve());
+  const reportConflicts = (conflicts: string[], saved: OpdVisit) => {
+    if (!conflicts.length) return;
+    setVisit(saved);
+    notify("Changed on another device", `Kept the version already saved for: ${describeConflicts(conflicts)}. Please check and re-enter your change if needed.`, "warning");
+  };
   const persist = async (next: OpdVisit) => {
     if (next.status === "signed") return;
     setVisit(next);
-    try { await saveVisit(next); }
-    catch (e: any) { notify("Not saved", e?.message || "Check your connection and try again.", "warning"); }
+    saveChain.current = saveChain.current.then(async () => {
+      try {
+        const r = await saveVisit(baseRef.current, next);
+        baseRef.current = r.saved;
+        reportConflicts(r.conflicts, r.saved);
+      } catch (e: any) {
+        notify("Not saved", e?.message || "Check your connection and try again.", "warning");
+      }
+    });
+    await saveChain.current;
   };
 
   const update: Update = (fn) => {
@@ -99,6 +128,22 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     fn(next);
     next.updatedAt = new Date().toISOString();
     void persist(refreshBadges(next));
+  };
+
+  /** Save exactly this version (no optimistic UI). Resolves true only after Firestore confirmed the write. */
+  const saveExact = async (base: OpdVisit | null, next: OpdVisit): Promise<{ ok: boolean; saved?: OpdVisit; conflicts?: string[]; error?: string }> => {
+    let out: { ok: boolean; saved?: OpdVisit; conflicts?: string[]; error?: string } = { ok: false };
+    saveChain.current = saveChain.current.then(async () => {
+      try {
+        const r = await saveVisit(base, next);
+        baseRef.current = r.saved;
+        out = { ok: true, saved: r.saved, conflicts: r.conflicts };
+      } catch (e: any) {
+        out = { ok: false, error: e?.message || "Check your connection and try again." };
+      }
+    });
+    await saveChain.current;
+    return out;
   };
 
   const runExtract = async (text: string) => {
@@ -117,7 +162,18 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
         notify("Scribe could not read that", body?.error || `Error ${res.status}. Nothing was saved.`, "warning");
         return;
       }
-      setPending({ ext: sanitizeExtraction(body.data), text: t });
+      const ext = sanitizeExtraction(body.data);
+      const cur = reviewRef.current;
+      if (!cur) {
+        // First dictation: the draft starts from the visit as it is now.
+        const { next } = mergeDictationIntoDraft(visit, ext, new Set());
+        setReviewBoth({ base: baseRef.current || visit, draft: next, edited: new Set(), spoken: [t], lastExt: ext, conflicts: [], concurrent: null, saving: false, saveError: null });
+      } else {
+        // "Add more": only the NEW dictation is merged into the reviewed draft; earlier edits are kept.
+        const { next, conflicts } = mergeDictationIntoDraft(cur.draft, ext, cur.edited);
+        const keep = cur.conflicts.filter((c) => !conflicts.some((n) => n.key === c.key));
+        setReviewBoth({ ...cur, draft: next, spoken: [...cur.spoken, t], lastExt: ext, conflicts: [...keep, ...conflicts], saveError: null });
+      }
       setEntry(null);
     } catch (e: any) {
       notify("Scribe unavailable", e?.message || "Nothing was saved.", "warning");
@@ -126,20 +182,102 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
     }
   };
 
-  const applyPending = () => {
-    if (!pending) return;
-    void persist(applyExtraction(visit, pending.ext));
-    setPending(null);
-    notify("Applied to note", "Check the Rx tab — every line needs your tick before printing.", "success");
+  // ── Editable preview actions ──
+  const editReviewField = (key: string, value: string) => {
+    const cur = reviewRef.current;
+    if (!cur) return;
+    const { next, changed } = setOpdField(cur.draft, key, value);
+    if (!changed) return;
+    const edited = new Set(cur.edited);
+    if (key !== "rxNew") edited.add(key);
+    // A field the doctor just typed is no longer an open dictation conflict.
+    setReviewBoth({ ...cur, draft: next, edited, conflicts: cur.conflicts.filter((c) => c.key !== key), saveError: null });
+  };
+
+  const resolveReviewConflict = (c: PreviewConflict, use: "mine" | "new") => {
+    const cur = reviewRef.current;
+    if (!cur) return;
+    const draft = use === "new" ? setOpdField(cur.draft, c.key, c.proposed).next : cur.draft;
+    setReviewBoth({ ...cur, draft, conflicts: cur.conflicts.filter((x) => x.key !== c.key) });
+  };
+
+  const resolveConcurrent = (use: "mine" | "theirs") => {
+    const cur = reviewRef.current;
+    if (!cur?.concurrent) return;
+    let draft = cur.concurrent.merged;
+    if (use === "mine") for (const p of cur.concurrent.paths) draft = setPath(draft, p, getPath(cur.draft, p));
+    setReviewBoth({ ...cur, base: cur.concurrent.remote, draft: refreshBadges(draft), concurrent: null });
+  };
+
+  const discardReview = () => {
+    const cur = reviewRef.current;
+    if (cur && cur.edited.size > 0 && !window.confirm("Discard this preview and your corrections? The saved note stays as it was.")) return;
+    setReviewBoth(null); // nothing was written; the saved visit is untouched
+  };
+
+  const applyReview = async (): Promise<boolean> => {
+    // Let an open inline edit commit before reading the draft (the box saves on blur).
+    (document.activeElement as HTMLElement | null)?.blur?.();
+    await new Promise((r) => setTimeout(r, 0));
+    const cur = reviewRef.current;
+    if (!cur || cur.saving) return false;
+    if (cur.conflicts.length) { setReviewBoth({ ...cur, saveError: "Decide the highlighted conflicts first." }); return false; }
+    if (cur.concurrent) { setReviewBoth({ ...cur, saveError: "This visit changed on another device — choose which version to keep first." }); return false; }
+    const latest = baseRef.current;
+    if (visit.status === "signed" || latest?.status === "signed") {
+      setReviewBoth({ ...cur, saveError: "This visit is signed and can no longer be changed. Your preview was not saved." });
+      return false;
+    }
+    // Another device saved while the preview was open: merge, and stop for a decision if the same field changed.
+    let draft = cur.draft;
+    if (latest && latest !== cur.base && ((latest as any).rev || 0) !== ((cur.base as any).rev || 0)) {
+      const m = threeWayMerge<OpdVisit>(cur.base, cur.draft, latest, MERGE_IGNORE);
+      if (m.conflicts.length) {
+        setReviewBoth({ ...cur, concurrent: { remote: latest, merged: m.merged, paths: m.conflicts }, saveError: null });
+        return false;
+      }
+      draft = refreshBadges(m.merged);
+    }
+    setReviewBoth({ ...cur, draft, saving: true, saveError: null });
+    const r = await saveExact(latest || cur.base, draft);
+    const now = reviewRef.current;
+    if (!r.ok || !r.saved) {
+      if (now) setReviewBoth({ ...now, saving: false, saveError: `Not saved: ${r.error}. Your preview is kept — try again.` });
+      return false;
+    }
+    setVisit(r.saved);
+    if (r.conflicts && r.conflicts.length) {
+      // Lost a race inside the save itself: the other device's values were kept for these fields.
+      // Keep the preview open with the doctor's values so nothing is lost; they choose and apply again.
+      setReviewBoth({
+        ...(now || cur), base: r.saved, saving: false, saveError: null,
+        concurrent: { remote: r.saved, merged: r.saved, paths: r.conflicts },
+      });
+      notify("Changed on another device", `Saved, but kept the other device's version of: ${describeConflicts(r.conflicts)}. Choose in the preview.`, "warning");
+      return false;
+    }
+    setReviewBoth(null);
+    notify("Saved to note", "Check the Rx tab — every line needs your tick before printing or signing.", "success");
+    return true;
   };
 
   const handleSign = async () => {
+    // Audit P0-04: prescription safety must be complete BEFORE signing (a signed visit is read-only).
+    const blocked = signBlockers(visit);
+    if (blocked.length) {
+      notify("Finish the prescription before signing", blocked.join(" "), "warning");
+      setTab("rx");
+      return;
+    }
     const w = signWarnings(visit);
     const msg = w.length ? `${w.join("\n")}\n\nSign anyway? A signed visit can no longer be edited.` : "Sign this visit? A signed visit can no longer be edited.";
     if (!window.confirm(msg)) return;
     try {
-      const next = await signVisit(visit);
-      setVisit(next);
+      await saveChain.current; // let pending edits land first
+      const r = await signVisit(baseRef.current, visit);
+      baseRef.current = r.saved;
+      setVisit(r.saved);
+      if (r.conflicts.length) reportConflicts(r.conflicts, r.saved);
       notify("Visit signed", label, "success");
     } catch (e: any) {
       notify("Could not sign", e?.message || "Please try again.", "warning");
@@ -258,10 +396,13 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify, en
           onClose={() => setEntry(null)} onVoiceError={(err) => notify("Recording problem", err, "warning")} />
       )}
 
-      {pending && (
-        <OpdScribePreview visit={visit} extraction={pending.ext} spokenText={pending.text} onApply={applyPending}
-          onDiscard={() => setPending(null)}
-          onAddMore={() => { const t = pending.text; setPending(null); setEntry({ mode: "speak", text: t }); }} />
+      {review && !entry && (
+        <OpdScribePreview draft={review.draft} lastExtraction={review.lastExt} spoken={review.spoken}
+          dictationConflicts={review.conflicts} concurrent={review.concurrent ? { paths: review.concurrent.paths } as ConcurrentChange : null}
+          editedCount={review.edited.size} saving={review.saving} saveError={review.saveError}
+          onEdit={editReviewField} onResolveConflict={resolveReviewConflict} onResolveConcurrent={resolveConcurrent}
+          onApply={applyReview} onDiscard={discardReview}
+          onAddMore={() => setEntry({ mode: "speak", text: "" })} />
       )}
     </div>
   );
@@ -598,10 +739,11 @@ function RxLineCard({ index, line, visit, readOnly, update }: { index: number; l
   const missing = rxMissing(line);
   const hits = allergyHits(line, visit.core.allergies);
   const set = (k: keyof OpdRxLine, val: string | null) => update((v) => {
-    const x = v.rx.find((q) => q.id === line.id);
-    if (!x) return;
-    (x as any)[k] = val;
-    if (k !== "allergyOverride") { x.confirmed = false; x.confirmedAt = null; } // any change needs a fresh tick
+    const i = v.rx.findIndex((q) => q.id === line.id);
+    if (i < 0) return;
+    // Same rule as the editable preview: any change needs a fresh tick; a new drug drops the old allergy override.
+    if ((RX_FIELDS as readonly string[]).includes(k as string)) v.rx[i] = editRxField(v.rx[i], k as RxField, val ?? "");
+    else (v.rx[i] as any)[k] = val;
   });
   const fields: { k: keyof OpdRxLine; label: string; ph: string }[] = [
     { k: "dose", label: "Dose", ph: "500 mg" }, { k: "route", label: "Route", ph: "oral / IV / IM / SC" },
@@ -703,10 +845,18 @@ function PreviewTab({ visit, doctor, notify, onSign, onPrint, onEditSections }: 
         </div>
       ))}
       {visit.status !== "signed" ? (
-        <button type="button" onClick={onSign}
-          className="w-full min-h-[48px] rounded-xl bg-emerald-600 text-white text-sm font-semibold flex items-center justify-center gap-2">
-          <FileSignature className="w-4 h-4" aria-hidden="true" /> Sign visit
-        </button>
+        <div className="space-y-2">
+          {signBlockers(visit).length > 0 && (
+            <div className="rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 p-3">
+              <p className="text-xs font-bold text-amber-900 dark:text-amber-100">Finish these on the Rx tab before signing:</p>
+              <ul className="text-xs text-amber-900 dark:text-amber-200 list-disc pl-5 mt-1">{signBlockers(visit).map((b) => <li key={b}>{b}</li>)}</ul>
+            </div>
+          )}
+          <button type="button" onClick={onSign} disabled={signBlockers(visit).length > 0}
+            className="w-full min-h-[48px] rounded-xl bg-emerald-600 text-white text-sm font-semibold disabled:opacity-50 flex items-center justify-center gap-2">
+            <FileSignature className="w-4 h-4" aria-hidden="true" /> Sign visit
+          </button>
+        </div>
       ) : (
         <div className="space-y-2">
           {blockers.length > 0 && <ul className="text-xs text-slate-600 dark:text-slate-400 list-disc pl-5">{blockers.map((b) => <li key={b}>{b}</li>)}</ul>}
@@ -837,4 +987,29 @@ function ObsCard({ title, items, readOnly, missing, onAdd, onRemove }: {
       </div>
     </section>
   );
+}
+
+// ── Editable preview state + path helpers ─────────────────────
+interface ReviewState {
+  base: OpdVisit;
+  draft: OpdVisit;
+  edited: Set<string>;
+  spoken: string[];
+  lastExt: OpdExtraction;
+  conflicts: PreviewConflict[];
+  concurrent: { remote: OpdVisit; merged: OpdVisit; paths: string[] } | null;
+  saving: boolean;
+  saveError: string | null;
+}
+const MERGE_IGNORE = new Set(["updatedAt", "rev", "ccPreview", "openFlagCount", "unconfirmedRxCount"]);
+function getPath(obj: any, path: string): any {
+  return path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), obj);
+}
+function setPath<T>(obj: T, path: string, value: any): T {
+  const out: any = JSON.parse(JSON.stringify(obj));
+  const keys = path.split(".");
+  let o = out;
+  for (let i = 0; i < keys.length - 1; i++) { if (o[keys[i]] == null || typeof o[keys[i]] !== "object") o[keys[i]] = {}; o = o[keys[i]]; }
+  if (value === undefined) delete o[keys[keys.length - 1]]; else o[keys[keys.length - 1]] = value;
+  return out;
 }

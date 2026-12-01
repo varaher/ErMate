@@ -1,11 +1,13 @@
+// FILE: src/icu/icuStore.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — ICU Mode Firestore access (Phase 1, personal workspace).
  * Paths: users/{uid}/icuUnits, users/{uid}/icuAdmissions, users/{uid}/icuAdmissions/{id}/notes
  */
 
 import {
-  collection, doc, onSnapshot, orderBy, query, setDoc, updateDoc, where, getDocs, limit,
+  collection, doc, onSnapshot, orderBy, query, setDoc, updateDoc, where, getDocs, limit, runTransaction,
 } from "firebase/firestore";
+import { threeWayMerge } from "../utils/docMerge";
 import { auth, db } from "../firebase";
 import { sanitizeForFirestore } from "../utils/firestoreSanitizer";
 import type { IcuAdmission, IcuAdmissionSource, IcuNote, IcuOutcome, IcuUnit, IcuUnitType } from "./icuTypes";
@@ -22,6 +24,25 @@ function uidOrThrow(): string {
 const unitsCol = (uid: string) => collection(db, "users", uid, "icuUnits");
 const admCol = (uid: string) => collection(db, "users", uid, "icuAdmissions");
 const notesCol = (uid: string, admId: string) => collection(db, "users", uid, "icuAdmissions", admId, "notes");
+/**
+ * Bed occupancy lock (Audit P0-02, 1 Dec 2026): users/{uid}/icuBeds/{unitId__bed} = { admissionId, ... }.
+ * Admit / move / close update the lock and the admission in ONE transaction, so two devices can never
+ * put two patients in the same bed. The client-side occupied check stays as a first, friendly check.
+ */
+const bedsCol = (uid: string) => collection(db, "users", uid, "icuBeds");
+export const bedKey = (unitId: string, bed: string) => `${unitId}__${bed}`;
+
+/** Lock is held only if it points to an admission that is still active in that same bed. */
+async function bedHeldByOther(tx: any, uid: string, unitId: string, bed: string, selfAdmId: string | null): Promise<boolean> {
+  const lockSnap = await tx.get(doc(bedsCol(uid), bedKey(unitId, bed)));
+  if (!lockSnap.exists()) return false;
+  const holder = (lockSnap.data() as any)?.admissionId as string | undefined;
+  if (!holder || holder === selfAdmId) return false;
+  const holderSnap = await tx.get(doc(admCol(uid), holder));
+  if (!holderSnap.exists()) return false;
+  const h = holderSnap.data() as IcuAdmission;
+  return h.status === "active" && h.unitId === unitId && h.bed === bed;
+}
 
 // ── Units ─────────────────────────────────────────────────────
 export function subscribeUnits(onData: (u: IcuUnit[]) => void, onError: (e: Error) => void): () => void {
@@ -88,7 +109,13 @@ export async function admitPatient(args: {
     stays: [{ unitId: args.unit.id, unitName: args.unit.name, bed: args.bed, inAt: now, outAt: null }],
     problemsPreview: null, supportChips: [], fastHugsGapCount: 11, openFlagCount: 0, latestNoteId: null, updatedAt: now,
   };
-  await setDoc(doc(admCol(uid), adm.id), sanitizeForFirestore(adm));
+  await runTransaction(db, async (tx) => {
+    if (await bedHeldByOther(tx, uid, args.unit.id, args.bed, null)) {
+      throw new Error(`${args.unit.name} Bed ${args.bed} was just taken on another device. Pick another bed.`);
+    }
+    tx.set(doc(bedsCol(uid), bedKey(args.unit.id, args.bed)), { admissionId: adm.id, unitId: args.unit.id, bed: args.bed, since: now });
+    tx.set(doc(admCol(uid), adm.id), sanitizeForFirestore(adm));
+  });
   return adm;
 }
 
@@ -100,16 +127,30 @@ export async function moveBed(adm: IcuAdmission, unit: IcuUnit, bed: string, occ
   const now = new Date().toISOString();
   const stays = adm.stays.map((s) => (s.outAt ? s : { ...s, outAt: now }));
   stays.push({ unitId: unit.id, unitName: unit.name, bed, inAt: now, outAt: null });
-  await updateDoc(doc(admCol(uid), adm.id), sanitizeForFirestore({
-    unitId: unit.id, unitName: unit.name, unitType: unit.type, bed, stays, updatedAt: now,
-  }));
+  await runTransaction(db, async (tx) => {
+    if (await bedHeldByOther(tx, uid, unit.id, bed, adm.id)) {
+      throw new Error(`${unit.name} Bed ${bed} was just taken on another device. Pick another bed.`);
+    }
+    const oldLockRef = doc(bedsCol(uid), bedKey(adm.unitId, adm.bed));
+    const oldLock = await tx.get(oldLockRef);
+    tx.set(doc(bedsCol(uid), bedKey(unit.id, bed)), { admissionId: adm.id, unitId: unit.id, bed, since: now });
+    if (oldLock.exists() && (oldLock.data() as any)?.admissionId === adm.id) tx.delete(oldLockRef);
+    tx.update(doc(admCol(uid), adm.id), sanitizeForFirestore({
+      unitId: unit.id, unitName: unit.name, unitType: unit.type, bed, stays, updatedAt: now,
+    }));
+  });
 }
 
 export async function closeAdmission(adm: IcuAdmission, outcome: IcuOutcome): Promise<void> {
   const uid = uidOrThrow();
   const now = new Date().toISOString();
   const stays = adm.stays.map((s) => (s.outAt ? s : { ...s, outAt: now }));
-  await updateDoc(doc(admCol(uid), adm.id), { status: "closed", outcome, outcomeAt: now, stays, updatedAt: now });
+  await runTransaction(db, async (tx) => {
+    const lockRef = doc(bedsCol(uid), bedKey(adm.unitId, adm.bed));
+    const lock = await tx.get(lockRef);
+    tx.update(doc(admCol(uid), adm.id), { status: "closed", outcome, outcomeAt: now, stays, updatedAt: now });
+    if (lock.exists() && (lock.data() as any)?.admissionId === adm.id) tx.delete(lockRef); // bed released
+  });
 }
 
 // ── Notes ─────────────────────────────────────────────────────
@@ -142,20 +183,49 @@ export async function getLatestNote(admId: string): Promise<IcuNote | null> {
   return snap.empty ? null : (snap.docs[0].data() as IcuNote);
 }
 
-export async function saveNote(note: IcuNote): Promise<void> {
+export interface SaveResult<T> { saved: T; conflicts: string[] }
+
+/**
+ * Concurrency-safe note save (Audit P0-03): a transaction compares with what is in Firestore now.
+ * If another device saved meanwhile, both sets of changes are merged field by field (threeWayMerge);
+ * a field both devices changed keeps the already-saved value and is returned in `conflicts`.
+ * `base` = the version this device last loaded/saved (null for a note this device just created).
+ */
+async function writeNoteMerged(base: IcuNote | null, local: IcuNote, finalize?: (n: IcuNote) => IcuNote): Promise<SaveResult<IcuNote>> {
   const uid = uidOrThrow();
-  if (note.status === "signed") throw new Error("This note is signed and can no longer be edited.");
-  const next = { ...note, updatedAt: new Date().toISOString() };
-  await setDoc(doc(notesCol(uid, note.admissionId), note.id), sanitizeForFirestore(next));
-  await refreshCensus(note.admissionId, next);
+  const ref = doc(notesCol(uid, local.admissionId), local.id);
+  const result = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(ref);
+    const remote = snap.exists() ? (snap.data() as IcuNote) : null;
+    if (remote && remote.status === "signed") throw new Error("This note was signed on another device and can no longer be edited.");
+    let merged: IcuNote = local;
+    let conflicts: string[] = [];
+    if (remote && base && ((remote as any).rev || 0) !== ((base as any).rev || 0)) {
+      const m = threeWayMerge<IcuNote>(base, local, remote);
+      merged = m.merged;
+      conflicts = m.conflicts;
+    }
+    const now = new Date().toISOString();
+    let next: IcuNote = { ...merged, updatedAt: now };
+    if (finalize) next = finalize(next);
+    (next as any).rev = (((remote as any)?.rev) || 0) + 1;
+    tx.set(ref, sanitizeForFirestore(next));
+    return { saved: next, conflicts };
+  });
+  await refreshCensus(local.admissionId, result.saved);
+  return result;
 }
 
-export async function signNote(note: IcuNote): Promise<void> {
-  const uid = uidOrThrow();
-  const now = new Date().toISOString();
-  const next = { ...note, status: "signed" as const, signedAt: now, updatedAt: now };
-  await setDoc(doc(notesCol(uid, note.admissionId), note.id), sanitizeForFirestore(next));
-  await refreshCensus(note.admissionId, next);
+export async function saveNote(base: IcuNote | null, note: IcuNote): Promise<SaveResult<IcuNote>> {
+  if (note.status === "signed") throw new Error("This note is signed and can no longer be edited.");
+  return writeNoteMerged(base, note);
+}
+
+export async function signNote(base: IcuNote | null, note: IcuNote): Promise<SaveResult<IcuNote>> {
+  return writeNoteMerged(base, note, (n) => {
+    const now = new Date().toISOString();
+    return { ...n, status: "signed" as const, signedAt: now, updatedAt: now };
+  });
 }
 
 /** Task ticks are allowed on signed notes (rules permit only tasks/updatedAt to change). */
@@ -178,7 +248,7 @@ async function refreshCensus(admId: string, note: IcuNote): Promise<void> {
       updatedAt: new Date().toISOString(),
     }));
   } catch (e) {
-    // Census badges are a convenience; the note itself is already saved.
+    // The note itself is already saved; the dashboard badges will refresh on the next save.
     console.warn("[ICU] census refresh failed", e);
   }
 }

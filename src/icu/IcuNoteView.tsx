@@ -1,3 +1,4 @@
+// FILE: src/icu/IcuNoteView.tsx   (REPLACE WHOLE FILE — copy everything)
 import React, { useEffect, useMemo, useState } from "react";
 import {
    ArrowLeft, AlertTriangle, Check, ClipboardCopy, Copy, FileSignature, Keyboard, MoreHorizontal, Trash2, X,
@@ -22,6 +23,7 @@ import { closeAdmission, moveBed, saveNote, saveTasks, signNote, startNote, subs
 import IcuEntryChoice, { type IcuEntryMode } from "./IcuEntryChoice";
 import IcuScribePreview from "./IcuScribePreview";
 import { requestTour } from "../lib/coachTours";
+import { describeConflicts } from "../utils/docMerge";
 
 const IcuTrendsView = React.lazy(() => import("./IcuTrendsView"));
 const CaseChatWorkspace = React.lazy(() => import("../components/CaseChatWorkspace"));
@@ -52,6 +54,7 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     entryIntent === "manual" ? null : { mode: entryIntent === "voice" ? "speak" : "choose", text: "" };
   const [notes, setNotes] = useState<IcuNote[] | null>(null);
   const [note, setNote] = useState<IcuNote | null>(null);
+  const baseRef = React.useRef<IcuNote | null>(null); // merge base for concurrency-safe saves (Audit P0-03)
   const [tab, setTab] = useState<Tab>("note");
   const [pending, setPending] = useState<{ ext: IcuExtraction; text: string } | null>(null);
   const [extracting, setExtracting] = useState(false);
@@ -80,9 +83,10 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
   useEffect(() => {
     if (!notes || !notes.length) return;
     const latest = notes[0];
+    // Adopt the saved version only if it is newer; it then becomes the merge base (Audit P0-03).
     setNote((cur) => {
-      if (!cur || cur.id !== latest.id) return latest;
-      return latest.updatedAt > cur.updatedAt ? latest : cur;
+      if (!cur || cur.id !== latest.id || latest.updatedAt > cur.updatedAt) { baseRef.current = latest; return latest; }
+      return cur;
     });
   }, [notes]);
 
@@ -124,14 +128,27 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     if (note && !entry && !pending) requestTour("icunote");
   }, [note?.id, entry, pending]);
 
+  // Concurrency-safe saving (Audit P0-03): saves run one after another and merge with changes
+  // another device saved meanwhile. baseRef = the version this screen last loaded or saved.
+  const saveChain = React.useRef<Promise<unknown>>(Promise.resolve());
+  const reportConflicts = (conflicts: string[], saved: IcuNote) => {
+    if (!conflicts.length) return;
+    setNote(saved);
+    notify("Changed on another device", `Kept the version already saved for: ${describeConflicts(conflicts)}. Please check and re-enter your change if needed.`, "warning");
+  };
   const persist = async (next: IcuNote) => {
     if (next.status === "signed") return;
     setNote(next);
-    try {
-      await saveNote(next);
-    } catch (e: any) {
-      notify("Not saved", e?.message || "Check your connection and try again.", "warning");
-    }
+    saveChain.current = saveChain.current.then(async () => {
+      try {
+        const r = await saveNote(baseRef.current, next);
+        baseRef.current = r.saved;
+        reportConflicts(r.conflicts, r.saved);
+      } catch (e: any) {
+        notify("Not saved", e?.message || "Check your connection and try again.", "warning");
+      }
+    });
+    await saveChain.current;
   };
 
   const update = (fn: (n: IcuNote) => void) => {
@@ -146,6 +163,7 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     setStarting(true);
     try {
       const n = await startNote(admission, doctorName);
+      baseRef.current = n;
       setNote(n);
       setTab("note");
       autoEntryShownFor.current = n.id;
@@ -203,7 +221,11 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
       : "Sign this note? A signed note can no longer be edited.";
     if (!window.confirm(msg)) return;
     try {
-      await signNote(note);
+      await saveChain.current; // let pending edits land first
+      const r = await signNote(baseRef.current, note);
+      baseRef.current = r.saved;
+      setNote(r.saved);
+      if (r.conflicts.length) reportConflicts(r.conflicts, r.saved);
       notify("Note signed", `${admission.unitName} · Bed ${admission.bed}`, "success");
     } catch (e: any) {
       notify("Could not sign", e?.message || "Please try again.", "warning");
@@ -221,7 +243,7 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     setNote(next);
     try {
       if (note.status === "signed") await saveTasks(next);
-      else await saveNote(next);
+      else await persist(next);
     } catch (e: any) {
       notify("Task not saved", e?.message || "", "warning");
     }

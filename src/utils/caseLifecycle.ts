@@ -1,3 +1,4 @@
+// FILE: src/utils/caseLifecycle.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
@@ -89,6 +90,13 @@ export function isCaseEligibleFor24hArchive(c: ClinicalCase, now = new Date()): 
   // Rule 2: Never archive formally discharged or finalized records
   if (c.status === "Discharged") return false;
   if (c.dischargeInfo?.summaryStatus === "FINALIZED") return false;
+
+  // Rule 3 (Audit P0-01, 1 Dec 2026): documentation completeness and physical presence are independent.
+  // A case with ANY documented clinical content is a real patient — it is NEVER archived by time alone
+  // (e.g. a patient boarding in the ER for >24 h awaiting an ICU bed). It leaves the active list only through
+  // an explicit disposition (discharge / admit / refer / LAMA / death) or a manual HOD archive.
+  // Only empty shells (nothing documented) are eligible for the automatic 24 h soft-archive.
+  if (hasAnyClinicalContent(c)) return false;
 
   // Rule 4: Only incomplete/draft cases are eligible
   const pending = getCasePendingStatus(c);
