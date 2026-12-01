@@ -87,9 +87,11 @@ t("P0-03: ICU and OPD saves go through transactions with a merge", () => {
   for (const p of ["src/icu/icuStore.ts", "src/opd/opdStore.ts"]) {
     const s = src(p);
     assert.match(s, /runTransaction/);
-    assert.match(s, /threeWayMerge/);
-    assert.match(s, /\.rev = /);
+    assert.match(s, /planMergedWrite/); // merge + rev now live in the shared transaction body (Residual R5–R7)
   }
+  const mw = src("src/utils/mergedWrite.ts");
+  assert.match(mw, /threeWayMerge/);
+  assert.match(mw, /\.rev = /);
   assert.match(src("src/icu/IcuNoteView.tsx"), /saveNote\(baseRef\.current/);
   assert.match(src("src/opd/OpdVisitView.tsx"), /saveVisit\(baseRef\.current/);
 });

@@ -191,7 +191,7 @@ t("13. new dictation contradicting a corrected field → conflict; clinician val
   assert.equal(r.next.core.exam.cardiovascular.text, "Soft ejection systolic murmur");
   assert.deepEqual(r.conflicts.map((c) => c.key).sort(), ["exam:cardiovascular", `rx:${id}:dose`].sort());
   assert.equal(r.conflicts.find((c) => c.key === `rx:${id}:dose`)!.proposed, "20 mg");
-  assert.match(view, /Decide the highlighted conflicts first/);
+  assert.match(src("src/opd/opdApplyPlan.ts"), /Decide the highlighted conflicts first/); // Apply decision moved to opdApplyPlan (Residual R7)
 });
 
 // 14 ─ Discard leaves the visit unchanged
@@ -208,7 +208,8 @@ t("14. Discard writes nothing", () => {
 t("15. Apply saves the reviewed draft (flushes the open edit first); nothing written, signed or confirmed before", () => {
   const apply = view.slice(view.indexOf("const applyReview"), view.indexOf("const handleSign"));
   assert.match(apply, /activeElement as HTMLElement \| null\)\?\.blur/);
-  assert.match(apply, /await saveExact\(latest \|\| cur\.base, draft\)/);
+  assert.match(apply, /await saveExact\(plan\.base, plan\.draft\)/);
+  assert.match(view, /saveVisit\(base, next, \{ abortOnConflict: true \}\)/, "Apply is all-or-nothing (Residual R7)");
   assert.ok(!/signVisit|confirmed = true/.test(apply));
   const ext_ = view.slice(view.indexOf("const runExtract"), view.indexOf("// ── Editable preview actions"));
   assert.ok(!/saveVisit|persist\(|saveExact|startNewPatientVisit|startFollowUpVisit/.test(ext_), "extraction does not write");
@@ -219,7 +220,7 @@ t("15. Apply saves the reviewed draft (flushes the open edit first); nothing wri
 // 16 ─ Failed saves keep edits
 t("16. a failed save keeps the preview and the edits, with retry", () => {
   const apply = view.slice(view.indexOf("const applyReview"), view.indexOf("const handleSign"));
-  assert.match(apply, /if \(!r\.ok \|\| !r\.saved\) \{\s*if \(now\) setReviewBoth\(\{ \.\.\.now, saving: false, saveError:/);
+  assert.match(apply, /if \(!r\.ok \|\| !r\.saved\) \{\s*setReviewBoth\(\{ \.\.\.now, saving: false, saveError:/);
   assert.ok(apply.indexOf("setReviewBoth(null)") > apply.indexOf("if (!r.ok"), "draft cleared only after a confirmed save");
   assert.match(prev, /saveError &&/);
 });
@@ -227,21 +228,21 @@ t("16. a failed save keeps the preview and the edits, with retry", () => {
 // 17 ─ Concurrent updates detected
 t("17. concurrent change on another device → both versions offered, never silently overwritten", () => {
   const base = mk(); (base as any).rev = 1;
-  const remote = set(base, "advice", "Walk daily"); (remote as any).rev = 2;
+  const remote = set(set(base, "advice", "Walk daily"), "cc", "Vertigo"); (remote as any).rev = 2;
   const mine = set(set(base, "advice", "Avoid driving"), "cc", "Giddiness");
   const m = threeWayMerge(base, mine, remote, new Set(["updatedAt", "rev", "ccPreview", "openFlagCount", "unconfirmedRxCount"]));
-  assert.deepEqual(m.conflicts, ["core.advice"]);
-  assert.equal((m.merged as OpdVisit).core.chiefComplaint, "Giddiness", "non-conflicting edit merged");
-  assert.match(view, /concurrent: \{ remote: latest, merged: m\.merged, paths: m\.conflicts \}/);
+  assert.deepEqual(m.conflicts, ["core.chiefComplaint"], "same field = conflict");
+  assert.deepEqual((m.merged as OpdVisit).core.advice, ["Walk daily", "Avoid driving"], "list additions from both devices kept (Residual R5)");
+  assert.match(view, /setReviewBoth\(\{ \.\.\.cur, concurrent: plan\.concurrent/);
   assert.match(prev, /Keep my reviewed version/);
 });
 
 // 18 ─ Signed visits protected
 t("18. signed visit: preview cannot apply; store refuses signed writes", () => {
   const apply = view.slice(view.indexOf("const applyReview"), view.indexOf("const handleSign"));
-  assert.match(apply, /visit\.status === "signed" \|\| latest\?\.status === "signed"/);
-  const store = src("src/opd/opdStore.ts");
-  assert.match(store, /remote\.status === "signed"\) throw/);
+  assert.match(apply, /visit\.status === "signed"/);
+  assert.match(src("src/opd/opdApplyPlan.ts"), /latest\?\.status === "signed"/);
+  assert.match(src("src/utils/mergedWrite.ts"), /remote\.status === "signed"\) throw/); // shared store transaction body
   assert.match(view, /if \(readOnly\) \{ notify\("Visit is signed"/);
 });
 
