@@ -2471,13 +2471,13 @@ ${deidentifyText(rawData.resuscitationDetails || "Not documented").deidentified}
         ? rawData.ward.slice(0, 40).map((l: any) => deidentifyText(String(l || "").slice(0, 700)).deidentified).filter((l: string) => l.trim())
         : [];
       contextSummaryText = `=== DOCTOR'S OPEN BEDS (${wardLines.length}) ===\nEach line lists only what is documented for that bed. A missing item means NOT DOCUMENTED, never normal and never absent in the patient. Do not guess it.\n${wardLines.map((l) => `- ${l}`).join("\n") || "No open beds."}\n===================================`;
-    } else if (effectiveContextType === "icu") {
+   } else if (effectiveContextType === "icu") {
       // ICU stay: the whole record goes into the system instruction below (buildIcuDiscussSystem)
       contextSummaryText = "";
-    } else {
-      } else if (effectiveContextType === "opd") {
+    } else if (effectiveContextType === "opd") {
       // OPD patient: the whole record goes into the system instruction below (buildOpdDiscussSystem)
       contextSummaryText = "";
+    } else {
       // Default: 'case'
       const pat = rawData?.patient || {};
       const vit = rawData?.vitals || {};
