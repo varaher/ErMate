@@ -1,3 +1,4 @@
+// FILE: src/components/shared/ModeSwitcher.tsx   (copy everything below this line — new file or replace whole file)
 import React from "react";
 import { Activity, HeartPulse, Stethoscope } from "lucide-react";
 import type { WorkArea } from "../../types";
@@ -12,11 +13,11 @@ interface Props {
 const MODES: { id: WorkArea; label: string; icon: React.ElementType; soon?: boolean }[] = [
   { id: "ER", label: "ER", icon: Activity },
   { id: "ICU", label: "ICU", icon: HeartPulse },
-  { id: "OPD", label: "OPD", icon: Stethoscope, soon: true },
+  { id: "OPD", label: "OPD", icon: Stethoscope },
 ];
 
 /**
- * ER · ICU · OPD mode switch. Shown on the Home dashboard and the ICU screen.
+ * ER · ICU · OPD mode switch. Shown on the Home dashboard, the ICU screen and the OPD screen.
  * Switching opens that mode immediately; the parent saves it as the doctor's work area.
  */
 export default function ModeSwitcher({ value, onChange, disabled, className = "" }: Props) {

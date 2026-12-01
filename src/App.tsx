@@ -1,3 +1,4 @@
+// FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
 import { displayTimeForUpdate } from "./mate/clinicianUpdateStamp";
 import { resolveWorkspaceForUser } from "./utils/workspaceResolver";
 import { resolveDraftHpi } from "./utils/historyFields";
@@ -9,7 +10,7 @@ import {
   Settings, HelpCircle, FileWarning,  Trophy, ClipboardList, Zap, Moon, Sun, Users,
   Search, X, TrendingUp, Bell, BellRing, Trash2, Check, Mic, ShieldCheck, RefreshCw,
   Download, Smartphone, Building2, UserCheck, CheckCircle2, Terminal, MessageSquare,
-   MoreHorizontal, Wrench, Award, AlertCircle, HeartPulse
+   MoreHorizontal, Wrench, Award, AlertCircle, HeartPulse, Stethoscope
 } from "lucide-react";
 
 import { 
@@ -35,6 +36,7 @@ const CaseSheetView = React.lazy(() => import("./components/CaseSheetView"));
 const IcuHomeView = React.lazy(() => import("./icu/IcuHomeView"));
 const IcuCasesView = React.lazy(() => import("./icu/IcuCasesView"));
 const IcuHandoverView = React.lazy(() => import("./icu/IcuHandoverView"));
+const OpdHomeView = React.lazy(() => import("./opd/OpdHomeView"));
 import ModeSwitcher from "./components/shared/ModeSwitcher";
 import type { WorkArea } from "./types";
 const CaseSheetPrintView = React.lazy(() => import("./components/CaseSheetPrintView"));
@@ -507,7 +509,7 @@ useEffect(() => {
 
   // Navigation
   const [activeTab, setActiveTab] = useState<
-     "dashboard" | "analytics" | "admin" | "handover" | "cases" | "learn" | "profile" | "emdrugs" | "directory" | "mlc" | "tools" | "more" | "team" | "logbook" | "icu"
+     "dashboard" | "analytics" | "admin" | "handover" | "cases" | "learn" | "profile" | "emdrugs" | "directory" | "mlc" | "tools" | "more" | "team" | "logbook" | "icu" | "opd"
   >("dashboard");
   const [discussionModalCase, setDiscussionModalCase] = useState<ClinicalCase | null>(null);
   const [caseChatInitialMode, setCaseChatInitialMode] = useState<"discuss" | "rounds">("discuss");
@@ -6705,6 +6707,7 @@ const handleSignOut = async () => {
     // Work area chosen at registration: open the doctor's own panel once per sign-in.
   const workAreaRoutedRef = useRef<string | null>(null);
   const isIcuUser = profile?.workArea === "ICU";
+  const isOpdUser = profile?.workArea === "OPD";
   useEffect(() => {
     if (!isLoggedIn) {
       workAreaRoutedRef.current = null;
@@ -6715,12 +6718,12 @@ const handleSignOut = async () => {
     if (!profile?.onboardingComplete) return;
     workAreaRoutedRef.current = uid;
     if (profile.workArea === "ICU") setActiveTab("icu");
+    if (profile.workArea === "OPD") setActiveTab("opd");
   }, [isLoggedIn, profile?.onboardingComplete, profile?.workArea]);
 
-  // ER · ICU · OPD switch (Home + ICU screen): open the mode now and remember it.
+  // ER · ICU · OPD switch (Home, ICU and OPD screens): open the mode now and remember it.
   const handleSwitchMode = async (mode: WorkArea) => {
-    if (mode === "OPD") return; // not built yet
-    setActiveTab(mode === "ICU" ? "icu" : "dashboard");
+    setActiveTab(mode === "ICU" ? "icu" : mode === "OPD" ? "opd" : "dashboard");
     setProfile((p) => ({ ...p, workArea: mode }));
     const uid = auth.currentUser?.uid;
     if (!uid) return;
@@ -7179,6 +7182,8 @@ const handleSignOut = async () => {
                       const roleTabs = getRoleNavTabs();
             const baseTabs = isIcuUser
               ? [{ id: "icu", label: "ICU", icon: HeartPulse }, ...roleTabs]
+              : isOpdUser
+              ? [{ id: "opd", label: "OPD", icon: Stethoscope }, ...roleTabs]
               : roleTabs;
             return isAdminUser
               ? [...baseTabs, { id: "admin", label: "Admin Panel", icon: ShieldCheck }]
@@ -7215,6 +7220,8 @@ const handleSignOut = async () => {
                    {[
             isIcuUser
               ? { id: "icu", label: "ICU", icon: HeartPulse }
+              : isOpdUser
+              ? { id: "opd", label: "OPD", icon: Stethoscope }
               : { id: "dashboard", label: "Dashboard", icon: Activity },
             { id: "cases", label: "Cases", icon: ClipboardList },
             { id: "scribe", label: "Scribe", icon: Sparkles },
@@ -7230,6 +7237,7 @@ const handleSignOut = async () => {
               if (isScribeActive) return false;
                             if (tab.id === "dashboard") return activeTab === "dashboard";
               if (tab.id === "icu") return activeTab === "icu";
+              if (tab.id === "opd") return activeTab === "opd";
               if (tab.id === "cases") return activeTab === "cases";
               if (tab.id === "handover") return activeTab === "handover";
               if (tab.id === "more") {
@@ -7646,6 +7654,14 @@ const handleSignOut = async () => {
                     setQuickDischargeText("");
                     setShowQuickDischarge(true);
                   }}
+                  notify={(title, message, type) => triggerNotification(title, message, type)}
+                />
+              )}
+
+              {activeTab === "opd" && (
+                <OpdHomeView
+                  profile={profile}
+                  onSwitchMode={handleSwitchMode}
                   notify={(title, message, type) => triggerNotification(title, message, type)}
                 />
               )}

@@ -1,3 +1,4 @@
+// FILE: src/hooks/useBoundChat.ts   (copy everything below this line — new file or replace whole file)
 import { useState, useEffect } from 'react';
 import {
   doc,
@@ -24,7 +25,7 @@ import {
 } from '../utils/caseDebrief';
 
 export interface ChatContext {
-  type: 'case' | 'handover' | 'discharge' | 'mortality_audit' | 'reference' | 'general' | 'rounds' | 'icu';
+  type: 'case' | 'handover' | 'discharge' | 'mortality_audit' | 'reference' | 'general' | 'rounds' | 'icu' | 'opd';
   id: string; // parent record ID or user reference ID
   data: Record<string, any>; // full record data or reference state
   pendingClinicalContext?: Record<string, any>; // unapplied Scribe extraction for same case
@@ -327,6 +328,7 @@ export function useBoundChat(context: ChatContext, initialModeOverride?: 'discus
     if (!updatePayload || !context.id) return;
     // ICU notes change only through the doctor's own dictation — never from chat
     if (context.type === 'icu') { setPendingUpdates(null); return; }
+    if (context.type === 'opd') { setPendingUpdates(null); return; } // OPD notes change only through the doctor's own dictation
 
     try {
       let collectionName = `${context.type}s`;

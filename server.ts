@@ -55,6 +55,7 @@ import teamRouter from "./server/routes/team.routes.ts";
 import mateRouter from "./server/routes/mate.routes.ts";
 import protocolFlagsRouter from "./server/routes/protocolFlags.routes.ts";
 import icuRouter from "./server/routes/icu.routes.ts";
+import opdRouter from "./server/routes/opd.routes.ts";
 import hpiRouter from "./server/routes/hpi.routes.ts";
 
 import { generateMortalityAudit, generateMortalityAuditDocx } from "./server/mortalityAudit.ts";
@@ -75,6 +76,7 @@ import OpenAI from "openai";
 import { deidentifyText } from "./server/deidentify.ts";
 import { stripDayMarkersDeep } from "./server/dayMarkers.ts";
 import { isIcuPayload, buildIcuRoundsPrompt, ICU_ROUNDS_SYSTEM, buildIcuDiscussSystem } from "./server/icuDiscussPrompt.ts";
+import { isOpdPayload, buildOpdDiscussSystem } from "./server/opdDiscussPrompt.ts";
 import { toSafeHandoverAiInput, getOriginalHandoverIdentity } from "./server/handoverAiInput.ts";
 import { convertAndChunkAudioToWav } from "./server/audioConvert.ts";
 import { sarvamSpeechToText, sarvamSpeechToTextTranslate, isErMateAvailable } from "./server/sarvamClient.ts";
@@ -208,7 +210,7 @@ app.use("/api/mate", mateRouter);
 app.use("/api/protocol-flags", protocolFlagsRouter);
 app.use("/api/case-sheet", hpiRouter); // HPI written from the whole case (server/caseSummaryHpi.ts)
 app.use(icuRouter);
-
+app.use(opdRouter);
 const upload = multer({ storage: multer.memoryStorage() });
 
 // Lazy initializer for Anthropic Claude
@@ -2473,6 +2475,9 @@ ${deidentifyText(rawData.resuscitationDetails || "Not documented").deidentified}
       // ICU stay: the whole record goes into the system instruction below (buildIcuDiscussSystem)
       contextSummaryText = "";
     } else {
+      } else if (effectiveContextType === "opd") {
+      // OPD patient: the whole record goes into the system instruction below (buildOpdDiscussSystem)
+      contextSummaryText = "";
       // Default: 'case'
       const pat = rawData?.patient || {};
       const vit = rawData?.vitals || {};
@@ -2686,6 +2691,8 @@ RULES:
 6. For detailed reasoning about one patient, tell the doctor to open the bed and use "Ask: this case".`;
     } else if (effectiveContextType === "icu") {
       discussionSystemInstruction = buildIcuDiscussSystem(isIcuPayload(rawData) ? rawData : { icuRecord: "No ICU notes documented yet." });
+   } else if (effectiveContextType === "opd") {
+      discussionSystemInstruction = buildOpdDiscussSystem(isOpdPayload(rawData) ? rawData : { opdRecord: "No OPD notes documented yet." });
     } else {
       discussionSystemInstruction = `
 You are ErMate AI — Senior Emergency Medicine Consultant and Clinical Educator (Claude 3.5 Sonnet).
@@ -2749,7 +2756,7 @@ YOUR CRITICAL GUIDELINES:
         }
       }
       // ICU notes change only through the doctor's own dictation — never a one-tap AI update
-      if (effectiveContextType === "icu") suggestedUpdate = null;
+      if (effectiveContextType === "icu" || effectiveContextType === "opd") suggestedUpdate = null;
 
       return res.json({
         success: true,

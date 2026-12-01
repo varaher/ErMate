@@ -1,3 +1,4 @@
+// FILE: src/lib/access.ts   (copy everything below this line — new file or replace whole file)
 /**
  * Access rules: ErMate Free / ErMate Pro (26 Nov 2026 business model).
  *
@@ -137,7 +138,7 @@ export function computeAccess(input: AccessInput): AccessResult {
 
 export type ProFeature =
   | "er-guide-full" | "vent-graphics" | "handbook" | "simulations"
-  | "handover" | "icu" | "rounds" | "analytics" | "logbook-export" | "teams-create";
+  | "handover" | "icu" | "opd" | "rounds" | "analytics" | "logbook-export" | "teams-create";
 
 export const PRO_FEATURES: Record<ProFeature, string> = {
   "er-guide-full": "Full ER Guide",
@@ -146,6 +147,7 @@ export const PRO_FEATURES: Record<ProFeature, string> = {
   "simulations": "Clinical simulations",
   "handover": "Shift handover",
   "icu": "ICU mode",
+  "opd": "OPD mode",
   "rounds": "ICU rounds",
   "analytics": "Analytics",
   "logbook-export": "Log book export",
