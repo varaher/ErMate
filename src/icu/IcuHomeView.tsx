@@ -7,6 +7,9 @@ import { admitPatient, createUnit, subscribeActiveAdmissions, subscribeUnits } f
 import { icuDayNumber } from "./icuLogic";
 import { DischargePasteRow } from "../components/dischargepasterow";
 import { guardPro } from "../lib/entitlements";
+import VoiceManualTiles from "../components/shared/VoiceManualTiles";
+
+type Intent = "voice" | "manual";
 
 const IcuNoteView = React.lazy(() => import("./IcuNoteView"));
 const IcuRoundsView = React.lazy(() => import("./IcuRoundsView"));
@@ -35,6 +38,10 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
   const [roundsUnitId, setRoundsUnitId] = useState<string | null>(null);
   const [showUnitSetup, setShowUnitSetup] = useState(false);
   const [admitBed, setAdmitBed] = useState<string | null>(null);
+  // Which home tile started this: Voice scribe or Manual entry. null = opened from a bed card.
+  const [intent, setIntent] = useState<Intent | null>(null);
+  const [bedPicker, setBedPicker] = useState<Intent | null>(null);
+  const [noteIntent, setNoteIntent] = useState<Intent | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -57,6 +64,15 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
   const occupiedBeds = useMemo(() => new Set(admissions.map((a) => `${a.unitId}|${a.bed}`)), [admissions]);
   const openAdmission = admissions.find((a) => a.id === openAdmissionId) || null;
   const roundsUnit = units?.find((u) => u.id === roundsUnitId) || null;
+
+  // Voice scribe / Manual entry tiles: pick the bed (automatic when only one is free), then open the note.
+  const startFromTile = (which: Intent) => {
+    if (!guardPro("icu") || !unit) return;
+    const free = unit.beds.filter((b) => !occupiedBeds.has(`${unit.id}|${b}`));
+    if (free.length === 0) { notify("No free bed", `All beds in ${unit.name} are occupied. Open a bed to continue its note.`, "info"); return; }
+    if (free.length === 1) { setIntent(which); setAdmitBed(free[0]); return; }
+    setBedPicker(which);
+  };
 
   if (roundsUnit && units) {
     return (
@@ -82,8 +98,9 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
           units={units}
           occupiedBeds={occupiedBeds}
           profile={profile}
-          onBack={() => setOpenAdmissionId(null)}
+          onBack={() => { setOpenAdmissionId(null); setNoteIntent(null); }}
           notify={notify}
+          entryIntent={noteIntent}
         />
       </Suspense>
     );
@@ -172,6 +189,12 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
             </button>
           </div>
 
+          <VoiceManualTiles coachPrefix="icu"
+            voiceHint="Dictate the ICU note"
+            manualHint="Type the note yourself"
+            onVoice={() => startFromTile("voice")}
+            onManual={() => startFromTile("manual")} />
+
           <div className="grid grid-cols-3 gap-2">
             <Stat value={unitAdmissions.length} label="Occupied" />
             <Stat value={gapTotal} label="FAST HUGS gaps" tone={gapTotal ? "amber" : undefined} />
@@ -196,7 +219,7 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
                         <span className="w-11 h-11 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-bold flex items-center justify-center">{bed}</span>
                         <span className="text-sm text-slate-600 dark:text-slate-400">Empty</span>
                       </div>
-                      <button type="button" onClick={() => { if (guardPro("icu")) setAdmitBed(bed); }}
+                      <button type="button" onClick={() => { if (guardPro("icu")) { setIntent(null); setAdmitBed(bed); } }}
                         className="min-h-[40px] px-3 rounded-xl bg-emerald-600 text-white text-xs font-semibold">
                         Admit
                       </button>
@@ -204,7 +227,7 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
                   );
                 }
                 return (
-                  <button key={bed} type="button" onClick={() => setOpenAdmissionId(adm.id)}
+                  <button key={bed} type="button" onClick={() => { setNoteIntent(null); setOpenAdmissionId(adm.id); }}
                     className={`${card} w-full text-left p-3 space-y-2 hover:border-purple-300 dark:hover:border-purple-700`}>
                     <div className="flex items-center gap-3">
                       <span className="w-11 h-11 rounded-xl bg-purple-600 text-white font-bold flex items-center justify-center">{bed}</span>
@@ -239,15 +262,27 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
         </>
       )}
 
+      {bedPicker && unit && (
+        <BedPicker
+          unit={unit}
+          freeBeds={unit.beds.filter((b) => !occupiedBeds.has(`${unit.id}|${b}`))}
+          intent={bedPicker}
+          onCancel={() => setBedPicker(null)}
+          onPick={(b) => { setIntent(bedPicker); setBedPicker(null); setAdmitBed(b); }}
+        />
+      )}
+
       {admitBed && unit && (
         <AdmitSheet
           unit={unit}
           bed={admitBed}
-          onCancel={() => setAdmitBed(null)}
+          onCancel={() => { setAdmitBed(null); setIntent(null); }}
           onAdmit={async (form) => {
             try {
               const adm = await admitPatient({ unit, bed: admitBed, occupiedBeds, ...form });
               setAdmitBed(null);
+              setNoteIntent(intent);
+              setIntent(null);
               setOpenAdmissionId(adm.id);
             } catch (e: any) {
               notify("Could not admit", e?.message || "Please try again.", "warning");
@@ -255,6 +290,28 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
           }}
         />
       )}
+    </div>
+  );
+}
+
+function BedPicker({ unit, freeBeds, intent, onPick, onCancel }: { unit: IcuUnit; freeBeds: string[]; intent: Intent; onPick: (bed: string) => void; onCancel: () => void }) {
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-end md:items-center justify-center" role="dialog" aria-modal="true" aria-label="Choose a bed">
+      <div className="w-full md:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 space-y-3 max-h-[90vh] overflow-y-auto">
+        <div className="flex items-center justify-between">
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">{intent === "voice" ? "Voice scribe" : "Manual entry"} · {unit.name}</h2>
+          <button type="button" onClick={onCancel} aria-label="Close" className="p-2 text-slate-500"><X className="w-4 h-4" /></button>
+        </div>
+        <p className="text-sm text-slate-600 dark:text-slate-400">Which bed?</p>
+        <div className="grid grid-cols-4 gap-2">
+          {freeBeds.map((b) => (
+            <button key={b} type="button" onClick={() => onPick(b)}
+              className="min-h-[48px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white font-bold hover:border-emerald-500">
+              {b}
+            </button>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
@@ -307,7 +364,6 @@ function AdmitSheet({ unit, bed, onAdmit, onCancel }: {
   onAdmit: (f: { patientLabel: string; uhid?: string; ageYears: number | null; sex: "M" | "F" | "Other" | null; source: IcuAdmissionSource }) => Promise<void>;
 }) {
   const [patientLabel, setPatientLabel] = useState("");
-  const [uhid, setUhid] = useState("");
   const [age, setAge] = useState("");
   const [sex, setSex] = useState<"" | "M" | "F" | "Other">("");
   const [source, setSource] = useState<IcuAdmissionSource>("ER");
@@ -319,7 +375,7 @@ function AdmitSheet({ unit, bed, onAdmit, onCancel }: {
           e.preventDefault();
           setBusy(true);
           const ageNum = age.trim() === "" ? null : Number(age);
-          await onAdmit({ patientLabel, uhid, ageYears: ageNum !== null && Number.isFinite(ageNum) ? ageNum : null, sex: sex || null, source });
+          await onAdmit({ patientLabel: patientLabel.trim() || `Bed ${bed}`, ageYears: ageNum !== null && Number.isFinite(ageNum) ? ageNum : null, sex: sex || null, source });
           setBusy(false);
         }}>
         <div className="flex items-center justify-between">
@@ -328,8 +384,8 @@ function AdmitSheet({ unit, bed, onAdmit, onCancel }: {
           </h2>
           <button type="button" onClick={onCancel} aria-label="Close" className="p-2 text-slate-500"><X className="w-4 h-4" /></button>
         </div>
-        <label className="block space-y-1"><span className={label}>Patient name / label *</span>
-          <input className={input} value={patientLabel} onChange={(e) => setPatientLabel(e.target.value)} maxLength={100} required />
+        <label className="block space-y-1"><span className={label}>Bed label (optional, no names)</span>
+          <input className={input} value={patientLabel} onChange={(e) => setPatientLabel(e.target.value)} maxLength={100} placeholder={`Bed ${bed}`} />
         </label>
         <div className="grid grid-cols-3 gap-2">
           <label className="block space-y-1 col-span-1"><span className={label}>Age</span>
@@ -341,9 +397,6 @@ function AdmitSheet({ unit, bed, onAdmit, onCancel }: {
             </select>
           </label>
         </div>
-        <label className="block space-y-1"><span className={label}>UHID (optional)</span>
-          <input className={input} value={uhid} onChange={(e) => setUhid(e.target.value)} maxLength={40} />
-        </label>
         <label className="block space-y-1"><span className={label}>Admitted from</span>
           <select className={input} value={source} onChange={(e) => setSource(e.target.value as IcuAdmissionSource)}>
             {ICU_SOURCES.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}

@@ -1,4 +1,3 @@
-// FILE: verify_opd_mode.ts   (NEW FILE — copy everything)
 /**
  * OPD Mode Phase 1 — logic verification (no network, no Firebase).
  * Run: npx tsx verify_opd_mode.ts
@@ -257,3 +256,21 @@ test("Server wiring: route mounted, OPD Discuss path, no Gemini", () => {
 });
 
 console.log(`\n${passed} OPD checks passed.`);
+// ── Home tiles: purple Voice scribe left, green Manual entry right (ICU and OPD, 1 Dec 2026)
+{
+  const fs = await import("node:fs");
+  const r = (p: string) => fs.readFileSync(p, "utf8");
+  const tiles = r("src/components/shared/VoiceManualTiles.tsx");
+  const okT = (n: string, c: boolean) => { console.log(`${c ? "PASS" : "FAIL"} ${n}`); if (!c) process.exitCode = 1; };
+  okT("tiles: voice first (left), manual second (right)", tiles.indexOf("Voice scribe") < tiles.indexOf("Manual entry"));
+  okT("tiles: voice purple, manual green", /purple-500 to-purple-700[\s\S]*Voice scribe/.test(tiles) && /emerald-500 to-emerald-700[\s\S]*Manual entry/.test(tiles));
+  okT("tiles: two columns", tiles.includes("grid-cols-2"));
+  for (const [n, p] of [["ICU", "src/icu/IcuHomeView.tsx"], ["OPD", "src/opd/OpdHomeView.tsx"]]) {
+    const s = r(p);
+    okT(`${n} home uses the two tiles`, s.includes("<VoiceManualTiles"));
+    okT(`${n} tiles are Pro-gated`, new RegExp(`guardPro\\("${n.toLowerCase()}"\\)`).test(s));
+  }
+  okT("ICU admit sheet no longer asks for name or UHID", !/Patient name/.test(r("src/icu/IcuHomeView.tsx")) && !/UHID/.test(r("src/icu/IcuHomeView.tsx")));
+  okT("manual intent skips the choose sheet (ICU, OPD)", /entryIntent === "manual" \? null/.test(r("src/icu/IcuNoteView.tsx")) && /entryIntent === "manual"\) return/.test(r("src/opd/OpdVisitView.tsx")));
+  okT("voice intent opens the recorder (ICU, OPD)", /entryIntent === "voice" \? "speak"/.test(r("src/icu/IcuNoteView.tsx")) && /entryIntent === "voice" \? "speak"/.test(r("src/opd/OpdVisitView.tsx")));
+}

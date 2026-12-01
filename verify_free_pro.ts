@@ -94,7 +94,7 @@ t("8. presented as Pro Starter, not an activation fee", card.includes("ErMate Pr
 
   // 14. Patient care never interrupted
   const icu = read("src/icu/IcuHomeView.tsx");
-  t("14. admitted ICU patients still open", icu.includes("onClick={() => setOpenAdmissionId(adm.id)}"));
+  t("14. admitted ICU patients still open", /onClick=\{\(\) => \{ setNoteIntent\(null\); setOpenAdmissionId\(adm\.id\); \}\}/.test(icu) && !/guardPro[^\n]*setOpenAdmissionId\(adm/.test(icu));
   t("14. handover continuity within 24 h", hasRecentHandover([new Date(NOW - 3 * 3600000).toISOString()], NOW) && !hasRecentHandover([new Date(NOW - 30 * 3600000).toISOString()], NOW) && !hasRecentHandover([undefined, "x"], NOW));
   t("14. existing cases stay editable", app.includes("isExistingPersistentCase"));
   t("14. trial-end text promises free documentation", trialMilestone(expiredTrial) === 0 && trialPopupText(0, 0, "").big === "ErMate Free" && LOCKED_BODY.includes("stay free"));

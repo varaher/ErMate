@@ -36,6 +36,8 @@ interface Props {
   profile: UserProfile | null;
   onBack: () => void;
   notify: Notify;
+  /** Set when the doctor picked Voice scribe or Manual entry on the ICU home. */
+  entryIntent?: "voice" | "manual" | null;
 }
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
@@ -45,7 +47,9 @@ const ND = "Not documented";
 
 const isToday = (iso: string) => new Date(iso).toDateString() === new Date().toDateString();
 
-export default function IcuNoteView({ admission, units, occupiedBeds, profile, onBack, notify }: Props) {
+export default function IcuNoteView({ admission, units, occupiedBeds, profile, onBack, notify, entryIntent }: Props) {
+  const firstEntry = (): { mode: IcuEntryMode; text: string } | null =>
+    entryIntent === "manual" ? null : { mode: entryIntent === "voice" ? "speak" : "choose", text: "" };
   const [notes, setNotes] = useState<IcuNote[] | null>(null);
   const [note, setNote] = useState<IcuNote | null>(null);
   const [tab, setTab] = useState<Tab>("note");
@@ -112,7 +116,7 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
     if (note.createdAt !== note.updatedAt) return;
     if (autoEntryShownFor.current === note.id) return;
     autoEntryShownFor.current = note.id;
-    setEntry({ mode: "choose", text: "" });
+    setEntry(firstEntry());
   }, [note?.id, note?.status, note?.createdAt, note?.updatedAt]);
 
   // Walkthrough for the note screen, once nothing is covering it.
@@ -145,7 +149,7 @@ export default function IcuNoteView({ admission, units, occupiedBeds, profile, o
       setNote(n);
       setTab("note");
       autoEntryShownFor.current = n.id;
-      setEntry({ mode: "choose", text: "" });
+      setEntry(firstEntry());
     } catch (e: any) {
       notify("Could not start note", e?.message || "Please try again.", "warning");
     } finally {

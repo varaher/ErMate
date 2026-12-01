@@ -1,4 +1,3 @@
-// FILE: src/opd/OpdVisitView.tsx   (copy everything below this line — new file or replace whole file)
 import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowLeft, AlertTriangle, Check, ClipboardCopy, Copy, FileSignature, Keyboard, MessageSquare, Plus, Printer,
@@ -37,6 +36,8 @@ interface Props {
   profile: UserProfile | null;
   onBack: () => void;
   notify: Notify;
+  /** Set when the doctor picked Voice scribe or Manual entry on the OPD home. */
+  entryIntent?: "voice" | "manual" | null;
 }
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
@@ -44,7 +45,7 @@ const sectionTitle = "text-xs font-bold text-slate-600 dark:text-slate-400 upper
 const input = "w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-sm text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-purple-500/30";
 const ND = "Not documented";
 
-export default function OpdVisitView({ initialVisit, profile, onBack, notify }: Props) {
+export default function OpdVisitView({ initialVisit, profile, onBack, notify, entryIntent }: Props) {
   const [visit, setVisit] = useState<OpdVisit>(initialVisit);
   const [history, setHistory] = useState<OpdVisit[]>([initialVisit]);
   const [tab, setTab] = useState<Tab>("note");
@@ -81,7 +82,8 @@ export default function OpdVisitView({ initialVisit, profile, onBack, notify }: 
   useEffect(() => {
     if (autoEntryShown.current || visit.status !== "draft" || visit.createdAt !== visit.updatedAt) return;
     autoEntryShown.current = true;
-    setEntry({ mode: "choose", text: "" });
+    if (entryIntent === "manual") return;
+    setEntry({ mode: entryIntent === "voice" ? "speak" : "choose", text: "" });
   }, [visit.status, visit.createdAt, visit.updatedAt]);
 
   const persist = async (next: OpdVisit) => {

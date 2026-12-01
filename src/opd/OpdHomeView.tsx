@@ -1,6 +1,5 @@
-// FILE: src/opd/OpdHomeView.tsx   (copy everything below this line — new file or replace whole file)
 import React, { Suspense, useEffect, useMemo, useState } from "react";
-import { Stethoscope, Plus, X, AlertTriangle, UserPlus, RotateCcw, CheckCircle2 } from "lucide-react";
+import { Stethoscope, Plus, X, AlertTriangle, RotateCcw, CheckCircle2 } from "lucide-react";
 import type { UserProfile, WorkArea } from "../types";
 import ModeSwitcher from "../components/shared/ModeSwitcher";
 import { OPD_SPECIALTIES, type OpdClinic, type OpdSpecialty, type OpdVisit } from "./opdTypes";
@@ -8,6 +7,7 @@ import { createClinic, nextToken, startFollowUpVisit, startNewPatientVisit, subs
 import { formatFollowUpCode } from "./opdLogic";
 import { activeBlockFor } from "./opdSpecialty";
 import { guardPro } from "../lib/entitlements";
+import VoiceManualTiles from "../components/shared/VoiceManualTiles";
 
 const OpdVisitView = React.lazy(() => import("./OpdVisitView"));
 
@@ -31,6 +31,9 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
   const [openVisitFallback, setOpenVisitFallback] = useState<OpdVisit | null>(null);
   const [showClinicSetup, setShowClinicSetup] = useState(false);
   const [sheet, setSheet] = useState<null | "new" | "followup">(null);
+  // Which home tile started this visit: Voice scribe or Manual entry. null = follow-up (code) route.
+  const [intent, setIntent] = useState<"voice" | "manual" | null>(null);
+  const [visitIntent, setVisitIntent] = useState<"voice" | "manual" | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dateKey, setDateKey] = useState(todayKey());
 
@@ -68,7 +71,8 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
           initialVisit={openVisit}
           profile={profile}
           notify={notify}
-          onBack={() => { setOpenVisitId(null); setOpenVisitFallback(null); }}
+          entryIntent={visitIntent}
+          onBack={() => { setOpenVisitId(null); setOpenVisitFallback(null); setVisitIntent(null); }}
         />
       </Suspense>
     );
@@ -152,16 +156,15 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
             <Stat value={toClarify} label="To clarify" tone={toClarify ? "amber" : undefined} />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
-            <button type="button" onClick={() => { if (guardPro("opd")) setSheet("new"); }}
-              className="min-h-[52px] rounded-2xl bg-emerald-700 hover:bg-emerald-800 text-white text-sm font-semibold flex items-center justify-center gap-2">
-              <UserPlus className="w-5 h-5" aria-hidden="true" /> New patient
-            </button>
-            <button type="button" onClick={() => { if (guardPro("opd")) setSheet("followup"); }}
-              className="min-h-[52px] rounded-2xl bg-purple-600 hover:bg-purple-700 text-white text-sm font-semibold flex items-center justify-center gap-2">
-              <RotateCcw className="w-5 h-5" aria-hidden="true" /> Follow-up (code)
-            </button>
-          </div>
+          <VoiceManualTiles coachPrefix="opd"
+            voiceHint="Dictate the visit"
+            manualHint="Type the note yourself"
+            onVoice={() => { if (guardPro("opd")) { setIntent("voice"); setSheet("new"); } }}
+            onManual={() => { if (guardPro("opd")) { setIntent("manual"); setSheet("new"); } }} />
+          <button type="button" onClick={() => { if (guardPro("opd")) { setIntent(null); setSheet("followup"); } }}
+            className="w-full min-h-[48px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-sm font-semibold flex items-center justify-center gap-2">
+            <RotateCcw className="w-4 h-4" aria-hidden="true" /> Returning patient? Follow-up with code
+          </button>
 
           <div className="space-y-2">
             {clinicVisits.length === 0 && <p className="text-sm text-slate-500 px-1">No patients yet today in {clinic?.name}.</p>}
@@ -203,13 +206,16 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
           mode={sheet}
           clinic={clinic}
           suggestedToken={nextToken(clinic.id, visits)}
-          onCancel={() => setSheet(null)}
+          intent={intent}
+          onCancel={() => { setSheet(null); setIntent(null); }}
           onStart={async (form) => {
             try {
               const v = form.mode === "new"
                 ? await startNewPatientVisit({ clinic, token: form.token, ageYears: form.ageYears, sex: form.sex, todaysVisits: visits, authorName })
                 : await startFollowUpVisit({ clinic, token: form.token, code: form.code, visitType: form.visitType, todaysVisits: visits, authorName });
               setSheet(null);
+              setVisitIntent(intent);
+              setIntent(null);
               setOpenVisitFallback(v);
               setOpenVisitId(v.id);
               if (form.mode === "new") notify("Follow-up code created", `${formatFollowUpCode(v.patientId)} — it prints on the Rx slip.`, "success");
@@ -261,8 +267,8 @@ type StartForm =
   | { mode: "new"; token: number; ageYears: number | null; sex: "M" | "F" | "Other" | null }
   | { mode: "followup"; token: number; code: string; visitType: "FOLLOW_UP" | "REPORT_REVIEW" };
 
-function StartVisitSheet({ mode, clinic, suggestedToken, onStart, onCancel }: {
-  mode: "new" | "followup"; clinic: OpdClinic; suggestedToken: number;
+function StartVisitSheet({ mode, clinic, suggestedToken, intent, onStart, onCancel }: {
+  mode: "new" | "followup"; clinic: OpdClinic; suggestedToken: number; intent: "voice" | "manual" | null;
   onStart: (f: StartForm) => Promise<void>; onCancel: () => void;
 }) {
   const [token, setToken] = useState(String(suggestedToken));
@@ -327,7 +333,7 @@ function StartVisitSheet({ mode, clinic, suggestedToken, onStart, onCancel }: {
           </>
         )}
         <button type="submit" disabled={busy} className="w-full min-h-[48px] rounded-xl bg-emerald-600 text-white text-sm font-semibold disabled:opacity-60">
-          {busy ? "Starting…" : "Start visit"}
+          {busy ? "Starting…" : intent === "voice" ? "Start voice scribe" : intent === "manual" ? "Start manual entry" : "Start visit"}
         </button>
       </form>
     </div>
