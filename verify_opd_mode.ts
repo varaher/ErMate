@@ -1,3 +1,4 @@
+// FILE: verify_opd_mode.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * OPD Mode Phase 1 — logic verification (no network, no Firebase).
  * Run: npx tsx verify_opd_mode.ts
@@ -6,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
   allergyHits, applyExtraction, buildOpdEmrSections, buildOpdNoteText, canConfirmRxLine, carryForwardVisit, CODE_ALPHABET,
-  computeReviewDate, drugKey, formatFollowUpCode, generateFollowUpCode, newVisit, normalizeFollowUpCode, printBlockers,
+  clinicCodeFor, computeReviewDate, drugKey, formatFollowUpCode, generateFollowUpCode, newVisit, normalizeClinicCode, normalizeFollowUpCode, printBlockers,
   rxMissing, sanitizeExtraction, signWarnings, visitGapSummary,
 } from "./src/opd/opdLogic";
 import { buildRxSlipHtml } from "./src/opd/opdRxSlip";
@@ -100,28 +101,37 @@ test("Confirming requires dose, frequency, duration (and route for injections)",
   assert.deepEqual(rxMissing(v.rx[1]), ["route"]);
 });
 
-test("Follow-up code: random, valid alphabet, no ambiguous characters, normalises input", () => {
+test("Patient code: CLINIC-DDMMYY-XXX, random tail, no ambiguous characters, normalises input", () => {
+  const d = new Date(2026, 11, 1);
   const seen = new Set<string>();
-  for (let i = 0; i < 500; i++) {
-    const c = generateFollowUpCode();
-    assert.equal(c.length, 6);
-    for (const ch of c) assert.ok(CODE_ALPHABET.includes(ch));
-    assert.doesNotMatch(c, /[01OIL]/);
+  for (let i = 0; i < 300; i++) {
+    const c = generateFollowUpCode("MED", d);
+    assert.match(c, /^MED011226[A-HJKMNP-Z2-9]{3}$/);
     seen.add(c);
   }
-  assert.ok(seen.size > 495);
+  assert.ok(seen.size > 250);
+  assert.equal(formatFollowUpCode("MED011226K7Q"), "MED-011226-K7Q");
+  assert.equal(normalizeFollowUpCode("med-011226-k7q"), "MED011226K7Q");
+  assert.equal(normalizeFollowUpCode("MED 011226 K7Q"), "MED011226K7Q");
+  assert.equal(normalizeFollowUpCode("MED-011226-K0Q"), null); // 0 never in the random tail
+  assert.equal(normalizeFollowUpCode("MED-0112-K7Q"), null);
+  // legacy 6-character codes still work
   assert.equal(formatFollowUpCode("K7Q3MX"), "K7Q-3MX");
   assert.equal(normalizeFollowUpCode("k7q-3mx"), "K7Q3MX");
-  assert.equal(normalizeFollowUpCode("K7Q 3MX"), "K7Q3MX");
-  assert.equal(normalizeFollowUpCode("K7Q-3M"), null);
-  assert.equal(normalizeFollowUpCode("K0Q-3MX"), null); // 0 never issued
+  // clinic short codes
+  assert.equal(normalizeClinicCode("med 2"), "MED");
+  assert.equal(normalizeClinicCode("x"), null);
+  assert.equal(clinicCodeFor({ specialty: "NEPHRO" }), "NEP");
+  assert.equal(clinicCodeFor({ code: "ren", specialty: "NEPHRO" }), "REN");
+  assert.equal(generateFollowUpCode("??", d).slice(0, 3), "OPD");
 });
 
-test("Rules: codes match the Firestore regex, and no identity keys are stored", () => {
+test("Rules: codes match the Firestore regexes, and no identity keys are stored", () => {
   const rules = readFileSync("firestore.rules", "utf8");
-  assert.match(rules, /\^\[A-HJKMNP-Z2-9\]\{6\}\$/);
-  const re = /^[A-HJKMNP-Z2-9]{6}$/;
-  for (let i = 0; i < 200; i++) assert.ok(re.test(generateFollowUpCode()));
+  assert.ok(rules.includes("^[A-Z]{2,4}[0-9]{6}[A-HJKMNP-Z2-9]{3}$"));
+  assert.ok(rules.includes("^[A-HJKMNP-Z2-9]{6}$"));
+  const re = /^[A-Z]{2,4}[0-9]{6}[A-HJKMNP-Z2-9]{3}$/;
+  for (let i = 0; i < 200; i++) assert.ok(re.test(generateFollowUpCode("NEU", new Date())));
   const v = base();
   for (const k of ["name", "patientName", "patientLabel", "uhid", "phone"]) assert.equal(k in v, false);
 });
@@ -205,7 +215,7 @@ test("AT7: Copy to EMR has DRAFT header when unsigned; doctor re-injected locall
   const v = applyExtraction(base(), sanitizeExtraction(raw1), NOW);
   const t = buildOpdNoteText(v, { name: "Dr A", designation: "Consultant", regNo: "TCMC 123" });
   assert.match(t, /^DRAFT — NOT SIGNED/);
-  assert.match(t, /Follow-up code K7Q-3MX/);
+  assert.match(t, /Patient code K7Q-3MX/);
   assert.match(t, /Prepared by: Dr A, Consultant \(Reg\. TCMC 123\)/);
   assert.doesNotMatch(buildOpdNoteText(sign(v), { name: null }), /DRAFT/);
 });

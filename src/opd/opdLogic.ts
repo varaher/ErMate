@@ -1,4 +1,4 @@
-// FILE: src/opd/opdLogic.ts   (copy everything below this line — new file or replace whole file)
+// FILE: src/opd/opdLogic.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — OPD Mode pure logic (no Firebase, no React). Tested by verify_opd_mode.ts.
  *
@@ -38,10 +38,19 @@ export const clean = (v: unknown): string | null => {
 };
 const lc = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 
-// ── Follow-up code ────────────────────────────────────────────
-/** No 0/O, 1/I/L — easy to read aloud and type from a printed slip. */
-export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-export const CODE_LENGTH = 6;
+// ── Patient code (printed on the Rx slip) ─────────────────────
+/**
+ * Format (from 1 Dec 2026):  CLINIC-DDMMYY-XXX   e.g. MED-011226-K7Q
+ *   CLINIC = the clinic's short code (2–4 letters), DDMMYY = first-visit date, XXX = 3 random characters.
+ * It carries NO patient information — only where and when the code was issued — and is never derived
+ * from name, UHID or phone. Stored without dashes ("MED011226K7Q") as the opdPatients doc id.
+ * Older 6-character codes ("K7Q-3MX") are still accepted.
+ */
+export const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"; // no 0/O, 1/I/L in the random part
+export const CODE_RANDOM_LENGTH = 3;
+export const CODE_LENGTH = 6; // legacy random-only codes
+const NEW_CODE_RE = /^([A-Z]{2,4})(\d{6})([A-HJKMNP-Z2-9]{3})$/;
+const LEGACY_CODE_RE = /^[A-HJKMNP-Z2-9]{6}$/;
 
 function randomIndex(max: number): number {
   const c = (globalThis as any).crypto;
@@ -55,21 +64,51 @@ function randomIndex(max: number): number {
   return Math.floor(Math.random() * max);
 }
 
-/** Random, non-identifying. Never derived from name, UHID, phone or date. Returns raw form "K7Q3MX". */
-export function generateFollowUpCode(): string {
+const randomChars = (n: number) => {
   let out = "";
-  for (let i = 0; i < CODE_LENGTH; i++) out += CODE_ALPHABET[randomIndex(CODE_ALPHABET.length)];
+  for (let i = 0; i < n; i++) out += CODE_ALPHABET[randomIndex(CODE_ALPHABET.length)];
   return out;
+};
+
+/** Default short code per specialty, used when a clinic has none of its own. */
+export const SPECIALTY_SHORT_CODES: Record<OpdSpecialty, string> = {
+  GEN_MED: "MED", PAEDS: "PED", OBG: "OBG", GEN_SURG: "SUR", ORTHO: "ORT", UROLOGY: "URO", NEUROSURGERY: "NSU",
+  CTVS_VASCULAR: "CTV", PLASTICS: "PLS", SURG_ONC: "SON", MED_ONC: "ONC", RAD_ONC: "RON", NEPHRO: "NEP", NEURO: "NEU",
+  CARDIO: "CAR", PSYCH: "PSY", DERM: "DER", ENT: "ENT", OPHTHAL: "EYE", OTHER: "OPD",
+};
+
+/** "med" / "Med 2" → "MED"; invalid → null. 2–4 letters only. */
+export function normalizeClinicCode(input: string | null | undefined): string | null {
+  const c = (input || "").toUpperCase().replace(/[^A-Z]/g, "");
+  return c.length >= 2 && c.length <= 4 ? c : null;
 }
 
-export const formatFollowUpCode = (raw: string) => (raw.length === 6 ? `${raw.slice(0, 3)}-${raw.slice(3)}` : raw);
+export function clinicCodeFor(clinic: { code?: string | null; specialty: OpdSpecialty }): string {
+  return normalizeClinicCode(clinic.code) || SPECIALTY_SHORT_CODES[clinic.specialty] || "OPD";
+}
 
-/** Accepts "k7q-3mx", "K7Q 3MX", "k7q3mx". Returns raw "K7Q3MX" or null when it cannot be a valid code. */
+/** New patient code for this clinic and date. Returns the stored form, e.g. "MED011226K7Q". */
+export function generateFollowUpCode(clinicCode = "OPD", date = new Date()): string {
+  const cc = normalizeClinicCode(clinicCode) || "OPD";
+  const dd = String(date.getDate()).padStart(2, "0");
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const yy = String(date.getFullYear() % 100).padStart(2, "0");
+  return `${cc}${dd}${mm}${yy}${randomChars(CODE_RANDOM_LENGTH)}`;
+}
+
+/** Stored → display: "MED011226K7Q" → "MED-011226-K7Q"; legacy "K7Q3MX" → "K7Q-3MX". */
+export function formatFollowUpCode(raw: string): string {
+  const m = NEW_CODE_RE.exec(raw || "");
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  if (LEGACY_CODE_RE.test(raw || "")) return `${raw.slice(0, 3)}-${raw.slice(3)}`;
+  return raw;
+}
+
+/** Typed / spoken → stored. Accepts "med-011226-k7q", "MED 011226 K7Q", legacy "k7q-3mx". null = not a valid code. */
 export function normalizeFollowUpCode(input: string): string | null {
   const raw = (input || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (raw.length !== CODE_LENGTH) return null;
-  for (const ch of raw) if (!CODE_ALPHABET.includes(ch)) return null;
-  return raw;
+  if (NEW_CODE_RE.test(raw) || LEGACY_CODE_RE.test(raw)) return raw;
+  return null;
 }
 
 // ── Dates ─────────────────────────────────────────────────────
@@ -667,7 +706,7 @@ export function buildOpdNoteText(v: OpdVisit, doctor: { name: string | null; des
   if (v.status !== "signed") header.push("DRAFT — NOT SIGNED");
   header.push(`OPD NOTE · ${VISIT_TYPE_TEXT[v.visitType]}`);
   const ageSex = [v.ageYears !== null ? `${v.ageYears} y` : null, v.sex].filter(Boolean).join(" / ");
-  header.push(`${v.clinicName} · Token ${v.token} · ${v.visitDate} · Follow-up code ${formatFollowUpCode(v.patientId)}${ageSex ? ` · ${ageSex}` : ""}`);
+  header.push(`${v.clinicName} · Token ${v.token} · ${v.visitDate} · Patient code ${formatFollowUpCode(v.patientId)}${ageSex ? ` · ${ageSex}` : ""}`);
   const body = buildOpdEmrSections(v).map((s) => `${s.title}\n${s.text}`).join("\n\n");
   const sign = doctor.name
     ? `\n\n${v.status === "signed" ? "Signed" : "Prepared"} by: ${doctor.name}${doctor.designation ? `, ${doctor.designation}` : ""}${doctor.regNo ? ` (Reg. ${doctor.regNo})` : ""}`

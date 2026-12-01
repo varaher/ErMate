@@ -1,4 +1,4 @@
-// FILE: src/opd/opdRxSlip.ts   (copy everything below this line — new file or replace whole file)
+// FILE: src/opd/opdRxSlip.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — OPD Rx slip (print). Pure HTML builder + a print trigger that follows the booklet pattern
  * (inject a root, add a class on <html>, window.print(), clean up on afterprint).
@@ -33,7 +33,7 @@ export function buildRxSlipHtml(v: OpdVisit, doctor: SlipDoctor): { ok: true; ht
 <div class="rx-slip">
   <div class="hd">
     <div><div class="h">${esc(doctor.hospital || "")}</div><div class="s">${esc(v.clinicName)}</div></div>
-    <div class="r"><div>Date: ${esc(v.visitDate)}</div><div>Token: ${esc(v.token)}</div><div class="code">Follow-up code: <b>${esc(formatFollowUpCode(v.patientId))}</b></div></div>
+    <div class="r"><div>Date: ${esc(v.visitDate)}</div><div>Token: ${esc(v.token)}</div><div class="code">Patient code: <b>${esc(formatFollowUpCode(v.patientId))}</b></div></div>
   </div>
   <div class="id">
     <div>Name: <span class="blank"></span></div>
@@ -47,7 +47,8 @@ export function buildRxSlipHtml(v: OpdVisit, doctor: SlipDoctor): { ok: true; ht
   ${c.advice.length ? `<div class="sec"><b>Advice</b>${list(c.advice)}</div>` : ""}
   ${c.redFlags.length ? `<div class="sec warn"><b>Come back immediately if</b>${list(c.redFlags)}</div>` : ""}
   ${c.referral ? `<div class="sec"><b>Referral:</b> ${esc(c.referral)}</div>` : ""}
-  <div class="sec"><b>Review:</b> ${esc(c.review.text ? `${c.review.text}${c.review.date ? ` (on ${c.review.date})` : ""}` : "As advised")} — bring this slip (code ${esc(formatFollowUpCode(v.patientId))})</div>
+  <div class="sec"><b>Review:</b> ${esc(c.review.text ? `${c.review.text}${c.review.date ? ` (on ${c.review.date})` : ""}` : "As advised")} </div>
+  <div class="sec keep">Please keep this slip and bring it at your next visit. Patient code: <b>${esc(formatFollowUpCode(v.patientId))}</b></div>
   <div class="ft">
     <div>${esc(doctor.name || "")}${doctor.designation ? `, ${esc(doctor.designation)}` : ""}${doctor.regNo ? `<br/>Reg. No. ${esc(doctor.regNo)}` : ""}</div>
     <div class="sig">Signature</div>
@@ -79,6 +80,7 @@ export const RX_SLIP_CSS = `
   .rx-slip .ov { font-size: 8pt; font-style: italic; }
   .rx-slip .warn { border: 1px solid #000; padding: 3pt; }
   .rx-slip .nd { margin: 2pt 0; color: #444; }
+  .rx-slip .keep { font-size: 9pt; border-top: 1px dashed #000; padding-top: 3pt; }
   .rx-slip .ft { display: flex; justify-content: space-between; align-items: flex-end; margin-top: 16pt; }
   .rx-slip .sig { border-top: 1px solid #000; width: 40mm; text-align: center; font-size: 8pt; }
 }`;

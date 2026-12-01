@@ -1,4 +1,4 @@
-// FILE: src/opd/opdTypes.ts   (copy everything below this line — new file or replace whole file)
+// FILE: src/opd/opdTypes.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — OPD Mode (Other Modes), Phase 1 data types.
  *
@@ -48,12 +48,14 @@ export interface OpdClinic {
   id: string;
   name: string; // hospital's own name, e.g. "Medicine OPD 2"
   specialty: OpdSpecialty;
+  /** 2–4 letter short code printed in patient codes, e.g. "MED" → MED-011226-K7Q. Optional (older clinics). */
+  code?: string;
   createdAt: string;
 }
 
 export interface OpdPatient {
-  id: string; // = followUpCode, stored without the dash: "K7Q3MX"
-  followUpCode: string; // display form "K7Q-3MX"
+  id: string; // = patient code, stored without dashes: "MED011226K7Q" (older: "K7Q3MX")
+  followUpCode: string; // display form "MED-011226-K7Q"
   ageYears: number | null;
   sex: "M" | "F" | "Other" | null;
   createdAt: string;

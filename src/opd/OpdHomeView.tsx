@@ -1,10 +1,11 @@
+// FILE: src/opd/OpdHomeView.tsx   (REPLACE WHOLE FILE — copy everything)
 import React, { Suspense, useEffect, useMemo, useState } from "react";
-import { Stethoscope, Plus, X, AlertTriangle, RotateCcw, CheckCircle2 } from "lucide-react";
+import { Stethoscope, Plus, X, AlertTriangle, RotateCcw, CheckCircle2, HelpCircle } from "lucide-react";
 import type { UserProfile, WorkArea } from "../types";
 import ModeSwitcher from "../components/shared/ModeSwitcher";
 import { OPD_SPECIALTIES, type OpdClinic, type OpdSpecialty, type OpdVisit } from "./opdTypes";
 import { createClinic, nextToken, startFollowUpVisit, startNewPatientVisit, subscribeClinics, subscribeVisitsForDate, todayKey } from "./opdStore";
-import { formatFollowUpCode } from "./opdLogic";
+import { SPECIALTY_SHORT_CODES, clinicCodeFor, formatFollowUpCode, normalizeClinicCode } from "./opdLogic";
 import { activeBlockFor } from "./opdSpecialty";
 import { guardPro } from "../lib/entitlements";
 import VoiceManualTiles from "../components/shared/VoiceManualTiles";
@@ -35,6 +36,10 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
   const [intent, setIntent] = useState<"voice" | "manual" | null>(null);
   const [visitIntent, setVisitIntent] = useState<"voice" | "manual" | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [showHelp, setShowHelp] = useState<boolean>(() => {
+    try { return localStorage.getItem(HELP_KEY) !== "hidden"; } catch { return true; }
+  });
+  const hideHelp = () => { setShowHelp(false); try { localStorage.setItem(HELP_KEY, "hidden"); } catch { /* ignore */ } };
   const [dateKey, setDateKey] = useState(todayKey());
 
   // Roll over at midnight while the screen stays open.
@@ -114,9 +119,9 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
       {showClinicSetup && (
         <ClinicSetup
           onCancel={() => setShowClinicSetup(false)}
-          onCreate={async (name, specialty) => {
+          onCreate={async (name, specialty, code) => {
             try {
-              const c = await createClinic({ name, specialty });
+              const c = await createClinic({ name, specialty, code });
               setClinicId(c.id);
               setShowClinicSetup(false);
               notify("OPD added", `${c.name} is ready.`, "success");
@@ -156,6 +161,13 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
             <Stat value={toClarify} label="To clarify" tone={toClarify ? "amber" : undefined} />
           </div>
 
+          {showHelp ? <HowOpdWorks onHide={hideHelp} /> : (
+            <button type="button" onClick={() => setShowHelp(true)}
+              className="text-xs font-semibold text-purple-700 dark:text-purple-300 flex items-center gap-1 px-1">
+              <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" /> How OPD works
+            </button>
+          )}
+
           <VoiceManualTiles coachPrefix="opd"
             voiceHint="Dictate the visit"
             manualHint="Type the note yourself"
@@ -163,7 +175,7 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
             onManual={() => { if (guardPro("opd")) { setIntent("manual"); setSheet("new"); } }} />
           <button type="button" onClick={() => { if (guardPro("opd")) { setIntent(null); setSheet("followup"); } }}
             className="w-full min-h-[48px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-800 dark:text-slate-200 text-sm font-semibold flex items-center justify-center gap-2">
-            <RotateCcw className="w-4 h-4" aria-hidden="true" /> Returning patient? Follow-up with code
+            <RotateCcw className="w-4 h-4" aria-hidden="true" /> Returning patient? Enter patient code
           </button>
 
           <div className="space-y-2">
@@ -218,13 +230,43 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
               setIntent(null);
               setOpenVisitFallback(v);
               setOpenVisitId(v.id);
-              if (form.mode === "new") notify("Follow-up code created", `${formatFollowUpCode(v.patientId)} — it prints on the Rx slip.`, "success");
+              if (form.mode === "new") notify("Patient code created", `${formatFollowUpCode(v.patientId)} — it prints on the Rx slip. Ask the patient to bring it next time.`, "success");
             } catch (e: any) {
               notify("Could not start visit", e?.message || "Please try again.", "warning");
             }
           }}
         />
       )}
+    </div>
+  );
+}
+
+const HELP_KEY = "ermate.opd.howItWorks";
+
+function HowOpdWorks({ onHide }: { onHide: () => void }) {
+  const steps: [string, string][] = [
+    ["Start", "Tap Voice scribe or Manual entry, then New patient. Returning patient with a slip? Use Enter patient code."],
+    ["Document", "Speak or type the visit. Review the preview and tap Apply — nothing is saved before that."],
+    ["Prescribe", "On the Rx tab, tick each medicine line. Missing dose, frequency or duration is never filled in for you."],
+    ["Sign & print", "Sign the visit, then print the Rx slip. Copy to EMR from Preview if your hospital needs it."],
+    ["Patient code", "The slip carries a code like MED-011226-K7Q (clinic · date · 3 letters). If the patient brings it back, their last diagnoses, medicines and trends come up for you to confirm. No name or UHID is ever stored."],
+  ];
+  return (
+    <div className={`${card} p-4 space-y-2`} role="note" aria-label="How OPD works">
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+          <HelpCircle className="w-4 h-4 text-purple-600" aria-hidden="true" /> How OPD works
+        </h2>
+        <button type="button" onClick={onHide} className="min-h-[32px] px-2 text-xs font-semibold text-slate-600 dark:text-slate-400">Got it, hide</button>
+      </div>
+      <ol className="space-y-1.5">
+        {steps.map(([t, d], i) => (
+          <li key={t} className="flex gap-2.5">
+            <span className="w-5 h-5 shrink-0 rounded-full bg-purple-100 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 text-[11px] font-bold flex items-center justify-center">{i + 1}</span>
+            <p className="text-[12.5px] text-slate-700 dark:text-slate-300"><span className="font-semibold text-slate-900 dark:text-white">{t}.</span> {d}</p>
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }
@@ -238,12 +280,19 @@ function Stat({ value, label: text, tone }: { value: number; label: string; tone
   );
 }
 
-function ClinicSetup({ onCreate, onCancel }: { onCreate: (n: string, s: OpdSpecialty) => Promise<void>; onCancel: () => void }) {
+function ClinicSetup({ onCreate, onCancel }: { onCreate: (n: string, s: OpdSpecialty, code: string) => Promise<void>; onCancel: () => void }) {
   const [name, setName] = useState("");
   const [specialty, setSpecialty] = useState<OpdSpecialty>("GEN_MED");
+  const [code, setCode] = useState(SPECIALTY_SHORT_CODES.GEN_MED);
+  const [codeTouched, setCodeTouched] = useState(false);
   const [busy, setBusy] = useState(false);
+  const validCode = normalizeClinicCode(code);
   return (
-    <form className={`${card} p-4 space-y-3`} onSubmit={async (e) => { e.preventDefault(); setBusy(true); await onCreate(name, specialty); setBusy(false); }}>
+    <form className={`${card} p-4 space-y-3`} onSubmit={async (e) => {
+      e.preventDefault();
+      if (!validCode) return;
+      setBusy(true); await onCreate(name, specialty, validCode); setBusy(false);
+    }}>
       <div className="flex items-center justify-between">
         <h2 className="text-base font-bold text-slate-900 dark:text-white">Add OPD clinic</h2>
         <button type="button" onClick={onCancel} aria-label="Close" className="p-2 text-slate-500"><X className="w-4 h-4" /></button>
@@ -252,11 +301,22 @@ function ClinicSetup({ onCreate, onCancel }: { onCreate: (n: string, s: OpdSpeci
         <input className={input} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Medicine OPD 2" maxLength={40} required />
       </label>
       <label className="block space-y-1"><span className={label}>Specialty</span>
-        <select className={input} value={specialty} onChange={(e) => setSpecialty(e.target.value as OpdSpecialty)}>
+        <select className={input} value={specialty} onChange={(e) => {
+          const sp = e.target.value as OpdSpecialty;
+          setSpecialty(sp);
+          if (!codeTouched) setCode(SPECIALTY_SHORT_CODES[sp]);
+        }}>
           {OPD_SPECIALTIES.map((s) => <option key={s.id} value={s.id}>{s.label}{activeBlockFor(s.id) ? "" : " (common note)"}</option>)}
         </select>
       </label>
-      <button type="submit" disabled={busy} className="w-full min-h-[44px] rounded-xl bg-purple-600 text-white text-sm font-semibold disabled:opacity-60">
+      <label className="block space-y-1"><span className={label}>Short code (2–4 letters)</span>
+        <input className={`${input} font-mono uppercase tracking-widest`} value={code} maxLength={4} autoCapitalize="characters"
+          onChange={(e) => { setCodeTouched(true); setCode(e.target.value.toUpperCase().replace(/[^A-Z]/g, "")); }} />
+        <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+          Starts every patient code from this clinic, e.g. <span className="font-mono">{validCode || "MED"}-011226-K7Q</span>.
+        </span>
+      </label>
+      <button type="submit" disabled={busy || !validCode} className="w-full min-h-[44px] rounded-xl bg-purple-600 text-white text-sm font-semibold disabled:opacity-60">
         {busy ? "Saving…" : "Add clinic"}
       </button>
     </form>
@@ -279,7 +339,7 @@ function StartVisitSheet({ mode, clinic, suggestedToken, intent, onStart, onCanc
   const [busy, setBusy] = useState(false);
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-end md:items-center justify-center" role="dialog" aria-modal="true"
-      aria-label={mode === "new" ? "New OPD patient" : "Follow-up visit"}>
+      aria-label={mode === "new" ? "New OPD patient" : "Returning patient"}>
       <form className="w-full md:max-w-md bg-white dark:bg-slate-900 rounded-t-3xl md:rounded-3xl p-5 space-y-3 max-h-[90vh] overflow-y-auto"
         onSubmit={async (e) => {
           e.preventDefault();
@@ -294,7 +354,7 @@ function StartVisitSheet({ mode, clinic, suggestedToken, intent, onStart, onCanc
           setBusy(false);
         }}>
         <div className="flex items-center justify-between">
-          <h2 className="text-base font-bold text-slate-900 dark:text-white">{mode === "new" ? "New patient" : "Follow-up visit"} · {clinic.name}</h2>
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">{mode === "new" ? "New patient" : "Returning patient"} · {clinic.name}</h2>
           <button type="button" onClick={onCancel} aria-label="Close" className="p-2 text-slate-500"><X className="w-4 h-4" /></button>
         </div>
         <label className="block space-y-1"><span className={label}>OPD token</span>
@@ -313,14 +373,15 @@ function StartVisitSheet({ mode, clinic, suggestedToken, intent, onStart, onCanc
               </label>
             </div>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              No name or UHID is stored. ErMate creates a random follow-up code that prints on the Rx slip — the patient brings it back at review.
+              No name or UHID is stored. ErMate gives this patient a code like <span className="font-mono">{clinicCodeFor(clinic)}-DDMMYY-XXX</span> (clinic · today's date · 3 letters). It prints on the Rx slip — ask the patient to bring the slip next time.
             </p>
           </>
         ) : (
           <>
-            <label className="block space-y-1"><span className={label}>Follow-up code (from the slip)</span>
+            <label className="block space-y-1"><span className={label}>Patient code (on the Rx slip)</span>
               <input className={`${input} font-mono uppercase tracking-widest`} value={code} onChange={(e) => setCode(e.target.value)}
-                placeholder="K7Q-3MX" maxLength={9} autoCapitalize="characters" autoComplete="off" required />
+                placeholder="MED-011226-K7Q" maxLength={20} autoCapitalize="characters" autoComplete="off" required />
+              <span className="block text-[11px] text-slate-600 dark:text-slate-400">Printed next to “Patient code” on their last slip. Dashes and capitals don't matter.</span>
             </label>
             <label className="block space-y-1"><span className={label}>Visit type</span>
               <select className={input} value={visitType} onChange={(e) => setVisitType(e.target.value as any)}>
@@ -328,7 +389,7 @@ function StartVisitSheet({ mode, clinic, suggestedToken, intent, onStart, onCanc
               </select>
             </label>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              No code? Close this and start as a new patient. ErMate never guesses which patient it is.
+              No slip? Close this and start as a new patient — the visit just won't link to earlier ones. ErMate never guesses which patient it is.
             </p>
           </>
         )}

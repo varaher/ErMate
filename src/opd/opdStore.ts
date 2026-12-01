@@ -1,4 +1,4 @@
-// FILE: src/opd/opdStore.ts   (copy everything below this line — new file or replace whole file)
+// FILE: src/opd/opdStore.ts   (REPLACE WHOLE FILE — copy everything)
 /**
  * ErMate — OPD Mode Firestore access (Phase 1, personal workspace — same scope as ICU Phase 1).
  * Paths: users/{uid}/opdClinics, users/{uid}/opdPatients/{CODE}, users/{uid}/opdVisits
@@ -13,7 +13,8 @@ import { auth, db } from "../firebase";
 import { sanitizeForFirestore } from "../utils/firestoreSanitizer";
 import type { OpdClinic, OpdPatient, OpdSpecialty, OpdVisit, OpdVisitType } from "./opdTypes";
 import {
-  carryForwardVisit, formatFollowUpCode, generateFollowUpCode, localDateKey, newId, newVisit,
+  carryForwardVisit, clinicCodeFor, formatFollowUpCode, generateFollowUpCode, localDateKey, newId, newVisit,
+  normalizeClinicCode,
   normalizeFollowUpCode, refreshBadges,
 } from "./opdLogic";
 
@@ -40,11 +41,12 @@ export function subscribeClinics(onData: (c: OpdClinic[]) => void, onError: (e: 
   );
 }
 
-export async function createClinic(args: { name: string; specialty: OpdSpecialty }): Promise<OpdClinic> {
+export async function createClinic(args: { name: string; specialty: OpdSpecialty; code?: string | null }): Promise<OpdClinic> {
   const uid = uidOrThrow();
   const name = args.name.trim().slice(0, 40);
   if (!name) throw new Error("Enter a clinic name, e.g. Medicine OPD 2.");
-  const clinic: OpdClinic = { id: newId("clinic"), name, specialty: args.specialty, createdAt: new Date().toISOString() };
+  const code = normalizeClinicCode(args.code) || clinicCodeFor({ specialty: args.specialty });
+  const clinic: OpdClinic = { id: newId("clinic"), name, specialty: args.specialty, code, createdAt: new Date().toISOString() };
   await setDoc(doc(clinicsCol(uid), clinic.id), sanitizeForFirestore(clinic));
   return clinic;
 }
@@ -82,7 +84,7 @@ function checkToken(token: number, clinicId: string, todaysVisits: OpdVisit[]): 
   return t;
 }
 
-/** New patient: random follow-up code (collision-checked in a transaction) + first visit. */
+/** New patient: patient code CLINIC-DDMMYY-XXX (collision-checked in a transaction) + first visit. */
 export async function startNewPatientVisit(args: {
   clinic: OpdClinic; token: number; ageYears: number | null; sex: "M" | "F" | "Other" | null;
   todaysVisits: OpdVisit[]; authorName: string | null;
@@ -92,7 +94,7 @@ export async function startNewPatientVisit(args: {
   const now = new Date().toISOString();
   const age = cleanAge(args.ageYears);
   for (let attempt = 0; attempt < 6; attempt++) {
-    const code = generateFollowUpCode();
+    const code = generateFollowUpCode(clinicCodeFor(args.clinic), new Date());
     const visit = refreshBadges(newVisit({
       clinic: args.clinic, patientId: code, token, visitType: "NEW", ageYears: age, sex: args.sex || null,
       authorUid: uid, authorName: args.authorName,
@@ -124,7 +126,7 @@ export async function startFollowUpVisit(args: {
 }): Promise<OpdVisit> {
   const uid = uidOrThrow();
   const raw = normalizeFollowUpCode(args.code);
-  if (!raw) throw new Error("That is not a valid follow-up code. It has 6 letters/numbers, e.g. K7Q-3MX.");
+  if (!raw) throw new Error("That is not a valid patient code. It looks like MED-011226-K7Q (clinic · date · 3 letters).");
   const token = checkToken(args.token, args.clinic.id, args.todaysVisits);
   const pRef = doc(patientsCol(uid), raw);
   const pSnap = await getDoc(pRef);

@@ -531,13 +531,14 @@ service cloud.firestore {
         allow create, update: if isLoggedIn() && isOwner(userId)
           && request.resource.data.id == clinicId
           && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 40
-          && request.resource.data.specialty in ['GEN_MED','PAEDS','OBG','GEN_SURG','ORTHO','UROLOGY','NEUROSURGERY','CTVS_VASCULAR','PLASTICS','SURG_ONC','MED_ONC','RAD_ONC','NEPHRO','NEURO','CARDIO','PSYCH','DERM','ENT','OPHTHAL','OTHER'];
+          && request.resource.data.specialty in ['GEN_MED','PAEDS','OBG','GEN_SURG','ORTHO','UROLOGY','NEUROSURGERY','CTVS_VASCULAR','PLASTICS','SURG_ONC','MED_ONC','RAD_ONC','NEPHRO','NEURO','CARDIO','PSYCH','DERM','ENT','OPHTHAL','OTHER']
+          && (!('code' in request.resource.data) || (request.resource.data.code is string && request.resource.data.code.matches('^[A-Z]{2,4}$')));
       }
 
       match /opdPatients/{code} {
         allow read: if isLoggedIn() && isOwner(userId);
         allow create: if isLoggedIn() && isOwner(userId)
-          && code.matches('^[A-HJKMNP-Z2-9]{6}$')
+          && (code.matches('^[A-HJKMNP-Z2-9]{6}$') || code.matches('^[A-Z]{2,4}[0-9]{6}[A-HJKMNP-Z2-9]{3}$'))
           && request.resource.data.id == code
           && !request.resource.data.keys().hasAny(['name','patientName','patientLabel','uhid','phone','mobile','address']);
         allow update: if isLoggedIn() && isOwner(userId)
@@ -551,7 +552,7 @@ service cloud.firestore {
         allow create: if isLoggedIn() && isOwner(userId)
           && request.resource.data.id == visitId
           && request.resource.data.authorUid == request.auth.uid
-          && request.resource.data.patientId is string && request.resource.data.patientId.matches('^[A-HJKMNP-Z2-9]{6}$')
+          && request.resource.data.patientId is string && (request.resource.data.patientId.matches('^[A-HJKMNP-Z2-9]{6}$') || request.resource.data.patientId.matches('^[A-Z]{2,4}[0-9]{6}[A-HJKMNP-Z2-9]{3}$'))
           && request.resource.data.status in ['draft','signed']
           && !request.resource.data.keys().hasAny(['name','patientName','patientLabel','uhid','phone','mobile','address']);
         // A signed visit is final: no edits, no un-signing. Only the print timestamp may change afterwards.
