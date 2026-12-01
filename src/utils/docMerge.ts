@@ -251,3 +251,54 @@ export function describeConflicts(paths: string[]): string {
   })));
   return names.slice(0, 6).join(", ") + (names.length > 6 ? "…" : "");
 }
+// ── Concurrency-safe save decision (shared by OPD visits and ICU notes; residual R6/R7, 1 Dec 2026) ──
+/*
+ * Pure — the stores call it inside a Firestore transaction with the document they just read.
+ *  - Signed remote document → refuse (never overwrite a signed record).
+ *  - Another device saved since `base` (rev differs) → three-way merge.
+ *  - Conflicts: abortOnConflict → throw MergeConflictError, NOTHING written (OPD preview Apply);
+ *    otherwise the saved value is kept AND a mergeConflicts record with both values. Signing refused while any remain.
+ */
+export interface MergedWritePlan<T> { next: T; conflicts: string[] }
+
+type Doc = { status?: string; updatedAt?: string; mergeConflicts?: MergeConflictRecord[] };
+
+export function planMergedWrite<T extends Doc>(args: {
+  base: T | null;
+  local: T;
+  remote: T | null;
+  ignore: Set<string>;
+  signedMessage: string;
+  abortOnConflict?: boolean;
+  /** Recompute derived fields (badges) after merging. */
+  post?: (d: T) => T;
+  /** Sign etc. Runs on the MERGED document; may throw to refuse. */
+  finalize?: (d: T) => T;
+  now?: Date;
+}): MergedWritePlan<T> {
+  const { base, local, remote } = args;
+  const now = args.now || new Date();
+  const post = args.post || ((d: T) => d);
+  if (remote && remote.status === "signed") throw new Error(args.signedMessage);
+
+  let merged: T = local;
+  let conflicts: string[] = [];
+  if (remote && base && ((remote as any).rev || 0) !== ((base as any).rev || 0)) {
+    const m = threeWayMerge<T>(base, local, remote, args.ignore);
+    merged = m.merged;
+    conflicts = m.conflicts;
+    if (m.details.length) {
+      if (args.abortOnConflict) throw new MergeConflictError<T>(m.details, remote, post(m.merged));
+      merged = { ...merged, mergeConflicts: addConflictRecords(merged.mergeConflicts, toConflictRecords(m.details, now)) };
+    }
+  }
+  let next = post({ ...merged, updatedAt: now.toISOString() });
+  if (args.finalize) {
+    if (openConflictCount(next) > 0) {
+      throw new Error("Some edits conflict with a version saved on another device. Choose which to keep before signing.");
+    }
+    next = post(args.finalize(next));
+  }
+  (next as any).rev = (((remote as any)?.rev) || 0) + 1;
+  return { next, conflicts };
+}

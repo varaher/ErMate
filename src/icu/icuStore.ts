@@ -7,7 +7,7 @@
 import {
   collection, doc, onSnapshot, orderBy, query, setDoc, updateDoc, where, getDocs, limit, runTransaction,
 } from "firebase/firestore";
-import { planMergedWrite } from "../utils/mergedWrite";
+import { planMergedWrite } from "../utils/docMerge";
 import {
   assertAdmissionUnchanged, bedIsHeld, closeOpenStays, desiredLock, lockAfterLeaving, planBedLockMigration, sameLock, type BedLock,
 } from "./icuBedLocks";

@@ -11,7 +11,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import { sanitizeForFirestore } from "../utils/firestoreSanitizer";
-import { planMergedWrite } from "../utils/mergedWrite";
+import { planMergedWrite } from "../utils/docMerge";
 import type { OpdClinic, OpdPatient, OpdSpecialty, OpdVisit, OpdVisitType } from "./opdTypes";
 import {
   carryForwardVisit, clinicCodeFor, formatFollowUpCode, generateFollowUpCode, localDateKey, newId, newVisit,
