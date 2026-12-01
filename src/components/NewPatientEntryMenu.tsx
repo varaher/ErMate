@@ -61,7 +61,7 @@ function createNewCase(
       name: "",
       age: null,
       gender: "",
-      uhid: generateUHID(),
+      uhid: "",
       triageCategory: "" as any, // intentionally empty, not a fabricated default — see triage-skip note below
       presentingComplaint: "",
       arrivalMode: "Walk-in",

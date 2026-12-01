@@ -33,6 +33,12 @@ export function sanitizeForFirestore<T>(data: T, visited = new WeakSet()): T {
         cleanObj[key] = sanitizeForFirestore(val, visited);
       }
     }
+    // ErMate keeps no patient name or UHID (bed number only): blank them on every write of a case.
+    const p = cleanObj.patient;
+    if (p && typeof p === "object" && !Array.isArray(p)) {
+      if ("name" in p) p.name = "";
+      if ("uhid" in p) p.uhid = "";
+    }
     return cleanObj as T;
   } finally {
     visited.delete(data);

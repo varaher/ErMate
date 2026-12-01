@@ -81,10 +81,8 @@ export function buildEmrSections(data: CaseSheetData): Record<EmrSectionKey, Emr
   };
 
   put("patient", lines([
-    line("Name", p.name),
     p.age !== null && p.age !== undefined && s(p.age) !== "" ? `Age / Sex: ${formatAge(p.age, p.ageMonths, p.ageDays)} ${s(p.sex)}`.trimEnd() : line("Sex", p.sex),
     has(p.weight) ? `Weight: ${s(p.weight)} kg` : "",
-    line("UHID", p.uhid),
     line("Bed", p.bed),
     has(data.arrival?.date) || has(data.arrival?.time) ? `Arrival: ${`${s(data.arrival?.date)} ${s(data.arrival?.time)}`.trim()}` : "",
     line("Triage", data.triageCategory),

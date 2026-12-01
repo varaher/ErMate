@@ -185,9 +185,9 @@ export async function generateDetailedPatientDocx(c: ClinicalCase): Promise<Blob
     rows: [
       new TableRow({
         children: [
-          new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "Patient Name", bold: true, size: 16 })] }), new Paragraph({ text: getVal(c.patient.name) })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
+          new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "Patient Name", bold: true, size: 16 })] }), new Paragraph({ text: "______________________" })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
           new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "Age/Sex", bold: true, size: 16 })] }), new Paragraph({ text: `${getVal(c.patient.age)} / ${getVal(c.patient.gender)}` })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
-          new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "UHID", bold: true, size: 16 })] }), new Paragraph({ text: getVal(c.patient.uhid) })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
+          new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "UHID", bold: true, size: 16 })] }), new Paragraph({ text: "______________________" })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
           new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "Bed No.", bold: true, size: 16 })] }), new Paragraph({ text: getVal(c.bedNo) })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
           new TableCell({ children: [new Paragraph({ children: [new TextRun({ text: "Triage Category", bold: true, size: 16 })] }), new Paragraph({ text: getVal(c.patient.triageCategory) })], margins: { top: 100, bottom: 100, left: 100, right: 100 } }),
         ]

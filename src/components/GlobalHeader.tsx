@@ -278,7 +278,7 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search patient, ID, UHID, or protocol..."
+              placeholder="Search bed, case ID, or protocol..."
               value={searchQuery}
               onChange={(e) => {
                 onSearchChange(e.target.value);
@@ -895,7 +895,7 @@ export const GlobalHeader: React.FC<GlobalHeaderProps> = ({
             <Search className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="Search patient, ID, UHID..."
+              placeholder="Search bed or case ID..."
               value={searchQuery}
               onChange={(e) => {
                 onSearchChange(e.target.value);

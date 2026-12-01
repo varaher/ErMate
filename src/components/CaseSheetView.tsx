@@ -2173,7 +2173,7 @@ export default function CaseSheetView({
         const parsed = resData.data;
         const updatedPatient = {
           ...currentCase.patient,
-          name: parsed.patientName || currentCase.patient.name,
+          name: currentCase.patient.name, // no patient name is kept (bed number only)
           age: parsed.age || currentCase.patient.age
         };
         const currentCat = currentCase.patient.triageCategory;
@@ -2749,7 +2749,7 @@ export default function CaseSheetView({
 
     return `**INITIAL ASSESSMENT AND EMERGENCY DEPARTMENT CASE RECORD**
 --------------------------------------------------
-**Patient Name:** ${currentCase.patient.name}
+**Patient Name:** ______________________   **UHID:** ______________________
 **Age/Sex:** ${formatAgeLong(currentCase.patient.age, currentCase.patient.ageMonths, currentCase.patient.ageDays)} / ${currentCase.patient.gender}
 **Weight:** ${currentCase.patient.weight || currentCase.vitals?.weight || currentCase.pediatricDetails?.patientWeight || "Not documented"} kg
 **Address:** ${currentCase.patient.address || "Not Provided"}
@@ -2929,7 +2929,7 @@ ${currentCase.progressNotes || "No progress notes recorded."}
 
     return `<h3><strong>INITIAL ASSESSMENT AND EMERGENCY DEPARTMENT CASE RECORD</strong></h3>
 <hr/>
-<strong>Patient Name:</strong> ${currentCase.patient.name}<br/>
+<strong>Patient Name:</strong> ______________________ &nbsp; <strong>UHID:</strong> ______________________<br/>
 <strong>Age/Sex:</strong> ${formatAgeLong(currentCase.patient.age, currentCase.patient.ageMonths, currentCase.patient.ageDays)} / ${currentCase.patient.gender}<br/>
 <strong>Weight:</strong> ${currentCase.patient.weight || currentCase.vitals?.weight || currentCase.pediatricDetails?.patientWeight || "Not documented"} kg<br/>
 <strong>Address:</strong> ${currentCase.patient.address || "Not Provided"}<br/>
@@ -3237,9 +3237,6 @@ ${currentCase.progressNotes || "No progress notes recorded."}<br/>
               <div className="text-lg font-black text-slate-900 dark:text-white truncate">
                 {currentCase.patient.name} <span className="font-normal text-slate-400">· {formatAge(currentCase.patient.age, currentCase.patient.ageMonths, currentCase.patient.ageDays)}/{currentCase.patient.gender?.charAt(0) || "U"}</span>
               </div>
-              {currentCase.patient.uhid && (
-                <div className="text-[10px] font-mono text-slate-500 truncate">UHID {currentCase.patient.uhid}</div>
-              )}
             </div>
             
             <div className="flex items-center gap-1.5 shrink-0 pb-1">
@@ -3583,24 +3580,11 @@ ${currentCase.progressNotes || "No progress notes recorded."}<br/>
                 {/* Patient details: collapsed by default. Only the presenting complaint is needed up front. */}
                 <details data-testid="complaints-patient-details" className="group bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-3">
                   <summary className="cursor-pointer select-none text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between gap-2">
-                    <span>Patient details <span className="font-normal text-slate-400">(name, age, gender, UHID, phone, arrival, category)</span></span>
+                    <span>Patient details <span className="font-normal text-slate-400">(age, gender, phone, arrival, category)</span></span>
                     <span className="text-[10px] font-normal text-slate-500 truncate">{[currentCase.patient.name, currentCase.patient.age !== null && currentCase.patient.age !== undefined ? `${currentCase.patient.age}y` : "", currentCase.patient.gender].filter(Boolean).join(" · ")}</span>
                   </summary>
                   <div className="space-y-4 pt-3">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                  <div>
-                    <label className="block text-[11px] text-slate-500 font-semibold mb-1">Patient Name</label>
-                    <input
-                      type="text"
-                      value={currentCase.patient.name}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setCurrentCase(prev => ({ ...prev, patient: { ...prev.patient, name: val } }));
-                      }}
-                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-semibold focus:ring-1 focus:ring-blue-500 text-slate-800 dark:text-white"
-                      placeholder="e.g. Ramesh Kumar"
-                    />
-                  </div>
                   
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                     <div>
@@ -3824,19 +3808,6 @@ ${currentCase.progressNotes || "No progress notes recorded."}<br/>
                     </div>
                   </div>
 
-                  <div>
-                    <label className="block text-[11px] text-slate-500 font-semibold mb-1">UHID / CR Number</label>
-                    <input
-                      type="text"
-                      value={currentCase.patient.uhid || ""}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setCurrentCase(prev => ({ ...prev, patient: { ...prev.patient, uhid: val } }));
-                      }}
-                      className="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-semibold focus:ring-1 focus:ring-blue-500 text-slate-800 dark:text-white font-mono"
-                      placeholder="e.g. MC-4890-Y"
-                    />
-                  </div>
 
                   <div>
                     <label className="block text-[11px] text-slate-500 font-semibold mb-1">Phone Number</label>

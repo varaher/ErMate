@@ -57,8 +57,7 @@ const DoctorsDirectoryView = React.lazy(() => import("./components/DoctorsDirect
 const ToolsView = React.lazy(() => import("./components/ToolsView"));
 const MoreView = React.lazy(() => import("./components/MoreView"));
 import { computeAccess, trialMilestone, shouldShowTrialPopup, markTrialPopup, trialPopupText } from "./lib/access";
-import { AccessBanner, PaywallModal, TrialReminderModal, ProUpgradeHost } from "./components/AccessBanner";
-import { publishAccess } from "./lib/entitlements";
+import { AccessBanner, PaywallModal, TrialReminderModal } from "./components/AccessBanner";
 import CoachMarks from "./components/CoachMarks";
 import NewPatientEntryMenu, { type EntryMethod, isTriageCategoryPending } from "./components/NewPatientEntryMenu";
 import { validateTeamInvite } from "./services/teamInviteService";
@@ -97,6 +96,7 @@ import { getPublicAppUrl } from "./utils/publicUrl";
 import { listenerDiagnostics } from "./utils/listenerDiagnostics";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { FEATURES } from "./config/features";
+import { withoutIdentity } from "./lib/patientIdentity";
 import {
   doc,
   getDoc,
@@ -1178,10 +1178,8 @@ useEffect(() => {
     email: profile?.email || auth.currentUser?.email,
     subscriptionTier: profile?.subscriptionTier,
     tierExpiresAt: profile?.tierExpiresAt,
-   coveredByTeam: isVerifiedTeamUser && hospitalSubscription?.active === true,
+    coveredByTeam: isVerifiedTeamUser && hospitalSubscription?.active === true,
   });
-  // Free/Pro (26 Nov 2026): share access with every screen (ER Guide, Handover, ICU, Learn, Analytics).
-  useEffect(() => { publishAccess(access); }, [access.state, access.isPro, access.daysLeft]);
  // Trial reminder pop-up (14, 7, 3, 1 days left and when it ends). Once per milestone per device.
   const [trialPopupOpen, setTrialPopupOpen] = useState<boolean>(false);
   const trialMs = trialMilestone(access);
@@ -1677,7 +1675,8 @@ useEffect(() => {
     const unsubscribeCases = onSnapshot(casesQuery, async (snapshot) => {
       const loadedCases: ClinicalCase[] = [];
       snapshot.forEach((doc) => {
-        loadedCases.push(doc.data() as ClinicalCase);
+        // No patient name / UHID is kept: the bed label stands in (see lib/patientIdentity.ts)
+        loadedCases.push(withoutIdentity(doc.data() as ClinicalCase));
       });
       
       const filteredCases = loadedCases.filter(c => {
@@ -3650,7 +3649,7 @@ const handleDeleteAllCases = async () => {
       patient: {
         ...(existingMatch?.patient || {}),
         ...(extracted.bedNo || existingMatch?.bedNo || existingMatch?.patient?.bed ? { bed: extracted.bedNo || existingMatch?.bedNo || existingMatch?.patient?.bed } : {}),
-        name: extracted.patientName || existingMatch?.patient.name || "",
+        name: "", // no patient name is kept (bed number only)
         age: resolvedAge,
         gender: extracted.gender || existingMatch?.patient.gender || "",
         presentingComplaint: extracted.presentingComplaint || existingMatch?.patient.presentingComplaint || "Not documented",
@@ -3659,7 +3658,7 @@ const handleDeleteAllCases = async () => {
           : (existingMatch?.patient.triageCategory || extracted.triageCategory || undefined),
         arrivalMode: extracted.arrivalMode || existingMatch?.patient.arrivalMode || undefined,
         dateOpened: existingMatch?.patient.dateOpened || (new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | " + new Date().toLocaleDateString([], { month: 'short', day: 'numeric' })),
-        uhid: existingMatch?.patient.uhid || ("UHID-" + Math.floor(100000 + Math.random() * 900000)),
+        uhid: "",
         caseType: extracted.caseType || existingMatch?.patient.caseType || undefined,
         isMlc: (extracted.mlcDetails && extracted.mlcDetails.mlcConfirmedByClinician && typeof extracted.mlcDetails.isMlc === 'boolean') ? extracted.mlcDetails.isMlc : (existingMatch?.patient.isMlc ?? false),
         mlcDetails: extracted.mlcDetails ? {
@@ -8023,7 +8022,6 @@ const handleSignOut = async () => {
       />
            {trialMs !== null && (() => { const t = trialPopupText(trialMs, access.daysLeft, access.endsAt); return <TrialReminderModal open={trialPopupOpen} title={t.title} big={t.big} body={t.body} onLater={() => closeTrialPopup("snooze")} onPlans={() => { closeTrialPopup("seen"); navigateToTab("more"); }} />; })()}
             <PaywallModal open={showPaywall} onClose={() => setShowPaywall(false)} onActivate={() => { setShowPaywall(false); navigateToTab("more"); }} />
-             <ProUpgradeHost onPlans={() => navigateToTab("more")} />
              {showEntryMenu && (
         <NewPatientEntryMenu
           currentUserName={profile?.name || "Duty Doctor"}

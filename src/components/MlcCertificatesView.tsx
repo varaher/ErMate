@@ -308,7 +308,7 @@ function MlcCertificatePreview({ clinicalCase, profile }: { clinicalCase: Clinic
             <div><strong>2. Date & Time of Examination:</strong> {new Date((c.patient as any).arrivalTime || c.patient.dateOpened).toLocaleString()}</div>
           </div>
 
-          <div><strong>3. Name, Sex & Age:</strong> {c.patient.name}, {c.patient.gender} / {c.patient.age} years</div>
+          <div><strong>3. Name, Sex & Age:</strong> ______________________, {c.patient.gender} / {c.patient.age} years</div>
           <div><strong>4. Address:</strong> {(m as any).placeOfIncident || "__________________________________________________________"}</div>
           <div><strong>5. Identification Marks:</strong> {(m as any).identificationMark || "1) ________________________ 2) ________________________"}</div>
           <div><strong>6. Brought by (Name & Address):</strong> {(m as any).informantBroughtBy || "____________________________________"}</div>

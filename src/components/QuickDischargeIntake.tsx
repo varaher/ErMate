@@ -73,7 +73,7 @@ export function createQuickDischargeCase(
       name: "Unassigned Patient",
       age: null,
       gender: "Male",
-      uhid: generateUHID(),
+      uhid: "",
       presentingComplaint: "Quick discharge intake",
       triageCategory: TriageCategory.P2,
       arrivalMode: ArrivalMode.WalkIn,
@@ -222,10 +222,10 @@ export default function QuickDischargeIntake({
   
       const extractedCaseData: Partial<ClinicalCase> = {
         patient: {
-          name: ext.patientName || "Unassigned Patient",
+          name: "", // no patient name is kept (bed number only)
           age: sv?.patient.age ?? ext.age ?? null,
           gender: sv?.patient.gender || ext.gender || "Unknown",
-          uhid: generateUHID(),
+          uhid: "",
           presentingComplaint:
             sv?.patient.presentingComplaint ||
             ext.presentingComplaint ||
@@ -480,10 +480,10 @@ export default function QuickDischargeIntake({
         const ocr = ocrData.data;
         const extractedCaseData: Partial<ClinicalCase> = {
           patient: {
-            name: ocr.patientName || "Unassigned Patient",
+            name: "", // no patient name is kept (bed number only)
             age: typeof ocr.age === "number" ? ocr.age : parseInt(ocr.age, 10) || null,
             gender: ocr.gender || "Male",
-            uhid: generateUHID(),
+            uhid: "",
             presentingComplaint: ocr.presentingComplaint || "Quick discharge intake",
             triageCategory: TriageCategory.P2,
             arrivalMode: ArrivalMode.WalkIn,

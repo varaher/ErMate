@@ -1,4 +1,5 @@
 import { withVitalUnit, VITAL_KINDS } from "./vitalUnits";
+import { IDENTITY_BLANK_LINE } from "../lib/patientIdentity";
 // ============================================================
 // ErMate — Canonical Discharge Summary Formatter
 // Single source of truth for discharge summary text/HTML output.
@@ -149,9 +150,9 @@ export function formatDischargeSummaryText(d: DischargeSummaryData): string {
   lines.push("");
   lines.push("**Discharge Summary**");
   lines.push("");
-  lines.push("**PATIENT NAME:** " + d.patientName);
+  lines.push("**PATIENT NAME:** " + IDENTITY_BLANK_LINE);
   lines.push("**AGE / GENDER:** " + ageText(d.patientAge) + " / " + (d.patientGender || "Not documented"));
-  lines.push("**UHID / CR NUMBER:** " + (d.uhid || "Not documented"));
+  lines.push("**UHID / CR NUMBER:** " + IDENTITY_BLANK_LINE);
   lines.push("");
   lines.push("**MLC:** " + (d.isMlc === "Yes" ? ("Yes" + (d.mlcNo ? " (" + d.mlcNo + ")" : "")) : "No"));
   lines.push("");
@@ -275,9 +276,9 @@ export function formatDischargeSummaryHtml(d: DischargeSummaryData): string {
   parts.push("<strong>" + hosp.nameLine + "</strong><br/>");
   parts.push(hosp.addressLine + "<br/><br/>");
   parts.push("<strong>Discharge Summary</strong><br/><br/>");
-  parts.push("<strong>PATIENT NAME:</strong> " + d.patientName + "<br/>");
+  parts.push("<strong>PATIENT NAME:</strong> " + IDENTITY_BLANK_LINE + "<br/>");
   parts.push("<strong>AGE / GENDER:</strong> " + ageText(d.patientAge) + " / " + (d.patientGender || "Not documented") + "<br/>");
-  parts.push("<strong>UHID / CR NUMBER:</strong> " + (d.uhid || "Not documented") + "<br/><br/>");
+  parts.push("<strong>UHID / CR NUMBER:</strong> " + IDENTITY_BLANK_LINE + "<br/><br/>");
   parts.push("<strong>MLC:</strong> " + (d.isMlc === "Yes" ? ("Yes" + (d.mlcNo ? " (" + d.mlcNo + ")" : "")) : "No") + "<br/><br/>");
   parts.push("<strong>Allergy :</strong> " + (d.allergies || "Not documented") + "<br/><br/>");
   parts.push(htmlHeading("Vitals at the time of arrival:") + "<br/>");

@@ -78,7 +78,6 @@ export default function TriageForm({ onBack, onSubmit, initialMode, activeCases 
   const applyDictation = (transcript: string) => {
     const r: TriageDictationResult = parseTriageDictation(transcript);
     if (r.filled.length === 0) { setDictationFilled([]); return; }
-    if (r.name && !name.trim()) setName(r.name);
     if (r.ageUnit) setAgeUnit(r.ageUnit);
     if (r.ageDays !== undefined && ageDaysStr === "") setAgeDaysStr(String(r.ageDays));
     if (r.ageMonths !== undefined && ageMonthsStr === "") setAgeMonthsStr(String(r.ageMonths));
@@ -325,27 +324,10 @@ export default function TriageForm({ onBack, onSubmit, initialMode, activeCases 
         <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-5 md:p-6 shadow-sm space-y-4">
           <h3 className="text-sm font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2 border-b border-slate-100 dark:border-slate-900 pb-2">
             <User className="w-4 h-4 text-blue-500" />
-            1. Patient Demographics & Hospital Identifiers
+            1. Patient Demographics
           </h3>
 
           <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            {/* Name */}
-            <div className="md:col-span-2">
-              <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5 flex items-center justify-between">
-                <span>Patient Name <span className="text-rose-500">*</span></span>
-              </label>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  placeholder="Full name (e.g. Robert Miller)"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="flex-1 px-4 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-900 dark:text-slate-100"
-                />
-                <VoiceRecorder renderMode="compact-button" onTranscript={(txt) => setName(prev => prev ? `${prev} ${txt}` : txt)} />
-              </div>
-            </div>
-
             {/* Age */}
             <div>
               <div className="flex items-center justify-between mb-1.5">
@@ -426,21 +408,6 @@ export default function TriageForm({ onBack, onSubmit, initialMode, activeCases 
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 pt-1">
-            {/* UHID (JCI Identifier standard) */}
-            <div className="relative">
-              <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5 flex items-center gap-1">
-                <Hash className="w-3.5 h-3.5 text-slate-400" />
-                UHID / Reg No
-              </label>
-              <input
-                type="text"
-                placeholder="e.g. UHID-1094158"
-                value={uhid}
-                onChange={(e) => setUhid(e.target.value)}
-                className="w-full px-4 py-2 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 text-slate-900 dark:text-slate-100"
-              />
-            </div>
-
             {/* Phone */}
             <div className="relative">
               <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5 flex items-center gap-1">

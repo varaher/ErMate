@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from "react";
+import { IDENTITY_BLANK_LINE } from "../lib/patientIdentity";
 import { formatFlagged, isCulturePositive, type ClinicalParam } from "./clinicalRanges";
 import { ArrowLeft, Edit3, Printer, FileText, AlertTriangle, CheckCircle, RefreshCw, Copy, Check, Pencil } from "lucide-react";
 import { ClinicalCase, LegacyPediatricDetails, ProcedureNote, IpsgChecklist } from "../types";
@@ -1828,10 +1829,10 @@ export default function CaseSheetPrintView({
 
         <Section>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-1.5 text-sm">
-            <div><span className="font-bold">Name:</span> {data.patient.name || "Not recorded"}</div>
+            <div><span className="font-bold">Name:</span> {IDENTITY_BLANK_LINE}</div>
             <div><span className="font-bold">Age / Sex:</span> {data.patient.age !== null ? formatAge(data.patient.age, data.patient.ageMonths, data.patient.ageDays) : "—"} {data.patient.sex || "—"}</div>
             <div><span className="font-bold">Weight:</span> {data.patient.weight ? `${data.patient.weight} kg` : "—"}</div>
-            <div><span className="font-bold">UHID:</span> {data.patient.uhid || "—"}</div>
+            <div><span className="font-bold">UHID:</span> {IDENTITY_BLANK_LINE}</div>
             <div><span className="font-bold">Bed / Location:</span> {data.patient.bed || "—"}</div>
             <div><span className="font-bold">Arrival:</span> {data.arrival.date || "—"} {data.arrival.time || ""}</div>
             <div><span className="font-bold">Treating Clinician:</span> {data.clinician || "Not recorded"}</div>

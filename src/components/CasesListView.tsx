@@ -184,7 +184,7 @@ export default function CasesListView({
             <Search className="absolute left-3 top-2.5 w-4.5 h-4.5 text-slate-400" />
             <input
               type="text"
-              placeholder="Search by patient name, UHID/ID, complaint, diagnosis, or doctor..."
+              placeholder="Search by bed, case ID, complaint, diagnosis, or doctor..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               className="w-full pl-9 pr-8 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-blue-500"

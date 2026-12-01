@@ -59,7 +59,7 @@ check("normal (non-queue) flow unchanged: opens case sheet", app.includes("setSe
 check("queue toggle gated to active verified hospital members", app.includes("canQueueForDoctor={Boolean(") && app.includes("selfMembership.membershipVerified === true"));
 const tf = src("src/components/TriageForm.tsx");
 check("TriageForm has dictation + confirmation notice + queue toggle", tf.includes('data-testid="triage-dictation"') && tf.includes('data-testid="dictation-result"') && tf.includes('data-testid="queue-toggle"'));
-check("dictation never overwrites typed fields", tf.includes("!name.trim()") && tf.includes('age === ""') && tf.includes("...r.screening, ...prev"));
+check("dictation never overwrites typed fields (and never fills a patient name)", !tf.includes("setName(r.name)") && tf.includes('age === ""') && tf.includes("...r.screening, ...prev"));
 check("dictation is local only (no network call)", !/fetch\(|axios|\/api\//.test(src("src/utils/triageDictation.ts")));
 check("dashboard renders the queue", src("src/components/DashboardView.tsx").includes("<TriageQueueCard"));
 check("no source-form number in new files", !/\/FO\/ER\/|Rev 0\d/.test(src("src/utils/triageDictation.ts") + src("src/components/TriageQueueCard.tsx") + src("src/utils/triageQueue.ts")));
