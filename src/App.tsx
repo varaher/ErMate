@@ -1,4 +1,5 @@
 // FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
+// FILE: src/App.tsx   (REPLACE WHOLE FILE — copy everything)
 import { displayTimeForUpdate } from "./mate/clinicianUpdateStamp";
 import { resolveWorkspaceForUser } from "./utils/workspaceResolver";
 import { resolveDraftHpi } from "./utils/historyFields";
@@ -7657,6 +7658,8 @@ const handleSignOut = async () => {
                     setQuickDischargeText("");
                     setShowQuickDischarge(true);
                   }}
+                  onOpenErGuide={() => navigateToTab("emdrugs")}
+                  onOpenPediatricCalculator={() => setShowPediatricCalculator(true)}
                   notify={(title, message, type) => triggerNotification(title, message, type)}
                 />
               )}
@@ -7665,6 +7668,8 @@ const handleSignOut = async () => {
                 <OpdHomeView
                   profile={profile}
                   onSwitchMode={handleSwitchMode}
+                  onOpenErGuide={() => navigateToTab("emdrugs")}
+                  onOpenPediatricCalculator={() => setShowPediatricCalculator(true)}
                   notify={(title, message, type) => triggerNotification(title, message, type)}
                 />
               )}

@@ -1,3 +1,4 @@
+// FILE: src/icu/IcuHomeView.tsx   (REPLACE WHOLE FILE — copy everything)
 import React, { Suspense, useEffect, useMemo, useState } from "react";
 import { HeartPulse, Plus, BedDouble, AlertTriangle, X, Stethoscope } from "lucide-react";
 import type { UserProfile, WorkArea } from "../types";
@@ -8,6 +9,7 @@ import { icuDayNumber } from "./icuLogic";
 import { DischargePasteRow } from "../components/dischargepasterow";
 import { guardPro } from "../lib/entitlements";
 import VoiceManualTiles from "../components/shared/VoiceManualTiles";
+import ClinicalQuickTools from "../components/shared/ClinicalQuickTools";
 
 type Intent = "voice" | "manual";
 
@@ -24,13 +26,16 @@ interface Props {
   onPrepareDischargeFromText?: (text: string) => void;
   /** Full discharge intake screen (paste, dictate or photo). */
   onOpenDischargeIntake?: () => void;
+  /** Quick tools (same as ER home): ER Guide and Pediatric dosing open app-level screens. */
+  onOpenErGuide?: () => void;
+  onOpenPediatricCalculator?: () => void;
 }
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
 const input = "w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-purple-500/30";
 const label = "text-[11px] font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wide";
 
-export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDischargeFromText, onOpenDischargeIntake }: Props) {
+export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDischargeFromText, onOpenDischargeIntake, onOpenErGuide, onOpenPediatricCalculator }: Props) {
   const [units, setUnits] = useState<IcuUnit[] | null>(null);
   const [admissions, setAdmissions] = useState<IcuAdmission[]>([]);
   const [unitId, setUnitId] = useState<string | null>(null);
@@ -261,6 +266,11 @@ export default function IcuHomeView({ profile, onSwitchMode, notify, onPrepareDi
           )}
         </>
       )}
+
+      <ClinicalQuickTools coachPrefix="icu"
+        onOpenErGuide={() => onOpenErGuide?.()}
+        onOpenPediatricCalculator={() => onOpenPediatricCalculator?.()} />
+
 
       {bedPicker && unit && (
         <BedPicker

@@ -9,6 +9,7 @@ import { SPECIALTY_SHORT_CODES, clinicCodeFor, formatFollowUpCode, normalizeClin
 import { activeBlockFor } from "./opdSpecialty";
 import { guardPro } from "../lib/entitlements";
 import VoiceManualTiles from "../components/shared/VoiceManualTiles";
+import ClinicalQuickTools from "../components/shared/ClinicalQuickTools";
 
 const OpdVisitView = React.lazy(() => import("./OpdVisitView"));
 
@@ -18,13 +19,16 @@ interface Props {
   profile: UserProfile | null;
   onSwitchMode: (mode: WorkArea) => void;
   notify: Notify;
+  /** Quick tools (same as ER home): ER Guide and Pediatric dosing open app-level screens. */
+  onOpenErGuide?: () => void;
+  onOpenPediatricCalculator?: () => void;
 }
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
 const input = "w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-purple-500/30";
 const label = "text-[11px] font-bold text-slate-600 dark:text-slate-400 uppercase tracking-wide";
 
-export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
+export default function OpdHomeView({ profile, onSwitchMode, notify, onOpenErGuide, onOpenPediatricCalculator }: Props) {
   const [clinics, setClinics] = useState<OpdClinic[] | null>(null);
   const [visits, setVisits] = useState<OpdVisit[]>([]);
   const [clinicId, setClinicId] = useState<string | null>(null);
@@ -212,6 +216,11 @@ export default function OpdHomeView({ profile, onSwitchMode, notify }: Props) {
           </div>
         </>
       )}
+
+      <ClinicalQuickTools coachPrefix="opd"
+        onOpenErGuide={() => onOpenErGuide?.()}
+        onOpenPediatricCalculator={() => onOpenPediatricCalculator?.()} />
+
 
       {sheet && clinic && (
         <StartVisitSheet
