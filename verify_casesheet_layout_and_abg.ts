@@ -12,7 +12,7 @@ t("complaint before patient details", iComp > 0 && iComp < iDemo);
 t("patient details before weight", iDemo < iWt);
 t("weight section kept", /data-testid="casesheet-weight-section"/.test(cs));
 t("weight opens for children", /complaints-weight-details" open=\{currentCase\.isPediatric/.test(cs));
-t("name field kept", /placeholder="e\.g\. Ramesh Kumar"/.test(cs));
+t("no patient name or UHID input (bed number only)", !/placeholder="e\.g\. Ramesh Kumar"/.test(cs) && !/UHID \/ CR Number/.test(cs));
 t("no dead Fill Normal Values", !/Fill Normal Values/.test(ps));
 t("reference collapsed", /<details data-testid="abg-reference"/.test(ps));
 t("electrolytes/notes collapsed", /<details data-testid="abg-more"/.test(ps));

@@ -26,7 +26,7 @@ t("EMR copy: Admitted / Expired in the disposition list", /\[ \] Admitted<br\/>\
 
 const plain = dischargeSummaryPlainForEmr(formatDischargeSummaryText(d));
 t("plain copy: headings on their own line in CAPITALS", /^COURSE IN HOSPITAL WITH MEDICATIONS AND PROCEDURE:$/m.test(plain) && /^PRESENTING COMPLAINTS:$/m.test(plain));
-t("plain copy: inline labels stay normal case, no ** left", /PATIENT NAME: Mini A/.test(plain) && !/\*\*/.test(plain));
+t("plain copy: inline labels stay normal case, no ** left", /PATIENT NAME: ______/.test(plain) && !/\*\*/.test(plain));
 t("plain copy: Admitted / Expired listed", /\[x\] Expired/.test(plain));
 
 const ds = fs.readFileSync("src/components/DischargeSummaryView.tsx", "utf8");
