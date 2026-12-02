@@ -81,7 +81,13 @@ const INVITE_ALLOWED_ROLES = new Set([
   "hod / department lead",
   "hod / shift lead",
   "emt",
-  "other"
+  "other",
+  // Step 1 Team fix (2 Dec 2026): designations offered at signup, so a join request keeps them
+  // instead of being silently turned into "resident".
+  "postgraduate resident",
+  "nursing in-charge",
+  "paramedic",
+  "other healthcare staff"
 ]);
 
 function isExactHospitalAdminRole(role?: string): boolean {
@@ -3011,12 +3017,20 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
     const existingUserSnap = await userRef.get().catch(() => null);
     const creatorUser = existingUserSnap && existingUserSnap.exists ? existingUserSnap.data()! : {};
 
-    // Resolve creator's professional designation (NEVER automatically forced to HOD!)
+    // Resolve creator's professional designation (NEVER automatically forced to HOD or Resident).
+    // TEAM-01 (2 Dec 2026): users.role is a legacy field that signup always saves as "EM Resident";
+    // the designation the doctor actually chose lives in users.displayRole. Order: what the app
+    // sent, then displayRole, then the legacy role.
     let creatorClinicalRole = "Emergency Physician";
-    if (professionalRole && typeof professionalRole === "string" && professionalRole.trim()) {
-      creatorClinicalRole = professionalRole.trim();
-    } else if (creatorUser.role) {
-      creatorClinicalRole = creatorUser.role;
+    const sentRole = typeof professionalRole === "string" ? professionalRole.trim().slice(0, 100) : "";
+    const profileRole = typeof creatorUser.displayRole === "string" ? creatorUser.displayRole.trim().slice(0, 100) : "";
+    const legacyRole = typeof creatorUser.role === "string" ? creatorUser.role.trim().slice(0, 100) : "";
+    if (sentRole && !(sentRole.toLowerCase() === "em resident" && profileRole && profileRole.toLowerCase() !== "em resident")) {
+      creatorClinicalRole = sentRole;
+    } else if (profileRole) {
+      creatorClinicalRole = profileRole;
+    } else if (legacyRole) {
+      creatorClinicalRole = legacyRole;
     }
 
     // One team per hospital (Neeraj, 20 Nov 2026): if this hospital already has a live team,
@@ -3095,7 +3109,10 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
       });
 
       // 3. User document update (do not elevate to hospital team premium!)
+      // TEAM-01: mirror the creator's designation into users.role so screens that still read the
+      // legacy field show the right designation. Authority never comes from users.role.
       tx.set(userRef, {
+        role: creatorClinicalRole,
         hospital: rawHospitalName,
         hospitalId: uniqueTeamId,
         hospitalName: rawHospitalName,

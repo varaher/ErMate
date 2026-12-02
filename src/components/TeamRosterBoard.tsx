@@ -286,7 +286,7 @@ export default function TeamRosterBoard({
         cleanDept,
         cap,
         cleanTeam,
-        profile.role
+        profile.displayRole || profile.role
       );
         try { sessionStorage.setItem("ermate_open_rota", "1"); } catch { /* ignore */ }
       setShowCreateTeamModal(false);
@@ -310,7 +310,7 @@ export default function TeamRosterBoard({
     }
     setIsJoiningTeam(true);
     try {
-      const res = await requestToJoinTeam(joinTokenInput.trim(), profile.role);
+      const res = await requestToJoinTeam(joinTokenInput.trim(), profile.displayRole || profile.role);
       setShowJoinModal(false);
       alert(res.message || "Join request sent. Waiting for Admin approval.");
       window.location.reload();
@@ -722,7 +722,7 @@ export default function TeamRosterBoard({
       <div id="team-roster-board" className="space-y-6 text-slate-800 dark:text-slate-100 max-w-4xl mx-auto text-left animate-fade-in">
              {/* Plain-words "Work as a team" (replaces the Individual Workspace + Transition cards) */}
         <div data-testid="team-unlock-hint">
-          <TeamStartCard role={profile?.role} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
+          <TeamStartCard role={profile?.displayRole || profile?.role} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
         </div>
 
         {/* Modal: Create Team Workspace */}
@@ -1662,10 +1662,13 @@ export default function TeamRosterBoard({
               <div className="space-y-2.5">
                 {/* Pending Team Admin Approvals */}
                 {pendingApprovals.map(req => {
-                  // Default to the requested role if it is on the shared list. An "HOD" request still
-                  // defaults to Resident: HOD makes them a Team Admin, so the lead picks it on purpose.
+                  // TEAM-09 (2 Dec 2026): keep the requested designation, never swap it for Resident.
+                  // An "HOD" request starts with no role picked: HOD also makes them a Team Admin,
+                  // so the lead must choose it (or another role) on purpose before Approve works.
                   const requestedLabel = teamRoleLabel(req.role);
-                  const selectedRole = approvalRoles[req.id] || (TEAM_ROLE_OPTIONS.includes(requestedLabel) && requestedLabel !== "HOD" ? requestedLabel : "Resident");
+                  const roleChoices = requestedLabel ? teamRoleOptionsFor(req.role) : TEAM_ROLE_OPTIONS;
+                  const defaultRole = requestedLabel === "HOD" ? "" : (requestedLabel || "Resident");
+                  const selectedRole = approvalRoles[req.id] ?? defaultRole;
                   const isMakeAdmin = approvalAdminStatus[req.id] === true;
 
                   return (
@@ -1692,11 +1695,17 @@ export default function TeamRosterBoard({
                               onChange={(e) => setApprovalRoles(prev => ({ ...prev, [req.id]: e.target.value }))}
                               className="text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg px-2.5 py-1 text-slate-900 dark:text-slate-100 font-semibold focus:outline-none"
                             >
-                              {TEAM_ROLE_OPTIONS.map(r => (
+                              {selectedRole === "" && (
+                                <option value="" disabled>Choose role…</option>
+                              )}
+                              {roleChoices.map(r => (
                                 <option key={r} value={r}>{r}</option>
                               ))}
                             </select>
                           </div>
+                          {selectedRole === "HOD" && (
+                            <span className="text-[10px] font-mono text-amber-600 dark:text-amber-400">HOD = Team Admin too</span>
+                          )}
 
                           {/* Appoint as Admin toggle */}
                           <label className="flex items-center gap-1.5 text-[11px] font-mono text-slate-600 dark:text-slate-300 cursor-pointer select-none">
@@ -1719,8 +1728,10 @@ export default function TeamRosterBoard({
                             </button>
                             <button
                               type="button"
-                              onClick={() => onApproveMember && onApproveMember(req.id, selectedRole, isMakeAdmin)}
-                              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer flex items-center gap-1"
+                              onClick={() => selectedRole && onApproveMember && onApproveMember(req.id, selectedRole, isMakeAdmin)}
+                              disabled={!selectedRole}
+                              title={!selectedRole ? "Choose a role first" : undefined}
+                              className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer flex items-center gap-1"
                             >
                               <span>Approve</span>
                               <Check className="w-3.5 h-3.5" />
