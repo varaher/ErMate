@@ -379,6 +379,24 @@ useEffect(() => {
   // Version check logic: compares server version to installed APP_VERSION
   useEffect(() => {
     let isMounted = true;
+    // A second device opened on an old version: for the first 45 s after launch the quiet auto-update (PWABadge) gets
+    // the chance to apply the new version before anyone sees an "Update Available" card. A forced update shows at once.
+    const COLD_START_QUIET_MS = 45000;
+    let forceNow = false;
+    let latestRemote = APP_VERSION;
+    let quietTimer: number | undefined;
+    const raiseUpdateBanner = (ver: string) => {
+      latestRemote = ver;
+      const wait = COLD_START_QUIET_MS - performance.now();
+      if (forceNow || wait <= 0) { setAppUpdateBanner(true); return; }
+      if (quietTimer !== undefined) return;
+      quietTimer = window.setTimeout(() => {
+        quietTimer = undefined;
+        if (isMounted && isHigherVersion(latestRemote, APP_VERSION) && sessionStorage.getItem("ermate_dismissed_update_version") !== latestRemote) {
+          setAppUpdateBanner(true);
+        }
+      }, wait);
+    };
 
     const checkVersion = async () => {
       try {
@@ -397,7 +415,7 @@ useEffect(() => {
           if (isHigherVersion(serverVersion, APP_VERSION)) {
             const dismissedSession = sessionStorage.getItem("ermate_dismissed_update_version");
             if (dismissedSession !== serverVersion) {
-              setAppUpdateBanner(true);
+              raiseUpdateBanner(serverVersion);
             }
           } else {
             setAppUpdateBanner(false);
@@ -425,11 +443,12 @@ useEffect(() => {
           setCurrentVersion(remoteVer);
           setRemoteVersion(remoteVer);
           setIsForceUpdate(force);
+          forceNow = force;
 
           if (isHigherVersion(remoteVer, APP_VERSION)) {
             const dismissedSession = sessionStorage.getItem("ermate_dismissed_update_version");
             if (dismissedSession !== remoteVer) {
-              setAppUpdateBanner(true);
+              raiseUpdateBanner(remoteVer);
             }
           } else {
             setAppUpdateBanner(false);
@@ -442,6 +461,7 @@ useEffect(() => {
     return () => {
       isMounted = false;
       clearInterval(interval);
+      if (quietTimer !== undefined) window.clearTimeout(quietTimer);
       listenerDiagnostics.trackUnsubscribe("app_config_version");
       unsubFirestoreVersion();
     };
@@ -499,16 +519,35 @@ useEffect(() => {
   const [pendingJoinRole, setPendingJoinRole] = useState<"EM Resident" | "Senior Consultant">("EM Resident");
 
   // Automatically trigger release popup ONCE per release version on login
+  // Once per release per ACCOUNT: the version the doctor has already seen is kept on users/{uid}.lastSeenRelease, so a
+  // second device (or a reinstall) does not show the same release notes again. Offline: falls back to this device's memory.
   useEffect(() => {
-    if (isLoggedIn) {
+    if (!isLoggedIn) return;
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    (async () => {
+      let accountSeen: string | null = null;
+      let readOk = false;
+      try {
+        const snap = await getDoc(doc(db, "users", uid));
+        readOk = true;
+        const v = snap.exists() ? snap.data()?.lastSeenRelease : null;
+        accountSeen = typeof v === "string" && v ? v : null;
+      } catch { /* offline: use the device memory below */ }
+      if (cancelled) return;
       const seenKey = `ermate_seen_version_${APP_VERSION}`;
-      const seen = localStorage.getItem(seenKey);
-      if (!seen) {
-        setShowUpdatesModal(true);
-        localStorage.setItem(seenKey, "true");
-        localStorage.setItem("ermate_seen_version_2_5_0", "true");
+      const seenOnDevice = !!localStorage.getItem(seenKey);
+      // Seen on the account at this version or a newer one (e.g. this device is behind): never show it again.
+      const seenOnAccount = !!accountSeen && !isHigherVersion(APP_VERSION, accountSeen);
+      if (!seenOnDevice && !seenOnAccount) setShowUpdatesModal(true);
+      localStorage.setItem(seenKey, "true");
+      localStorage.setItem("ermate_seen_version_2_5_0", "true");
+      if (readOk && !seenOnAccount) {
+        updateDoc(doc(db, "users", uid), { lastSeenRelease: APP_VERSION }).catch(() => {});
       }
-    }
+    })();
+    return () => { cancelled = true; };
   }, [isLoggedIn]);
 
   // Navigation

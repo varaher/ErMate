@@ -482,7 +482,10 @@ service cloud.firestore {
         && (incoming().get('subscriptionTier', '') is string)
         // My Writing Style: presentation preferences only. A small map, nothing else.
         && (!('writingStyle' in incoming())
-            || (incoming().writingStyle is map && incoming().writingStyle.size() <= 8));
+            || (incoming().writingStyle is map && incoming().writingStyle.size() <= 8))
+        // Release notes already shown to this account (so a second device does not show them again).
+        && (!('lastSeenRelease' in incoming())
+            || (incoming().lastSeenRelease is string && incoming().lastSeenRelease.size() <= 20));
 
             // ── ICU Mode (Phase 1, personal workspace) ───────────────────────────
       // Owner-only. Team/hospital sharing comes with the workspace resolver in a later phase.

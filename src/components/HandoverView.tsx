@@ -3,6 +3,7 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
+import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
 import { formatAge } from "../utils/ageLabel";
@@ -343,6 +344,34 @@ export function splitEntriesIntoColumns(entries: string[]): string[][] {
     result.push(entries.slice(i, i + perCol));
   }
   return result;
+}
+
+// Section 4 display: diagnosis, assessment, investigation findings and listed-only investigations as separate blocks.
+const ASSESSMENT_BLOCK_STYLE: Record<string, { box: string; label: string }> = {
+  dx: { box: "border-purple-300 dark:border-purple-800 bg-purple-50/70 dark:bg-purple-950/30", label: "text-purple-700 dark:text-purple-300" },
+  note: { box: "border-slate-200 dark:border-slate-700 bg-white/70 dark:bg-slate-900/40", label: "text-slate-600 dark:text-slate-300" },
+  results: { box: "border-sky-300 dark:border-sky-800 bg-sky-50/70 dark:bg-sky-950/30", label: "text-sky-700 dark:text-sky-300" },
+  listed: { box: "border-dashed border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-900/30", label: "text-slate-500 dark:text-slate-400" },
+  plain: { box: "border-purple-100 dark:border-purple-950/30 bg-white/60 dark:bg-slate-900/40", label: "" },
+};
+export function AssessmentBlocksView({ text }: { text: string | undefined | null }) {
+  const blocks = parseAssessmentBlocks(text);
+  if (blocks.length === 0) return <div className="text-xs text-slate-500 dark:text-slate-400 italic p-2">Not documented</div>;
+  return (
+    <div className="space-y-1.5" data-testid="assessment-blocks">
+      {blocks.map((b, i) => {
+        const s = ASSESSMENT_BLOCK_STYLE[b.key] || ASSESSMENT_BLOCK_STYLE.plain;
+        return (
+          <div key={i} className={`rounded-lg border p-2 print-section ${s.box}`}>
+            {b.heading && <div className={`text-[10px] font-black uppercase tracking-wider font-mono mb-1 ${s.label}`}>{b.heading}</div>}
+            <div className={`text-xs font-sans whitespace-pre-wrap leading-relaxed text-slate-900 dark:text-slate-100 ${b.key === "dx" ? "font-semibold" : ""}`}>
+              <HighlightedHandoverText text={b.body} />
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 // Reusable multi-column viewer for Handover Sections (Initial Assessment & Management Plan)
@@ -1479,7 +1508,8 @@ function extractLatestVitalsWithTime(
   function extractChronologicalInvestigationsAndAlerts(
     rawText: string,
     assessmentStr?: string,
-    investigationsArray?: InvestigationItem[]
+    investigationsArray?: InvestigationItem[],
+    blocks?: { diagnosis: string; assessmentSource?: string }
   ): {
     formattedAssessment: string;
     alertsList: string[];
@@ -1533,9 +1563,35 @@ function extractLatestVitalsWithTime(
     }
 
     // 2. Process combined rawText / assessmentStr
-    const combinedText = `${assessmentStr || ''}\n${rawText || ''}`;
-    const lines = combinedText.split(/\n+/).map(l => l.trim()).filter(Boolean);
+    // New format (blocks given): the diagnosis is never scanned as an investigation, "•" bullets squashed into one line are
+    // split apart, empty labels are dropped and anything that repeats the diagnosis is skipped. The ASSESSMENT source is routed:
+    // lab/imaging lines go to the findings, the rest stays as the assessment note.
+    const noteLines: string[] = [];
+    let lines: string[];
+    if (blocks) {
+      const dx = blocks.diagnosis || "";
+      const seen = new Set<string>();
+      const keep = (f: string): string | null => {
+        const c = cleanFragment(f);
+        if (!c || repeatsText(c, dx)) return null;
+        const k = c.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+        if (seen.has(k)) return null;
+        seen.add(k);
+        return c;
+      };
+      lines = splitFragments(rawText).map(keep).filter((x): x is string => !!x);
+      splitFragments(blocks.assessmentSource).forEach(f => {
+        const c = keep(f);
+        if (!c) return;
+        const isNursing = /shifted\s+for|slot\s+called|delay|informed|foley|cannula|iv\s+line|shifted\s+to|bystander/i.test(c);
+        if (labKeywordsRegexForBlocks.test(c) && !isNursing) lines.push(c); else noteLines.push(c);
+      });
+    } else {
+      const combinedText = `${assessmentStr || ''}\n${rawText || ''}`;
+      lines = combinedText.split(/\n+/).map(l => l.trim()).filter(Boolean);
+    }
 
+    const labKeywordsRegexForBlocks = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|ph|pco2|po2|hco3|potassium|sodium)\b/i;
     const labKeywordsRegex = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|pt\/inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|labs?|investigations?|results?|blood|ionised|potassium|sodium)\b/i;
 
     lines.forEach(line => {
@@ -1595,7 +1651,16 @@ function extractLatestVitalsWithTime(
 
     let formattedAssessment = assessmentStr || "";
     let fullInvText = "";
-    if (investigationLines.length > 0) {
+    if (blocks) {
+      const results: string[] = [];
+      const listed: string[] = [];
+      investigationLines.forEach(item => {
+        const line = `${item.timeStr ? `[${item.timeStr}] ` : ""}${item.text}`;
+        (hasDocumentedResult(item.text) ? results : listed).push(line);
+      });
+      fullInvText = [results.length ? `INVESTIGATION FINDINGS\n${results.join("\n")}` : "", listed.length ? `INVESTIGATIONS LISTED (RESULT NOT DOCUMENTED)\n${listed.join("\n")}` : ""].filter(Boolean).join("\n\n");
+      formattedAssessment = formatAssessmentBlocks({ diagnosis: blocks.diagnosis, note: noteLines, results, listed });
+    } else if (investigationLines.length > 0) {
       const invSectionText = investigationLines.map(item => {
         const prefix = item.timeStr ? `[${item.timeStr}] ` : "• ";
         return `${prefix}${item.text}`;
@@ -1618,12 +1683,14 @@ function extractLatestVitalsWithTime(
       const diagnosisText = c.provisionalPrimaryDiagnosis 
         ? `PROVISIONAL DIAGNOSIS: ${c.provisionalPrimaryDiagnosis}` 
         : "PROVISIONAL DIAGNOSIS: Under evaluation";
+      const registryDx = c.provisionalPrimaryDiagnosis ? String(c.provisionalPrimaryDiagnosis).trim() : "Under evaluation";
 
       // Extract investigation details, chronological ordering, and alerts
       const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, pendingLabsList, fullInvText: invsFullText } = extractChronologicalInvestigationsAndAlerts(
         `${c.notes?.map(n => n.content).join("\n") || ''} ${c.investigationResultsSummary || ''} ${c.investigationImaging || ''}`,
         diagnosisText,
-        c.investigations || []
+        c.investigations || [],
+        { diagnosis: registryDx }
       );
 
       const doneParts: string[] = [];
@@ -1841,7 +1908,8 @@ function extractLatestVitalsWithTime(
       const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, fullInvText: invsFullText } = extractChronologicalInvestigationsAndAlerts(
         qp.rawNotes || "",
         `PROVISIONAL DIAGNOSIS: ${dxText || "Not yet documented"}${ass ? `\nASSESSMENT: ${ass}` : ""}`,
-        []
+        [],
+        { diagnosis: dxText || "Not yet documented", assessmentSource: /^\s*Vitals:/i.test(ass || "") ? "" : ass }
       );
 
       const qpAlerts: string[] = card?.criticalAlerts || [...invAlerts];
@@ -3562,9 +3630,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                         placeholder="Provisional Diagnosis & MRI/CT/Lab report details..."
                       />
                     ) : (
-                      <div className="text-xs font-sans whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-white/60 dark:bg-slate-900/40 p-2 rounded border border-purple-100 dark:border-purple-950/30">
-                        <HighlightedHandoverText text={row.assessment} />
-                      </div>
+                      <AssessmentBlocksView text={row.assessment} />
                     )}
                   </div>
 
