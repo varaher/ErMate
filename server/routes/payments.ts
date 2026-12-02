@@ -6,7 +6,7 @@ import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts"; //
 import { PLAN_PRICING } from "../../src/lib/pricing.ts";
 import { verifyWebhookSignature, fulfillCapturedPayment, fulfillRefund } from "../services/paymentFulfillment.ts";
 import { configuredPlanId, createAutopaySubscription, cancelAutopay, handleSubscriptionEvent, buildAutopayView } from "../services/autopay.ts";
-import { getTeamPlanView, createTeamSeatOrder, isTeamSeatOrder, fulfillTeamSeatPayment } from "../services/teamSeats.ts";
+import { getTeamPlanView, createTeamSeatOrder, isTeamSeatOrder, fulfillTeamSeatPayment, switchToTeamPlan } from "../services/teamSeats.ts";
 
 const router = Router();
 
@@ -277,6 +277,26 @@ router.post("/team-plan/order", requireAuth, async (req: AuthRequest, res: Respo
   } catch (err: any) {
     console.error("Team plan order failed:", err?.message || err);
     return res.status(500).json({ error: "Could not start the payment. Please try again." });
+  }
+});
+
+// Policy V1 Rule 3: a team member on the ₹350 AutoPay switches to the Team Plan (stops future ₹350
+// renewals through the existing cancel flow; paid days kept; no new mandate).
+router.post("/team-plan/switch", requireAuth, async (req: AuthRequest, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  const uid = req.user?.uid;
+  if (!uid) return res.status(401).json({ error: "Unauthorized" });
+  if (req.body?.confirm !== true) return res.status(400).json({ error: "Please confirm the switch." });
+  try {
+    let rz: any = null;
+    try { rz = RAZORPAY_ENABLED ? getRazorpayClient() : null; } catch { rz = null; }
+    if (!rz) return res.status(503).json({ error: "Payments are not available right now. Nothing was changed." });
+    const r = await switchToTeamPlan(db, uid, (reason) => cancelAutopay({ db, rz, uid, reason }));
+    if (r.ok === false) return res.status(r.http).json({ error: r.message });
+    return res.json({ success: true, paidThrough: r.paidThrough, message: r.message });
+  } catch (err: any) {
+    console.error("Switch to Team Plan failed:", err?.message || err);
+    return res.status(500).json({ error: "Could not switch right now. Nothing was changed — please try again." });
   }
 });
 

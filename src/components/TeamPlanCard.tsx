@@ -29,6 +29,18 @@ type View = {
   /** PAY-TEAM-05: a checkout this doctor opened that is not finished (from the server, so it survives reload/devices). */
   myOpenOrder?: { orderId: string; mode: "team" | "self"; amountPaise: number; startedAt: string } | null;
   blockedBy?: string;
+  /** Policy V1: the admin's per-doctor bill for the upcoming cycle. */
+  bill?: {
+    cycleStart: string;
+    nextRenewal: string;
+    lines: { uid: string; name: string; role: string; plan: string; paidThrough: string; coverStart: string; billableDays: number; amountPaise: number; note: string }[];
+    fullSeats: number;
+    proratedSeats: number;
+    notCharged: number;
+    totalPaise: number;
+  };
+  /** Policy V1 Rule 3: this doctor is on the ₹350 AutoPay and can switch. */
+  mySwitch?: { paidThrough: string; teamPaidUntil: string; fundedBy: "team" | "not_yet" } | null;
 };
 
 const rupees = (paise?: number) => `₹${((paise || 0) / 100).toLocaleString("en-IN")}`;
@@ -76,6 +88,9 @@ export default function TeamPlanCard() {
   const [error, setError] = useState("");
   const [pendingOrder, setPendingOrder] = useState("");
   const [showMembers, setShowMembers] = useState(false);
+  const [showBill, setShowBill] = useState(false);
+  const [confirmSwitch, setConfirmSwitch] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const alive = useRef(true);
 
   const load = useCallback(async () => {
@@ -165,6 +180,22 @@ export default function TeamPlanCard() {
     }
   };
 
+  // Policy V1 Rule 3: stop the ₹350 AutoPay (existing cancel flow), keep paid days.
+  const doSwitch = async () => {
+    if (switching) return;
+    setSwitching(true); setError(""); setMessage("");
+    try {
+      const r = await call("/api/payments/team-plan/switch", { confirm: true });
+      setConfirmSwitch(false);
+      setMessage(r.message || "Switched to the Team Plan.");
+      await load();
+    } catch (e: any) {
+      setError(e.message || "Could not switch right now. Nothing was changed.");
+    } finally {
+      setSwitching(false);
+    }
+  };
+
   if (loadError) {
     return (
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-2">
@@ -211,10 +242,55 @@ export default function TeamPlanCard() {
               : ""}
             {" "}Doctors who join later are covered until the next payment, and counted from then.
           </p>
-          {!!view.excluded?.length && (
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              Not in your bill (already paying): {view.excluded.map(x => `${x.name} (${x.reason})`).join(", ")}
-            </p>
+          {view.bill && (
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-2" data-testid="team-plan-bill">
+              <div className="flex items-start justify-between gap-2">
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Cycle {day(view.bill.cycleStart)} → next renewal {day(view.bill.nextRenewal)}.{" "}
+                  {view.bill.fullSeats} full · {view.bill.proratedSeats} part-month · {view.bill.notCharged} not charged
+                </p>
+                <button type="button" onClick={() => setShowBill(b => !b)} className="text-[11px] font-bold text-indigo-600 hover:underline whitespace-nowrap">
+                  {showBill ? "Hide bill" : "See bill"}
+                </button>
+              </div>
+              {showBill && (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-[11px] text-left">
+                    <thead className="text-slate-500">
+                      <tr>
+                        <th className="py-1 pr-2 font-semibold">Doctor</th>
+                        <th className="py-1 pr-2 font-semibold">Own plan until</th>
+                        <th className="py-1 pr-2 font-semibold">Team pays from</th>
+                        <th className="py-1 pr-2 font-semibold text-right">Days</th>
+                        <th className="py-1 font-semibold text-right">Amount</th>
+                      </tr>
+                    </thead>
+                    <tbody className="text-slate-700 dark:text-slate-300">
+                      {view.bill.lines.map((l) => (
+                        <tr key={l.uid} className="border-t border-slate-100 dark:border-slate-800 align-top">
+                          <td className="py-1 pr-2">
+                            Dr {l.name}{l.role ? <span className="text-slate-400"> · {l.role}</span> : null}
+                            <div className="text-[10px] text-slate-400">{l.note}</div>
+                          </td>
+                          <td className="py-1 pr-2">{l.paidThrough ? day(l.paidThrough) : "—"}</td>
+                          <td className="py-1 pr-2">{l.billableDays > 0 ? day(l.coverStart || view.bill!.cycleStart) : "—"}</td>
+                          <td className="py-1 pr-2 text-right">{l.billableDays}</td>
+                          <td className="py-1 text-right font-semibold">{rupees(l.amountPaise)}</td>
+                        </tr>
+                      ))}
+                      <tr className="border-t border-slate-200 dark:border-slate-700">
+                        <td className="py-1 pr-2 font-bold" colSpan={4}>Total (GST included)</td>
+                        <td className="py-1 text-right font-bold">{rupees(view.bill.totalPaise)}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <p className="text-[10px] text-slate-400 mt-1">
+                    ₹300 per doctor per month. A doctor with their own plan is charged ₹10 per day only for the days after it ends,
+                    up to the next renewal. Doctors on the ₹350 AutoPay are not charged until they switch.
+                  </p>
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
@@ -222,7 +298,7 @@ export default function TeamPlanCard() {
             onClick={() => void pay("team")}
             className={`${btn} bg-indigo-600 hover:bg-indigo-500 text-white`}
           >
-            {busy === "team" ? "Opening payment…" : view.myOpenOrder?.mode === "team" ? `Pay again — finish ${rupees(view.myOpenOrder.amountPaise)}` : `Pay ${rupees(view.amountPaise)} for ${view.billableCount || 0} member${view.billableCount === 1 ? "" : "s"}`}
+            {busy === "team" ? "Opening payment…" : view.myOpenOrder?.mode === "team" ? `Pay again — finish ${rupees(view.myOpenOrder.amountPaise)}` : `Pay ${rupees(view.amountPaise)} for this cycle`}
           </button>
           {view.adminPayReason && <p className="text-[11px] text-slate-500 dark:text-slate-400">{view.adminPayReason}</p>}
           {!!view.members?.length && (
@@ -245,7 +321,38 @@ export default function TeamPlanCard() {
         </div>
       )}
 
-      {(view.canSelfPay || !view.isAdmin || view.myOpenOrder?.mode === "self") && (
+      {view.mySwitch && (
+        <div data-testid="team-plan-switch" className="rounded-xl border border-indigo-200 dark:border-indigo-900 p-3 space-y-2">
+          <p className="text-xs font-bold text-slate-900 dark:text-white">Switch to Team Plan</p>
+          <ul className="text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+            <li>Now: Individual Pro — ₹350/month (AutoPay)</li>
+            <li>Your paid days continue{view.mySwitch.paidThrough ? ` until ${day(view.mySwitch.paidThrough)}` : ""} — none are lost.</li>
+            <li>
+              After that: Team Plan, {view.mySwitch.fundedBy === "team"
+                ? "paid by your Team Admin"
+                : "once your Team Admin pays (or you pay ₹300 for your own seat)"}.
+            </li>
+            <li>Your AI credits stay as they are.</li>
+            <li>Future ₹350 charges stop. No new mandate is created.</li>
+          </ul>
+          {!confirmSwitch ? (
+            <button type="button" onClick={() => setConfirmSwitch(true)} className={`${btn} bg-indigo-600 hover:bg-indigo-500 text-white`}>
+              Switch to Team Plan
+            </button>
+          ) : (
+            <div className="flex gap-2">
+              <button type="button" disabled={switching} onClick={() => void doSwitch()} className={`${btn} bg-indigo-600 hover:bg-indigo-500 text-white`}>
+                {switching ? "Switching…" : "Confirm — stop ₹350 AutoPay"}
+              </button>
+              <button type="button" disabled={switching} onClick={() => setConfirmSwitch(false)} className={`${btn} border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300`}>
+                Not now
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {(view.canSelfPay || (!view.isAdmin && !view.mySwitch) || view.myOpenOrder?.mode === "self") && (
         <div className="space-y-2">
           <button
             type="button"

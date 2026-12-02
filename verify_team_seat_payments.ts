@@ -6,7 +6,7 @@
  *   npx tsx verify_team_seat_payments.ts
  */
 import { readFileSync } from "fs";
-import { createTeamSeatOrder, fulfillTeamSeatPayment, getTeamPlanView, CHECKOUT_HOLD_MS } from "./server/services/teamSeats";
+import { createTeamSeatOrder, fulfillTeamSeatPayment, getTeamPlanView, switchToTeamPlan, uncoveredDays, CHECKOUT_HOLD_MS, PER_DAY_PAISE } from "./server/services/teamSeats";
 import { computeAccess } from "./src/lib/access";
 
 let passed = 0, failed = 0;
@@ -125,16 +125,20 @@ const seed = () => ({
   "users/C": { subscriptionTier: "Individual Pro", tierExpiresAt: iso(NOW + 10 * DAY) },
   "users/D": { selfSeatUntil: iso(NOW + 20 * DAY) },
 });
+const AMT = 110000; // seed bill under Policy V1 (see test 1)
 const captured = (orderId: string, amount: number, id: string) => ({ id, order_id: orderId, amount, currency: "INR", status: "captured" });
 
 async function main() {
-  // 1. Billing: A, B, E billable; C (own plan) and D (own seat) left out.
+  // 1. Policy V1 bill: A, B, E full (₹300); C has 10 days of own plan left → 20 days × ₹10 = ₹200; D own seat → ₹0.
   {
     const db = makeDb(seed());
     const v = await getTeamPlanView(db, "A", NOW);
-    t("billable = A, B, E (3 × ₹300)", v.billableCount === 3 && v.amountPaise === 90000, JSON.stringify(v.excluded));
-    t("C left out: own Pro plan", !!v.excluded?.some(x => x.name === "C" && /Own Pro plan/.test(x.reason)));
-    t("D left out: pays own seat", !!v.excluded?.some(x => x.name === "D" && /own seat/.test(x.reason)));
+    const line = (u: string) => v.bill!.lines.find(l => l.uid === u)!;
+    t("bill total = 3 × ₹300 + ₹200 = ₹1,100", v.amountPaise === 110000 && v.bill?.totalPaise === 110000, JSON.stringify(v.bill?.lines));
+    t("C (own plan, 10 days left) → 20 days × ₹10 = ₹200", line("C").billableDays === 20 && line("C").amountPaise === 20000);
+    t("C's team cover starts when their own plan ends", line("C").coverStart === line("C").paidThrough);
+    t("D (own ₹300 seat) → ₹0, not in the bill", line("D").amountPaise === 0 && /own seat/.test(line("D").note));
+    t("bill counts: 3 full, 1 part-month, 1 not charged", v.bill?.fullSeats === 3 && v.bill?.proratedSeats === 1 && v.bill?.notCharged === 1);
   }
 
   // 2–4. Same admin twice → same order; second admin → refused; member self-pay while team checkout open → refused.
@@ -158,26 +162,26 @@ async function main() {
     const s1 = await createTeamSeatOrder(db, rz, "B", "self", NOW);
     const a1 = await createTeamSeatOrder(db, rz, "A", "team", NOW + 1000);
     t("admin refused while a billable member's own payment is open", a1.status === "error" && /own seat/.test((a1 as any).message));
-    const f = await fulfillTeamSeatPayment(db, captured((s1 as any).orderId, 30000, "pay_s1"), new Date(NOW + 2000));
+    const f = await fulfillTeamSeatPayment(db, captured((s1 as any).orderId, (s1 as any).amount, "pay_s1"), new Date(NOW + 2000));
     t("self seat fulfilled", f.status === "fulfilled");
     t("self seat saved on the doctor's account (survives leaving)", !!db.store["users/B"].selfSeatUntil);
     t("checkout released after fulfilment", !db.store["team_plan_checkouts/T1"].self?.B);
-    const dup = await fulfillTeamSeatPayment(db, captured((s1 as any).orderId, 30000, "pay_s1"), new Date(NOW + 3000));
+    const dup = await fulfillTeamSeatPayment(db, captured((s1 as any).orderId, (s1 as any).amount, "pay_s1"), new Date(NOW + 3000));
     t("duplicate webhook → no second extension", dup.status === "duplicate");
     const v = await getTeamPlanView(db, "A", NOW + 4000);
-    t("after B pays own seat, admin bill = A, E only", v.billableCount === 2);
+    t("after B pays own seat, B leaves the admin's bill (A, C part-month, E)", v.billableCount === 3 && !v.bill!.lines.find(l => l.uid === "B")!.amountPaise);
   }
 
   // 7. Team payment covers everyone except own-seat payers; C covered free (policy), not counted as 'joined'.
   {
     const db = makeDb(seed()); const rz = makeRz();
     const o = await createTeamSeatOrder(db, rz, "A", "team", NOW);
-    const f = await fulfillTeamSeatPayment(db, captured((o as any).orderId, 90000, "pay_t1"), new Date(NOW + 1000));
+    const f = await fulfillTeamSeatPayment(db, captured((o as any).orderId, AMT, "pay_t1"), new Date(NOW + 1000));
     const rec = db.store[`paymentIntents/${(o as any).orderId}`].reconciliation;
     t("team payment fulfilled", f.status === "fulfilled" && (f as any).needsReview === false, JSON.stringify(rec));
     t("A, B, C, E covered by team", ["A", "B", "C", "E"].every(u => db.store[`team_members/${u}`].teamPlanSource === "team"));
     t("D (own seat) not overwritten", db.store["team_members/D"].teamPlanSource === "self");
-    t("C recorded as covered without charge (own plan), not as a new joiner", rec.coveredWithoutCharge.includes("C") && !rec.joinedDuringCheckout.includes("C"));
+    t("frozen bill stored in the payment (C: 20 days)", db.store[`paymentIntents/${(o as any).orderId}`].billLines.find((l: any) => l.uid === "C").billableDays === 20);
     t("team_plans paid until +30 days", Date.parse(db.store["team_plans/T1"].paidUntil) === NOW + 1000 + 30 * DAY);
     t("checkout released", !db.store["team_plan_checkouts/T1"].team);
   }
@@ -189,7 +193,7 @@ async function main() {
     db.store["team_members/B"].status = "inactive";
     db.store["team_members/F"] = member("F", { approvedAt: iso(NOW + 500) });
     db.store["users/F"] = {};
-    const f = await fulfillTeamSeatPayment(db, captured((o as any).orderId, 90000, "pay_t2"), new Date(NOW + 1000));
+    const f = await fulfillTeamSeatPayment(db, captured((o as any).orderId, AMT, "pay_t2"), new Date(NOW + 1000));
     const rec = db.store[`paymentIntents/${(o as any).orderId}`].reconciliation;
     t("member who left before payment → flagged for review", (f as any).needsReview === true && rec.leftBeforePayment.includes("B"));
     t("member who joined during checkout → covered as new joiner", rec.joinedDuringCheckout.includes("F") && db.store["team_members/F"].teamPlanSource === "team");
@@ -215,11 +219,11 @@ async function main() {
     const later = NOW + CHECKOUT_HOLD_MS + 60_000;
     const fresh = await createTeamSeatOrder(db, rz, "E", "team", later);
     t("old unpaid order abandoned after Razorpay check → new order allowed", fresh.status === "created" && db.store[`paymentIntents/${(old as any).orderId}`].status === "abandoned");
-    const lateOld = await fulfillTeamSeatPayment(db, captured((old as any).orderId, 90000, "pay_old"), new Date(later + 1000));
+    const lateOld = await fulfillTeamSeatPayment(db, captured((old as any).orderId, AMT, "pay_old"), new Date(later + 1000));
     t("late payment on abandoned order is kept and applied", lateOld.status === "fulfilled");
     t("…and flagged for review", db.store[`paymentIntents/${(old as any).orderId}`].needsReview === true);
     t("late webhook did NOT clear the newer checkout", db.store["team_plan_checkouts/T1"].team?.orderId === (fresh as any).orderId);
-    const newer = await fulfillTeamSeatPayment(db, captured((fresh as any).orderId, 90000, "pay_new"), new Date(later + 2000));
+    const newer = await fulfillTeamSeatPayment(db, captured((fresh as any).orderId, (fresh as any).amount, "pay_new"), new Date(later + 2000));
     const rec = db.store[`paymentIntents/${(fresh as any).orderId}`].reconciliation;
     t("second payment for the same month → flagged (money kept, cover extended)", newer.status === "fulfilled" && rec.samePeriodPaidOrders.includes((old as any).orderId));
   }
@@ -240,7 +244,7 @@ async function main() {
   {
     const db = makeDb(seed()); const rz = makeRz();
     const o = await createTeamSeatOrder(db, rz, "A", "team", NOW);
-    await fulfillTeamSeatPayment(db, captured((o as any).orderId, 90000, "pay_x"), new Date(NOW + 1000));
+    await fulfillTeamSeatPayment(db, captured((o as any).orderId, AMT, "pay_x"), new Date(NOW + 1000));
     const again = await createTeamSeatOrder(db, rz, "E", "team", NOW + 2000);
     t("team already paid → second admin refused", again.status === "error" && /paid until/.test((again as any).message));
     const self = await createTeamSeatOrder(db, rz, "B", "self", NOW + 3000);
@@ -259,6 +263,93 @@ async function main() {
   {
     const own = computeAccess({ accountCreatedAt: "2026-01-01T00:00:00Z", email: "x@y.in", selfSeatUntil: iso(Date.now() + 10 * DAY), liveAt: "2026-01-01T00:00:00Z" });
     t("own ₹300 seat → Pro even with no team", own.isPro === true && own.state === "paid");
+  }
+
+  // 16. Policy V1 proration table: own plan with R days left at cycle start → (30 − R) × ₹10, by IST date.
+  {
+    const start = Date.parse("2026-12-10T06:30:00.000Z"); // 12:00 IST
+    const end = start + 30 * DAY;
+    const cases: [number, number][] = [[0, 30], [1, 29], [10, 20], [15, 15], [29, 1], [30, 0], [31, 0], [60, 0]];
+    for (const [left, days] of cases) {
+      const got = uncoveredDays(left === 0 ? start - 1000 : start + left * DAY, start, end);
+      t(`own plan ${left} days left → team pays ${days} days (₹${days * 10})`, got === days, `got ${got}`);
+    }
+    t("₹10 per day", PER_DAY_PAISE === 1000);
+    // Late evening vs early morning end: counted by IST calendar date, not by hours.
+    const lateEvening = Date.parse("2026-12-20T17:00:00.000Z");  // 22:30 IST on 20 Dec
+    const earlyMorning = Date.parse("2026-12-20T00:30:00.000Z"); // 06:00 IST on 20 Dec
+    t("same IST date → same day count", uncoveredDays(lateEvening, start, end) === uncoveredDays(earlyMorning, start, end));
+  }
+
+  // 17. Own plan outlasting the cycle → ₹0 now; next renewal charges only the remaining days.
+  {
+    const s0: any = seed();
+    s0["users/C"] = { subscriptionTier: "Individual Pro", tierExpiresAt: iso(NOW + 35 * DAY) };
+    const db = makeDb(s0); const rz = makeRz();
+    const v1 = await getTeamPlanView(db, "A", NOW);
+    t("own plan 35 days left → ₹0 this cycle", v1.bill!.lines.find(l => l.uid === "C")!.amountPaise === 0);
+    const o = await createTeamSeatOrder(db, rz, "A", "team", NOW);
+    await fulfillTeamSeatPayment(db, captured((o as any).orderId, (o as any).amount, "pay_c1"), new Date(NOW));
+    const renewAt = NOW + 25 * DAY; // inside the 7-day renewal window
+    const v2 = await getTeamPlanView(db, "A", renewAt);
+    const c2 = v2.bill!.lines.find(l => l.uid === "C")!;
+    t("next renewal: C charged only the 25 days after own plan ends (₹250)", c2.billableDays === 25 && c2.amountPaise === 25000, `${c2.billableDays}`);
+    t("early renewal starts the new cycle at the current paid-until date", v2.bill!.cycleStart === db.store["team_plans/T1"].paidUntil);
+  }
+
+  // 18. ₹350 AutoPay live → never charged; switch stops AutoPay → prorated; failed switch changes nothing.
+  {
+    const s0: any = seed();
+    s0["users/B"] = { subscriptionTier: "Individual Pro", tierExpiresAt: iso(NOW + 15 * DAY) };
+    s0["autopaySubscriptions/B"] = { status: "active" };
+    const db = makeDb(s0);
+    const v1 = await getTeamPlanView(db, "A", NOW);
+    t("₹350 AutoPay live → not charged", v1.bill!.lines.find(l => l.uid === "B")!.amountPaise === 0);
+    const vb = await getTeamPlanView(db, "B", NOW);
+    t("doctor on ₹350 AutoPay sees Switch to Team Plan", !!vb.mySwitch && vb.mySwitch.paidThrough === iso(NOW + 15 * DAY));
+    const failed = await switchToTeamPlan(db, "B", async () => ({ status: "error", message: "rz down" }), NOW);
+    t("failed AutoPay cancel → error, nothing changed", failed.ok === false && db.store["autopaySubscriptions/B"].status === "active");
+    const ok = await switchToTeamPlan(db, "B", async () => { db.store["autopaySubscriptions/B"].status = "cancelled"; return { status: "cancelled" }; }, NOW);
+    t("switch succeeds and keeps paid days", ok.ok === true && db.store["users/B"].tierExpiresAt === iso(NOW + 15 * DAY));
+    const v2 = await getTeamPlanView(db, "A", NOW);
+    const b2 = v2.bill!.lines.find(l => l.uid === "B")!;
+    t("after switch: B charged 15 days (₹150)", b2.billableDays === 15 && b2.amountPaise === 15000);
+    const notOnAutopay = await switchToTeamPlan(db, "A", async () => ({ status: "cancelled" }), NOW);
+    t("switch refused when there is no ₹350 AutoPay", notOnAutopay.ok === false);
+  }
+
+  // 19. Own plan renewed during checkout → payment kept, flagged; frozen bill tampered → mismatch.
+  {
+    const db = makeDb(seed()); const rz = makeRz();
+    const o = await createTeamSeatOrder(db, rz, "A", "team", NOW);
+    db.store["users/C"].tierExpiresAt = iso(NOW + 40 * DAY); // C bought their own plan again mid-checkout
+    const f = await fulfillTeamSeatPayment(db, captured((o as any).orderId, (o as any).amount, "pay_r1"), new Date(NOW + 1000));
+    const rec = db.store[`paymentIntents/${(o as any).orderId}`].reconciliation;
+    t("own plan renewed during checkout → flagged for review", (f as any).needsReview === true && rec.ownPlanChangedDuringCheckout.includes("C"));
+
+    const db2 = makeDb(seed()); const rz2 = makeRz();
+    const o2 = await createTeamSeatOrder(db2, rz2, "A", "team", NOW);
+    db2.store[`paymentIntents/${(o2 as any).orderId}`].billLines[0].amountPaise = 100; // tampered line
+    const f2 = await fulfillTeamSeatPayment(db2, captured((o2 as any).orderId, (o2 as any).amount, "pay_r2"), new Date(NOW + 1000));
+    t("bill line breaking the price rules → mismatch, no cover", f2.status === "mismatch" && !db2.store["team_plans/T1"]);
+
+    const db3 = makeDb(seed()); const rz3 = makeRz();
+    const o3 = await createTeamSeatOrder(db3, rz3, "A", "team", NOW);
+    db3.store[`paymentIntents/${(o3 as any).orderId}`].amountPaise = 999900; // total no longer matches its own bill
+    const f3 = await fulfillTeamSeatPayment(db3, captured((o3 as any).orderId, 999900, "pay_r3"), new Date(NOW + 1000));
+    t("payment total different from its frozen bill → mismatch, no cover", f3.status === "mismatch" && !db3.store["team_plans/T1"]);
+  }
+
+  // 20. Bill changed between screen and tap (member's own plan changed) → refused, no order.
+  {
+    const db = makeDb(seed()); const rz = makeRz();
+    await getTeamPlanView(db, "A", NOW);
+    // createTeamSeatOrder re-reads inside the locked step; simulate the change landing right before it.
+    const realGetAll = db.runTransaction;
+    let first = true;
+    db.runTransaction = (fn: any) => { if (first) { first = false; db.store["users/C"].tierExpiresAt = iso(NOW + 2 * DAY); } return realGetAll(fn); };
+    const r = await createTeamSeatOrder(db, rz, "A", "team", NOW);
+    t("own plan changed just before payment → refused with refresh message", r.status === "error" && /changed just now/.test((r as any).message), JSON.stringify(r));
   }
 
   // 15. Source checks (Team Health / independent HOD / leave keeps own seat / checkout timeout).
