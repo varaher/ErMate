@@ -37,6 +37,11 @@ export interface AccessInput {
   tierExpiresAt?: unknown;
   /** Verified member of a hospital whose subscription is active. */
   coveredByTeam?: boolean;
+  /**
+   * ₹300 Team plan (2 Dec 2026): ISO end of this member's paid team seat, from team_members/{uid}.teamPlanUntil
+   * (server-written; clients cannot write it). Gives Pro access, never AI credits.
+   */
+  teamPlanUntil?: unknown;
   now?: number;
   /** Test hook / config override. */
   liveAt?: string;
@@ -74,6 +79,28 @@ export function computeAccess(input: AccessInput): AccessResult {
 
   if (email === OWNER_EMAIL || input.coveredByTeam === true) {
     return { state: "exempt", canCreate: true, isPro: true, daysLeft: 0, endsAt: "", message: "" };
+  }
+
+  // 0. ₹300 Team plan seat — used when it runs later than any individual plan.
+  const teamEnd = parse(input.teamPlanUntil);
+  const indivEnd = isProTier(input.subscriptionTier) ? parse(input.tierExpiresAt) : NaN;
+  const indivOpenEnded = isProTier(input.subscriptionTier) && !Number.isFinite(indivEnd);
+  if (Number.isFinite(teamEnd) && !indivOpenEnded && !(Number.isFinite(indivEnd) && indivEnd >= teamEnd)) {
+    if (teamEnd >= now) {
+      const left = daysUntil(teamEnd, now);
+      return {
+        state: "paid", canCreate: true, isPro: true, daysLeft: left, endsAt: new Date(teamEnd).toISOString(),
+        message: left > 0 && left <= 5 ? `Your team plan ends in ${left} day${left === 1 ? "" : "s"}.` : "",
+      };
+    }
+    const teamGraceEnd = teamEnd + GRACE_DAYS * DAY_MS;
+    if (now <= teamGraceEnd && !(Number.isFinite(indivEnd) && indivEnd + GRACE_DAYS * DAY_MS >= now)) {
+      const left = daysUntil(teamGraceEnd, now);
+      return {
+        state: "grace", canCreate: true, isPro: true, daysLeft: left, endsAt: new Date(teamGraceEnd).toISOString(),
+        message: `Your team plan has ended. Renew within ${left} day${left === 1 ? "" : "s"} to keep Pro features.`,
+      };
+    }
   }
 
   // 1. Paid plan (Individual Pro). No expiry recorded = treat as active (legacy grants).

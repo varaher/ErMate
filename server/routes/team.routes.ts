@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChecks.ts";
-import { findExistingHospitalTeam, identityFromUser, hospitalKey } from "../services/hospitalTeamMatch.ts";
+import { findExistingHospitalTeam, identityFromUser, hospitalKey, hospitalLockKeys } from "../services/hospitalTeamMatch.ts";
 import { randomBytes, createHash } from "crypto";
 import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/firebase-admin.ts";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
@@ -128,6 +128,34 @@ function isTeamAdmin(member: any): boolean {
     return true;
   }
   return false;
+}
+
+/**
+ * Step 2 Team fix (2 Dec 2026) — one rule for taking Team Admin away.
+ * isTeamAdmin() above accepts four signals (isTeamAdmin, teamRole "admin", legacy isAdmin,
+ * verified HOD designation). Taking admin away must clear all the flags, and an HOD keeps admin
+ * because HOD means Team Admin (Neeraj, 20 Nov 2026) — the designation must change first.
+ */
+const ADMIN_FLAGS_OFF = { isTeamAdmin: false, teamRole: "member", isAdmin: false };
+const ADMIN_FLAGS_ON = { isTeamAdmin: true, teamRole: "admin" };
+const HOD_KEEPS_ADMIN_MSG =
+  "An HOD is always a Team Admin. Change their designation from HOD first, then remove admin.";
+
+/** Throws unless at least one OTHER active Team Admin exists in the team. Call inside a transaction, before any write. */
+async function assertAnotherAdminInTx(tx: any, teamId: string, excludeUid: string): Promise<void> {
+  if (!teamId) throw new Error("Team not found for this member.");
+  const byHospitalId = await tx.get(db.collection("team_members").where("hospitalId", "==", teamId));
+  const byTeamId = await tx.get(db.collection("team_members").where("teamId", "==", teamId));
+  const seen = new Set<string>();
+  let others = 0;
+  for (const d of [...byHospitalId.docs, ...byTeamId.docs]) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    if (d.id !== excludeUid && isTeamAdmin(d.data())) others++;
+  }
+  if (others === 0) {
+    throw new Error("Cannot remove the only Team Admin. Appoint another Team Admin first.");
+  }
 }
 
 function isPlatformAdminReq(req: AuthRequest): boolean {
@@ -514,7 +542,12 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
 });
 
 // ── POST /accept-invite ─────────────────────────────────────────────────────
-router.post("/accept-invite", async (req: AuthRequest, res) => {
+// TEAM-04 (2 Dec 2026): ONE invitation check for both /accept-invite and /request-join with a token
+// (expiry, revocation, email restriction, verified email, max uses, creator authority, use counted
+// in a transaction). Admin approval is still always required.
+router.post("/accept-invite", (req: AuthRequest, res) => handleAcceptInvite(req, res));
+
+async function handleAcceptInvite(req: AuthRequest, res: any) {
   try {
     const { token } = req.body || {};
     const uid = req.user!.uid;
@@ -632,7 +665,12 @@ router.post("/accept-invite", async (req: AuthRequest, res) => {
         }
       }
 
-      const normalizedInviteRole = String(currentInv.role || "resident").trim().toLowerCase();
+      // Designation: an email-restricted invite keeps the role the admin chose. A general team link
+      // keeps the doctor's own designation as a request; the admin still picks the role on approval.
+      const inviteRole = String(currentInv.role || "resident").trim().toLowerCase();
+      const askedRole = String(req.body?.role || "").trim().toLowerCase();
+      const normalizedInviteRole =
+        !currentInv.invitedEmail && askedRole && INVITE_ALLOWED_ROLES.has(askedRole) ? askedRole : inviteRole;
 
       const memberRef = db.collection("team_members").doc(uid);
       const existingMemberSnap = await tx.get(memberRef);
@@ -680,7 +718,7 @@ router.post("/accept-invite", async (req: AuthRequest, res) => {
         membershipVerified: false,
         requestedAt: nowIso(),
         updatedAt: nowIso(),
-        inviteToken: token,
+        inviteTokenHash: hashInviteToken(String(token).trim()),
         invitedByUid: currentInv.createdByUid || null
       });
 
@@ -712,7 +750,7 @@ router.post("/accept-invite", async (req: AuthRequest, res) => {
     console.error("Error accepting invite:", error);
     return res.status(400).json({ error: error.message || "Failed to submit join request." });
   }
-});
+}
 
 // ── POST /request-join ───────────────────────────────────────────────────────
 router.post("/request-join", async (req: AuthRequest, res) => {
@@ -720,6 +758,11 @@ router.post("/request-join", async (req: AuthRequest, res) => {
     const { hospitalId, hospitalName, role, token } = req.body || {};
     const uid = req.user!.uid;
     const email = (req.user!.email || "").trim().toLowerCase();
+
+    // TEAM-04: a pasted invitation link goes through the full invitation check.
+    if (token) {
+      return handleAcceptInvite(req, res);
+    }
 
     let requestedHospitalId = String(hospitalId || "").trim();
     let requestedHospitalName = String(hospitalName || "").trim();
@@ -1266,6 +1309,12 @@ router.post("/approve-member", async (req: AuthRequest, res) => {
         isInstVerified = true;
       }
 
+      // ₹300 team plan (2 Dec 2026): a member approved while the admin's team plan is paid is
+      // covered straight away; the seat is counted from the team's next monthly payment.
+      const teamPlanSnap = await tx.get(db.collection("team_plans").doc(finalHospitalId));
+      const teamPaidUntil = teamPlanSnap.exists ? String(teamPlanSnap.data()?.paidUntil || "") : "";
+      const teamPlanLive = !!teamPaidUntil && Date.parse(teamPaidUntil) > Date.now();
+
       const userRef =
         db.collection("users").doc(latestTarget.uid);
 
@@ -1285,6 +1334,7 @@ router.post("/approve-member", async (req: AuthRequest, res) => {
 
         approvedAt: nowIso(),
         approvedByUid: callerUid,
+        ...(teamPlanLive ? { teamPlanUntil: teamPaidUntil, teamPlanSource: "team" } : {}),
         updatedAt: nowIso()
       });
 
@@ -1516,28 +1566,16 @@ router.post("/update-role", async (req: AuthRequest, res) => {
       // therefore removes the admin power it gave (the last-admin guard below still protects the only admin).
       const leavesHod =
         !!normalizedRole && !makesHod && isExactHospitalAdminRole(previousRole) && req.body.isTeamAdmin === undefined;
+      // TEAM-06: an HOD cannot be made a non-admin while staying HOD.
+      if (req.body.isTeamAdmin === false && makesHod) {
+        throw new Error(HOD_KEEPS_ADMIN_MSG);
+      }
       const losesAdmin =
         isTeamAdmin(target) && (req.body.isTeamAdmin === false || leavesHod);
 
-      // If updating admin status, ensure hospital is never left without an admin
+      // TEAM-07: last-admin check and the write happen in this same transaction.
       if (losesAdmin) {
-        const membersSnap = await tx.get(
-          db
-            .collection("team_members")
-            .where("hospitalId", "==", target.hospitalId)
-        );
-
-        const otherAdmins = membersSnap.docs.filter(
-          (docSnap) =>
-            docSnap.id !== targetRef.id &&
-            isTeamAdmin(docSnap.data())
-        );
-
-        if (otherAdmins.length === 0) {
-          throw new Error(
-            "Cannot remove the only Team Admin. Appoint another Team Admin first."
-          );
-        }
+        await assertAnotherAdminInTx(tx, memberTeamId(target), targetRef.id);
       }
 
       const updates: any = {
@@ -1548,18 +1586,27 @@ router.post("/update-role", async (req: AuthRequest, res) => {
         updates.role = normalizedRole;
       }
 
-      if (req.body.isTeamAdmin !== undefined) {
-        updates.isTeamAdmin = Boolean(req.body.isTeamAdmin);
-        updates.teamRole = req.body.isTeamAdmin ? "admin" : "member";
+      // TEAM-06: taking admin away clears every admin flag, including the legacy isAdmin.
+      if (req.body.isTeamAdmin === true) {
+        Object.assign(updates, ADMIN_FLAGS_ON);
+      } else if (req.body.isTeamAdmin === false) {
+        Object.assign(updates, ADMIN_FLAGS_OFF);
       } else if (makesHod) {
-        updates.isTeamAdmin = true;
-        updates.teamRole = "admin";
+        Object.assign(updates, ADMIN_FLAGS_ON);
       } else if (leavesHod) {
-        updates.isTeamAdmin = false;
-        updates.teamRole = "member";
+        Object.assign(updates, ADMIN_FLAGS_OFF);
+      }
+
+      // Never report success while the member's real authority differs from what was asked.
+      const adminAfter = isTeamAdmin({ ...target, ...updates });
+      if (losesAdmin && adminAfter) {
+        throw new Error("Admin could not be removed from this member. Please contact support.");
       }
 
       tx.update(targetRef, updates);
+      if (updates.isTeamAdmin !== undefined) {
+        tx.set(userRef, { isTeamAdmin: updates.isTeamAdmin, teamRole: updates.teamRole }, { merge: true });
+      }
 
       if (normalizedRole) {
         tx.set(
@@ -1987,10 +2034,19 @@ router.post("/role-requests/decide", async (req: AuthRequest, res) => {
       const newRole = String(r.requestedRole || "").trim().toLowerCase();
       if (!INVITE_ALLOWED_ROLES.has(newRole)) throw new Error("Invalid clinical role.");
       const makesHod = isExactHospitalAdminRole(newRole);
+      // TEAM-08 (2 Dec 2026): same rule as /update-role. Moving off HOD removes the admin power HOD
+      // gave, protected by the last-admin check inside this transaction.
+      const leavesHod = !makesHod && isExactHospitalAdminRole(String(target.role || ""));
+      if (leavesHod && isTeamAdmin(target)) {
+        await assertAnotherAdminInTx(tx, memberTeamId(target), targetRef.id);
+      }
       const updates: any = { role: newRole, updatedAt: now };
-      if (makesHod) { updates.isTeamAdmin = true; updates.teamRole = "admin"; }
+      if (makesHod) Object.assign(updates, ADMIN_FLAGS_ON);
+      else if (leavesHod) Object.assign(updates, ADMIN_FLAGS_OFF);
       tx.update(targetRef, updates);
-      tx.set(db.collection("users").doc(String(r.requestedBy)), { role: newRole }, { merge: true });
+      const userMirror: any = { role: newRole };
+      if (updates.isTeamAdmin !== undefined) { userMirror.isTeamAdmin = updates.isTeamAdmin; userMirror.teamRole = updates.teamRole; }
+      tx.set(db.collection("users").doc(String(r.requestedBy)), userMirror, { merge: true });
       tx.update(reqRef, { status: "approved", reviewedBy: req.user!.email || callerUid, reviewedByUid: callerUid, reviewedAt: now, updatedAt: now });
       const logRef = db.collection("roleChangeLog").doc();
       tx.set(logRef, {
@@ -2614,20 +2670,20 @@ router.get("/my-team", async (req: AuthRequest, res) => {
         hospitalName: member.hospitalName || member.hospital || "Hospital",
         department: member.department || "Emergency Medicine",
         erPhysicalBedCapacity: 30,
-        verificationStatus: member.membershipVerified ? "verified" : "unverified",
-        isInstitutionallyVerified: member.membershipVerified || false
+        // TEAM-11: an active membership never means the institution is verified.
+        verificationStatus: "unverified",
+        isInstitutionallyVerified: false
       };
     }
 
     const callerIsAdmin = isTeamAdmin(member) || isPlatformAdminReq(req);
 
     // Fetch team members
+    // TEAM-12 (2 Dec 2026): only the canonical team id. The old fallback to the hospital NAME on a
+    // query error could show another same-name hospital's roster; an error now stays an error.
     const membersSnap = await db.collection("team_members")
       .where("hospitalId", "==", teamId)
-      .get()
-      .catch(async () => {
-        return db.collection("team_members").where("hospital", "==", member.hospital || teamId).get();
-      });
+      .get();
 
     const members: any[] = [];
     const pendingRequests: any[] = [];
@@ -2664,8 +2720,9 @@ router.get("/my-team", async (req: AuthRequest, res) => {
         hospitalName: teamData.hospitalName || member.hospitalName || member.hospital || teamId,
         department: teamData.department || member.department || "Emergency Medicine",
         erPhysicalBedCapacity: teamData.erPhysicalBedCapacity || 30,
-        verificationStatus: teamData.verificationStatus || (member.membershipVerified ? "verified" : "unverified"),
-        isInstitutionallyVerified: teamData.isInstitutionallyVerified || member.membershipVerified || false,
+        // TEAM-11: the institution badge comes only from the team record, never from membershipVerified.
+        verificationStatus: teamData.verificationStatus || "unverified",
+        isInstitutionallyVerified: teamData.isInstitutionallyVerified === true,
         activeInviteToken: callerIsAdmin ? (teamData.activeInviteToken || null) : null,
         activeInviteExpiresAt: callerIsAdmin ? (teamData.activeInviteExpiresAt || null) : null
       },
@@ -2765,71 +2822,67 @@ router.post("/set-team-admin", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: "memberId is required." });
     }
 
-    const targetRef = db.collection("team_members").doc(String(memberId));
-    const targetSnap = await targetRef.get();
-    if (!targetSnap.exists) {
-      return res.status(404).json({ error: "Member not found." });
-    }
-    const target = targetSnap.data()!;
-
-    if (!isAdmin) {
-      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
-      if (!callerSnap.exists) {
-        return res.status(403).json({ error: "Only Team Admins can appoint admins." });
-      }
-      const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller)) {
-        return res.status(403).json({ error: "Only Team Admins can appoint admins." });
-      }
-      const callerTeamId = caller.teamId || caller.hospitalId;
-      const targetTeamId = target.teamId || target.hospitalId;
-      if (callerTeamId !== targetTeamId) {
-        return res.status(403).json({ error: "Target member is not in your team." });
-      }
-    }
-
     const willBeAdmin = Boolean(targetIsAdmin);
-
-    if (willBeAdmin && !isActiveStatus(target.status)) {
-      return res.status(400).json({ error: "Only active members can be made Team Admin." });
-    }
-
-    // If revoking admin, ensure at least one admin remains
-    if (!willBeAdmin && isTeamAdmin(target)) {
-      const teamId = target.teamId || target.hospitalId;
-      const membersSnap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
-      const otherAdmins = membersSnap.docs.filter(
-        d => d.id !== String(memberId) && isActiveStatus(d.data().status) && isTeamAdmin(d.data())
-      );
-      if (otherAdmins.length === 0) {
-        return res.status(400).json({ error: "Cannot remove the only Team Admin. Appoint another Admin first." });
-      }
-    }
-
-    await targetRef.update({
-      isTeamAdmin: willBeAdmin,
-      teamRole: willBeAdmin ? "admin" : "member",
-      updatedAt: nowIso()
-    });
-
+    const targetRef = db.collection("team_members").doc(String(memberId));
+    const callerRef = db.collection("team_members").doc(uid);
     const userRef = db.collection("users").doc(String(memberId));
-    await userRef.set({
-      isTeamAdmin: willBeAdmin,
-      teamRole: willBeAdmin ? "admin" : "member",
-      updatedAt: nowIso()
-    }, { merge: true }).catch(() => {});
-
     const auditRef = db.collection("teamAuditLog").doc();
-    await auditRef.set({
-      id: auditRef.id,
-      eventType: willBeAdmin ? "TEAM_ADMIN_APPOINTED" : "TEAM_ADMIN_REVOKED",
-      actorUid: uid,
-      actorEmail: (req.user?.email || "").trim().toLowerCase(),
-      targetUid: String(memberId),
-      targetEmail: target.email || "",
-      teamId: target.teamId || target.hospitalId,
-      createdAt: nowIso()
-    }).catch(() => {});
+
+    // TEAM-06 / TEAM-07 (2 Dec 2026): checks and writes in ONE transaction, all admin flags
+    // cleared on revoke, HOD keeps admin, and success is returned only when it is really true.
+    await db.runTransaction(async (tx) => {
+      const targetSnap = await tx.get(targetRef);
+      if (!targetSnap.exists) throw new Error("Member not found.");
+      const target = targetSnap.data()!;
+      const teamId = memberTeamId(target);
+
+      if (!isAdmin) {
+        const callerSnap = await tx.get(callerRef);
+        const caller = callerSnap.exists ? callerSnap.data()! : null;
+        if (!caller || !isTeamAdmin(caller)) {
+          throw new Error("Only Team Admins can appoint admins.");
+        }
+        if (!teamId || memberTeamId(caller) !== teamId) {
+          throw new Error("Target member is not in your team.");
+        }
+      }
+
+      if (willBeAdmin && !isActiveStatus(target.status)) {
+        throw new Error("Only active members can be made Team Admin.");
+      }
+
+      if (!willBeAdmin) {
+        if (target.membershipVerified === true && isExactHospitalAdminRole(target.role)) {
+          throw new Error(HOD_KEEPS_ADMIN_MSG);
+        }
+        if (isTeamAdmin(target)) {
+          await assertAnotherAdminInTx(tx, teamId, targetRef.id);
+        }
+      }
+
+      const updates: any = { ...(willBeAdmin ? ADMIN_FLAGS_ON : ADMIN_FLAGS_OFF), updatedAt: nowIso() };
+      const adminAfter = isTeamAdmin({ ...target, ...updates });
+      if (willBeAdmin !== adminAfter) {
+        throw new Error("Team Admin status could not be changed for this member.");
+      }
+
+      tx.update(targetRef, updates);
+      tx.set(userRef, {
+        isTeamAdmin: updates.isTeamAdmin,
+        teamRole: updates.teamRole,
+        updatedAt: updates.updatedAt
+      }, { merge: true });
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: willBeAdmin ? "TEAM_ADMIN_APPOINTED" : "TEAM_ADMIN_REVOKED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        targetUid: String(memberId),
+        targetEmail: target.email || "",
+        teamId,
+        createdAt: updates.updatedAt
+      });
+    });
 
     return res.json({
       success: true,
@@ -2838,7 +2891,10 @@ router.post("/set-team-admin", async (req: AuthRequest, res) => {
     });
   } catch (error: any) {
     console.error("Error setting team admin:", error);
-    return res.status(400).json({ error: error.message || "Failed to update admin role." });
+    const message = error?.message || "Failed to update admin role.";
+    const status = /Only Team Admins|not in your team/.test(message) ? 403
+      : /not found/i.test(message) ? 404 : 400;
+    return res.status(status).json({ error: message });
   }
 });
 
@@ -3047,7 +3103,27 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
       }
     }
 
+    // TEAM-05: reserve the hospital inside the same transaction that creates the team.
+    const lockRefs = isPlatformAdminReq(req)
+      ? []
+      : hospitalLockKeys(myHospital).map((k) => db.collection("hospital_team_locks").doc(k));
+
     await db.runTransaction(async (tx) => {
+      for (const lockRef of lockRefs) {
+        const lockSnap = await tx.get(lockRef);
+        if (!lockSnap.exists) continue;
+        const lockedTeamId = String(lockSnap.data()?.teamId || "");
+        if (!lockedTeamId) continue;
+        const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", lockedTeamId));
+        const live = holders.docs.some((d: any) => isActiveStatus(d.data()?.status));
+        if (live) {
+          const err: any = new Error(`${rawHospitalName} already has a team. Request to join it instead.`);
+          err.code = "HOSPITAL_TEAM_EXISTS";
+          err.teamId = lockedTeamId;
+          throw err;
+        }
+      }
+
       const existingSnap = await tx.get(memberRef);
       if (existingSnap.exists) {
         const existing = existingSnap.data()!;
@@ -3137,6 +3213,11 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
         updatedByEmail: userEmail
       }, { merge: true });
 
+      // 4b. TEAM-05: hospital reservation (overwrites a lock whose team has no active members).
+      for (const lockRef of lockRefs) {
+        tx.set(lockRef, { teamId: uniqueTeamId, hospitalName: rawHospitalName, createdByUid: uid, createdAt: now });
+      }
+
       // 5. Audit log
       const auditRef = db.collection("teamAuditLog").doc();
       tx.set(auditRef, {
@@ -3167,6 +3248,13 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
       verificationStatus: "unverified"
     });
   } catch (error: any) {
+    if (error?.code === "HOSPITAL_TEAM_EXISTS") {
+      return res.status(409).json({
+        code: "HOSPITAL_TEAM_EXISTS",
+        error: error.message,
+        existingTeam: { teamId: error.teamId }
+      });
+    }
     return res.status(400).json({ error: error.message || "Failed to create team workspace." });
   }
 };

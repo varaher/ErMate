@@ -74,3 +74,26 @@ export const CORE_AUTOPAY = {
   periodDays: 30,          // paid access added per verified renewal
   totalCount: 120,         // billing cycles Razorpay may run before the subscription completes
 } as const;
+
+/**
+ * ErMate Team plan (2 Dec 2026): ₹300 per team member per month, GST included, platform (Pro) access
+ * only — ZERO AI credits (AI runs on the team's shared pool / recharge packs).
+ *  - The Team Admin pays for every member in one payment ("team"), OR a member pays for themselves ("self").
+ *  - Nobody pays twice: members who pay for themselves, or already have the ₹350 AutoPay, are left out of
+ *    the admin's count; a member the team already covers cannot buy a seat.
+ *  - The count is taken at each monthly payment; members approved mid-month are covered until then.
+ * One-time monthly Razorpay orders (not AutoPay): Razorpay cannot change the seat count of an AutoPay
+ * mandate approved by UPI, so a team's monthly amount could never follow its size.
+ * Kept OUT of PLAN_PRICING on purpose so the ₹600 / ₹350 / recharge flows are untouched.
+ */
+export const TEAM_SEAT = {
+  planKeyTeam: "team_seats_monthly",
+  planKeySelf: "team_seat_self_monthly",
+  amountPaisePerSeat: 30000, // Rs 300, GST included
+  credits: 0,
+  periodDays: 30,
+  renewWindowDays: 7,        // a paid period can be renewed in its last 7 days (or after it ends)
+  maxSeats: 300,
+  label: "ErMate Team plan",
+} as const;
+export const TEAM_SEAT_PLAN_KEYS: string[] = [TEAM_SEAT.planKeyTeam, TEAM_SEAT.planKeySelf];

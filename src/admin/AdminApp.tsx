@@ -5,6 +5,7 @@ import {
 import { adminAuthClient, api, ApiError, go } from "./api";
 import {
   OverviewPage, ApprovalsPage, UsersPage, HospitalsPage, LocationsPage, HodPage, UsagePage, ProvidersPage, RevenuePage, AuditPage,
+  TeamHealthPage,
 } from "./sections";
 
 export const SECTIONS = [
@@ -14,6 +15,7 @@ export const SECTIONS = [
   { path: "hospitals", label: "Hospitals", page: HospitalsPage },
   { path: "locations", label: "Locations", page: LocationsPage },
   { path: "hod-requests", label: "HOD Requests", page: HodPage },
+  { path: "team-health", label: "Team Health", page: TeamHealthPage },
   { path: "api-usage", label: "API Usage", page: UsagePage },
   { path: "provider-dues", label: "Provider Dues", page: ProvidersPage },
   { path: "revenue", label: "Revenue", page: RevenuePage },

@@ -109,3 +109,16 @@ export async function findExistingHospitalTeam(db: any, mine: HospitalIdentity, 
   }
   return null;
 }
+
+/**
+ * TEAM-05 (2 Dec 2026): lock keys that reserve a hospital inside the create-team transaction,
+ * so two doctors creating at the same moment cannot both make a team. One key per identity form
+ * we know: the directory id, and the name + district. Stored in hospital_team_locks/{key}
+ * (server-only; firestore.rules has no match for it, so clients cannot read or write it).
+ */
+export function hospitalLockKeys(mine: HospitalIdentity): string[] {
+  const keys: string[] = [];
+  if (mine.directoryId) keys.push(`dir_${hospitalKey(mine.directoryId) || "x"}`);
+  if (mine.nameKey) keys.push(`name_${mine.nameKey}__${hospitalKey(mine.district) || "any"}`);
+  return keys.map((k) => k.slice(0, 300));
+}

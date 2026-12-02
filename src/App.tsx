@@ -1223,7 +1223,9 @@ useEffect(() => {
     email: profile?.email || auth.currentUser?.email,
     subscriptionTier: profile?.subscriptionTier,
     tierExpiresAt: profile?.tierExpiresAt,
-    coveredByTeam: isVerifiedTeamUser && hospitalSubscription?.active === true,
+   coveredByTeam: isVerifiedTeamUser && hospitalSubscription?.active === true,
+    // ₹300 Team plan seat (server-written on team_members/{uid}); only while the membership is active and verified.
+    teamPlanUntil: isVerifiedTeamUser ? selfMembership?.teamPlanUntil : undefined,
   });
   // Free/Pro (26 Nov 2026): share access with every screen (ER Guide, Handover, ICU, Learn, Analytics).
   useEffect(() => { publishAccess(access); }, [access.state, access.isPro, access.daysLeft]);
@@ -2115,7 +2117,9 @@ useEffect(() => {
               prevVerified === nextVerified &&
               prevRole === nextRole &&
               prevIsAdmin === nextIsAdmin &&
-              prevDept === nextDept
+              prevDept === nextDept &&
+              // ₹300 Team plan: a new payment must reach the screen without a reload.
+              String(prev.teamPlanUntil || "") === String(membership.teamPlanUntil || "")
             ) {
               return prev;
             }

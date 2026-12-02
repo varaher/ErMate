@@ -1124,3 +1124,48 @@ export function AuditPage() {
     </>
   );
 }
+
+// ───────────────────────── Team health (read-only, Step 6 Team fix, 2 Dec 2026) ─────────────────────────
+
+export function TeamHealthPage() {
+  const { data, error, loading, reload } = useLoad<any>("/team-health");
+  const c = data?.counts || {};
+  const list = (title: string, sub: string, rows: any[], cols: [string, (r: any) => React.ReactNode][]) => (
+    <Card title={`${title} (${rows.length})`} style={{ marginBottom: 14 }}>
+      <p style={{ color: "var(--adm-muted)", fontSize: 12, margin: "0 0 8px" }}>{sub}</p>
+      {rows.length === 0 ? <p style={{ color: "var(--adm-muted)", fontSize: 13 }}>None found.</p> : (
+        <TableBox minWidth={720}>
+          <thead><tr>{cols.map(([h]) => <th key={h}>{h}</th>)}</tr></thead>
+          <tbody>{rows.map((r, i) => <tr key={i}>{cols.map(([h, f]) => <td key={h}>{f(r)}</td>)}</tr>)}</tbody>
+        </TableBox>
+      )}
+    </Card>
+  );
+  const person: [string, (r: any) => React.ReactNode][] = [
+    ["Doctor", r => <>{r.name || "—"}<div style={{ color: "var(--adm-muted)", fontSize: 11 }}>{r.email}</div></>],
+    ["Team", r => r.teamName || r.teamId],
+    ["Team designation", r => r.teamRole || "—"],
+    ["Profile designation", r => r.profileRole || "—"],
+  ];
+  return (
+    <>
+      <Header title="Team health" sub="Read-only check. Nothing here changes data — fix each row from the Team page." right={<button className="adm-btn adm-btn-ghost" onClick={reload}>Refresh</button>} />
+      <State loading={loading && !data} error={error} onRetry={reload} />
+      {data && (
+        <>
+          {list("HOD shown as another role", "Profile says HOD, team says otherwise. Change designation to HOD after checking.", data.hodDowngraded, person)}
+          {list("Teams with no admin", "Active team with no effective Team Admin. Appoint one.", data.teamsWithoutAdmin,
+            [["Team", r => r.teamName || r.teamId], ["Hospital", r => r.hospitalName], ["Active members", r => r.activeMembers]])}
+          {list("Same hospital, more than one team", "Do not merge automatically. Decide which team stays.", data.duplicateHospitalTeams,
+            [["Teams", g => g.map((t: any) => `${t.teamName} (${t.activeMembers})`).join(" · ")], ["Hospital", g => g[0]?.hospitalName], ["District", g => g[0]?.district || "—"]])}
+          {list("Admin flags disagree", "Old and new admin fields say different things.", data.adminFlagConflicts,
+            [...person.slice(0, 2), ["Flags", r => `isTeamAdmin ${String(r.isTeamAdmin)} · teamRole ${String(r.teamRoleFlag)} · isAdmin ${String(r.legacyIsAdmin)}`]])}
+          {list("Member says hospital verified, team does not", "Member record carries a verified badge the team record does not have.", data.badInstitutionMirror, person.slice(0, 2))}
+          {list("Other designation differences", "Profile and team designation differ (often fine — the team's is the approved one).", data.designationMismatch, person)}
+          {list("Join requests waiting over 30 days", "Old pending requests.", data.stalePending, [...person.slice(0, 2), ["Requested", r => day(r.requestedAt)]])}
+          <p style={{ color: "var(--adm-muted)", fontSize: 11 }}>Checked {c.members} memberships across {c.teams} teams · {dateTime(data.generatedAt)}</p>
+        </>
+      )}
+    </>
+  );
+}

@@ -16,6 +16,7 @@ const REQUIRED_FEATURES = [
   "mode-switch", "icu-mode", "icu-scribe", "icu-fasthugs", "icu-emr-copy", "icu-cases", "icu-handover",
   "edit-capture", "discharge-paste", "icu-discharge-paste", "icu-rounds", "icu-thinking-partners", "icu-trends", "icu-trends-window", "preview-edit",
   "hospital-team-join", "team-role-requests", "er-record-hpi", "discharge-list", "discharge-outcome", "vent-graphics", "drug-dilutions", "free-pro",
+  "team-plan",
 ];
 
 const all = (Object.entries(TOURS) as [TourId, typeof TOURS[TourId]][]).flatMap(([tour, steps]) => steps.map(s => ({ tour, s })));

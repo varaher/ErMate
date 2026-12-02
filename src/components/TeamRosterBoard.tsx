@@ -1,5 +1,6 @@
 import TeamHomeView from "./TeamHomeView";
 import TeamStartCard from "./TeamStartCard"; // ← NEW
+import TeamPlanCard from "./TeamPlanCard";
 import { WorkspaceRotaSyncModal } from "./shared/WorkspaceRotaSyncModal";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { TEAM_ROLE_OPTIONS, teamRoleLabel, teamRoleOptionsFor } from "../lib/teamRoles";
@@ -224,6 +225,29 @@ export default function TeamRosterBoard({
 
   const isCanonicalTeamMember = isTeamMember;
   const isUserHOD = isUserTeamAdmin;
+
+  // TEAM-10 (2 Dec 2026): before offering "Create / Join team", read this doctor's own membership.
+  // A network or server error must never look like "no team" (that invited a duplicate team).
+  const [selfCheck, setSelfCheck] = useState<"checking" | "none" | "pending" | "active" | "error">("checking");
+  const [selfCheckRun, setSelfCheckRun] = useState(0);
+  useEffect(() => {
+    if (isCanonicalTeamMember) { setSelfCheck("active"); return; }
+    const u = auth.currentUser;
+    if (!u) { setSelfCheck("none"); return; }
+    let cancelled = false;
+    setSelfCheck("checking");
+    getDoc(doc(db, "team_members", u.uid))
+      .then((snap) => {
+        if (cancelled) return;
+        if (!snap.exists()) { setSelfCheck("none"); return; }
+        const st = String(snap.data()?.status || "");
+        if (isPendingApprovalStatus(st)) setSelfCheck("pending");
+        else if (isActiveMembershipStatus(st) && snap.data()?.membershipVerified === true) setSelfCheck("active");
+        else setSelfCheck("none");
+      })
+      .catch(() => { if (!cancelled) setSelfCheck("error"); });
+    return () => { cancelled = true; };
+  }, [isCanonicalTeamMember, selfCheckRun]);
 
   // Requirement E: Rota manager is a separate permission from HOD and Team Admin
   const isRotaManager = isPlatformAdmin || Boolean(
@@ -716,6 +740,32 @@ export default function TeamRosterBoard({
 
   const onDutyMembers = teamMembers.filter(m => m.shift && m.shift !== "off" && isActiveMembershipStatus(m.status));
   const onDutyCount = onDutyMembers.length;
+
+  if (!isCanonicalTeamMember && (selfCheck === "checking" || selfCheck === "active" || selfCheck === "error")) {
+    return (
+      <div id="team-roster-board" className="max-w-4xl mx-auto text-left animate-fade-in">
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+          <p className="text-sm font-bold text-slate-900 dark:text-white">
+            {selfCheck === "error" ? "Couldn't load your team" : "Loading your team…"}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {selfCheck === "error"
+              ? "Check your internet connection and try again. Your team and cases are safe."
+              : "This takes a moment. If it doesn't change, tap Try again."}
+          </p>
+          {selfCheck !== "checking" && (
+            <button
+              type="button"
+              onClick={() => (selfCheck === "active" ? window.location.reload() : setSelfCheckRun((n) => n + 1))}
+              className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs rounded-xl"
+            >
+              Try again
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (!isCanonicalTeamMember) {
     return (
@@ -2407,6 +2457,9 @@ export default function TeamRosterBoard({
                   );
                 })()}
               </div>
+
+              {/* ₹300 Team plan (2 Dec 2026): admin pays for all, or a member pays for themselves. */}
+              <TeamPlanCard />
 
               {/* Team summary (Teams audit H4: replaces a group-licence card that showed no real plan,
                   and a test "simulate join" panel whose button made a real approval call).

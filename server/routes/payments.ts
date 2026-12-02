@@ -6,6 +6,7 @@ import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts"; //
 import { PLAN_PRICING } from "../../src/lib/pricing.ts";
 import { verifyWebhookSignature, fulfillCapturedPayment, fulfillRefund } from "../services/paymentFulfillment.ts";
 import { configuredPlanId, createAutopaySubscription, cancelAutopay, handleSubscriptionEvent, buildAutopayView } from "../services/autopay.ts";
+import { getTeamPlanView, createTeamSeatOrder, isTeamSeatOrder, fulfillTeamSeatPayment } from "../services/teamSeats.ts";
 
 const router = Router();
 
@@ -141,6 +142,20 @@ router.post("/webhook", async (req: Request, res: Response) => {
   // Subscription invoices also emit payment.captured; they are fulfilled via subscription.charged only.
   if (event.payload?.payment?.entity?.invoice_id) return res.status(200).send("OK");
 
+  // ₹300 Team plan orders (2 Dec 2026) have their own fulfilment; the ₹600 / recharge path is unchanged.
+  try {
+    const teamPayment = event.payload?.payment?.entity;
+    if (await isTeamSeatOrder(db, teamPayment?.order_id)) {
+      const r = await fulfillTeamSeatPayment(db, teamPayment);
+      if (r.status === "fulfilled") console.log(`Team plan payment fulfilled: order ${teamPayment.order_id}, ${r.covered} covered`);
+      else if (r.status === "mismatch") console.error(`Team plan payment ${teamPayment?.id} NOT fulfilled: ${r.reason}`);
+      return res.status(200).send("OK");
+    }
+  } catch (err) {
+    console.error("Team plan fulfilment failed:", err);
+    return res.status(500).send("Fulfillment error."); // Razorpay retries; fulfilment is idempotent
+  }
+
   try {
     const payment = event.payload?.payment?.entity;
     const result = await fulfillCapturedPayment(db, payment);
@@ -223,6 +238,42 @@ router.get("/orders/:orderId", requireAuth, async (req: AuthRequest, res: Respon
     return res.json({ orderId, status: intent.status, planKey: intent.planKey });
   } catch {
     return res.status(503).json({ error: "Could not confirm payment yet. Please check again." });
+  }
+});
+
+/**
+ * ₹300 Team plan (2 Dec 2026). Neither route grants access: only the signed webhook does.
+ *  GET  /api/payments/team-plan          who is covered, what the admin would pay, whether I can pay for myself
+ *  POST /api/payments/team-plan/order    { mode: "team" | "self" } → one-time order; amount computed on the server
+ * Payment is confirmed with the existing GET /api/payments/orders/:orderId.
+ */
+router.get("/team-plan", requireAuth, async (req: AuthRequest, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  const uid = req.user?.uid;
+  if (!uid) return res.status(401).json({ error: "Unauthorized" });
+  try {
+    const view = await getTeamPlanView(db, uid);
+    return res.json({ ...view, paymentsEnabled: RAZORPAY_ENABLED });
+  } catch (err: any) {
+    console.error("Team plan view failed:", err?.message || err);
+    return res.status(503).json({ error: "Could not load the team plan. Please try again." });
+  }
+});
+
+router.post("/team-plan/order", requireAuth, async (req: AuthRequest, res: Response) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!RAZORPAY_ENABLED) return res.status(503).json({ error: "Payments are not yet enabled." });
+  const uid = req.user?.uid;
+  if (!uid) return res.status(401).json({ error: "Unauthorized" });
+  const mode = req.body?.mode === "team" ? "team" : req.body?.mode === "self" ? "self" : null;
+  if (!mode) return res.status(400).json({ error: "Choose who you are paying for." });
+  try {
+    const r = await createTeamSeatOrder(db, getRazorpayClient(), uid, mode);
+    if (r.status === "error") return res.status(r.http).json({ error: r.message });
+    return res.json({ orderId: r.orderId, amount: r.amount, currency: r.currency, seats: r.seats, keyId: process.env.RAZORPAY_KEY_ID });
+  } catch (err: any) {
+    console.error("Team plan order failed:", err?.message || err);
+    return res.status(500).json({ error: "Could not start the payment. Please try again." });
   }
 });
 

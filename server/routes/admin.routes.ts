@@ -883,4 +883,107 @@ router.get("/me", (req: AuthRequest, res) => {
   res.json({ ok: true, email: req.user?.email || null });
 });
 
+// ───────────────────────── Team health (read-only) ─────────────────────────
+/**
+ * Step 6 Team fix (2 Dec 2026): READ-ONLY reconciliation report. Changes nothing.
+ * A mismatch is never a reason to raise anyone's authority automatically: each row is for the
+ * platform admin to review and fix by hand (Team page → change designation / admin).
+ */
+const teamActive = (s: unknown) => ["active", "active (joined)"].includes(String(s || "").trim().toLowerCase());
+const TEAM_HEALTH_HOD_ROLES = new Set(["hod", "hod / department lead", "hod / shift lead"]);
+const isHodDesignation = (r: unknown) => TEAM_HEALTH_HOD_ROLES.has(String(r || "").trim().toLowerCase());
+const roleKey = (r: unknown) => String(r || "").trim().toLowerCase().replace(/_/g, " ");
+const effectiveAdmin = (m: any) =>
+  teamActive(m?.status) && (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true || (m.membershipVerified === true && isHodDesignation(m.role)));
+const nameKeyOf = (t: string) => String(t || "").toLowerCase().replace(/[.'’`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+
+router.get("/team-health", async (_req, res) => {
+  try {
+    const [membersSnap, teamsSnap] = await Promise.all([
+      db.collection("team_members").limit(10000).get(),
+      db.collection("teams").limit(5000).get(),
+    ]);
+    const members = membersSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
+    const teams = new Map<string, any>(teamsSnap.docs.map((d: any) => [d.id, { id: d.id, ...d.data() }]));
+
+    const userRefs = members.map((m: any) => db.collection("users").doc(m.id));
+    const users = new Map<string, any>();
+    for (let i = 0; i < userRefs.length; i += 300) {
+      const chunk = userRefs.slice(i, i + 300);
+      if (!chunk.length) continue;
+      const snaps = await db.getAll(...chunk);
+      snaps.forEach((s: any) => { if (s.exists) users.set(s.id, s.data()); });
+    }
+
+    const who = (m: any) => ({
+      uid: m.id, name: m.name || users.get(m.id)?.name || "", email: m.email || "",
+      teamId: m.teamId || m.hospitalId || "", teamName: m.teamName || m.hospitalName || "",
+      status: m.status || "", teamRole: m.role || "", profileRole: users.get(m.id)?.displayRole || "",
+    });
+
+    const hodDowngraded: any[] = [];
+    const designationMismatch: any[] = [];
+    const adminFlagConflicts: any[] = [];
+    const badInstitutionMirror: any[] = [];
+    const stalePending: any[] = [];
+    const byTeam = new Map<string, any[]>();
+    const now = Date.now();
+
+    for (const m of members) {
+      const u = users.get(m.id) || {};
+      const teamId = String(m.teamId || m.hospitalId || "");
+      if (teamActive(m.status) && teamId) {
+        if (!byTeam.has(teamId)) byTeam.set(teamId, []);
+        byTeam.get(teamId)!.push(m);
+      }
+      const profileRole = String(u.displayRole || "");
+      if (teamActive(m.status) && profileRole) {
+        if (isHodDesignation(profileRole) && !isHodDesignation(m.role)) hodDowngraded.push(who(m));
+        else if (!isHodDesignation(profileRole) && roleKey(profileRole) !== roleKey(m.role)) designationMismatch.push(who(m));
+      }
+      const flags = [m.isTeamAdmin === true, m.teamRole === "admin", m.isAdmin === true];
+      if (flags.some(Boolean) && !flags.every(Boolean) && !(m.isAdmin === undefined && flags[0] === flags[1])) {
+        adminFlagConflicts.push({ ...who(m), isTeamAdmin: m.isTeamAdmin ?? null, teamRoleFlag: m.teamRole ?? null, legacyIsAdmin: m.isAdmin ?? null });
+      }
+      if (m.isInstitutionallyVerified === true && teams.get(teamId)?.isInstitutionallyVerified !== true) badInstitutionMirror.push(who(m));
+      if (String(m.status || "") === "pending_approval") {
+        const at = Date.parse(m.requestedAt || m.createdAt || "");
+        if (Number.isFinite(at) && now - at > 30 * 24 * 60 * 60 * 1000) stalePending.push({ ...who(m), requestedAt: m.requestedAt || m.createdAt });
+      }
+    }
+
+    const teamsWithoutAdmin: any[] = [];
+    for (const [teamId, list] of byTeam) {
+      if (!list.some(effectiveAdmin)) {
+        const t = teams.get(teamId) || {};
+        teamsWithoutAdmin.push({ teamId, teamName: t.teamName || list[0]?.teamName || "", hospitalName: t.hospitalName || list[0]?.hospitalName || "", activeMembers: list.length });
+      }
+    }
+
+    const groups = new Map<string, any[]>();
+    for (const [teamId, list] of byTeam) {
+      const t = teams.get(teamId) || {};
+      const key = t.hospitalDirectoryId ? `dir:${t.hospitalDirectoryId}` : `name:${t.hospitalNameKey || nameKeyOf(t.hospitalName || list[0]?.hospitalName || "")}|${nameKeyOf(t.district || "")}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push({ teamId, teamName: t.teamName || "", hospitalName: t.hospitalName || "", district: t.district || "", activeMembers: list.length, createdAt: t.createdAt || "" });
+    }
+    const duplicateHospitalTeams = [...groups.values()].filter(g => g.length > 1);
+
+    res.json({
+      generatedAt: new Date().toISOString(),
+      counts: {
+        members: members.length, teams: teams.size,
+        hodDowngraded: hodDowngraded.length, designationMismatch: designationMismatch.length,
+        adminFlagConflicts: adminFlagConflicts.length, teamsWithoutAdmin: teamsWithoutAdmin.length,
+        duplicateHospitalTeams: duplicateHospitalTeams.length, badInstitutionMirror: badInstitutionMirror.length,
+        stalePending: stalePending.length,
+      },
+      hodDowngraded, designationMismatch, adminFlagConflicts, teamsWithoutAdmin,
+      duplicateHospitalTeams, badInstitutionMirror, stalePending,
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || "Could not build the team health report." });
+  }
+});
+
 export default router;
