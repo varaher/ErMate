@@ -8,6 +8,7 @@
 import { readFileSync } from "fs";
 import { createTeamSeatOrder, fulfillTeamSeatPayment, getTeamPlanView, switchToTeamPlan, uncoveredDays, CHECKOUT_HOLD_MS, PER_DAY_PAISE } from "./server/services/teamSeats";
 import { computeAccess } from "./src/lib/access";
+import { handleSubscriptionEvent } from "./server/services/autopay";
 
 let passed = 0, failed = 0;
 const t = (name: string, ok: boolean, extra = "") => { if (ok) passed++; else { failed++; console.log(`FAIL ${name}${extra ? " — " + extra : ""}`); } };
@@ -352,6 +353,72 @@ async function main() {
     t("own plan changed just before payment → refused with refresh message", r.status === "error" && /changed just now/.test((r as any).message), JSON.stringify(r));
   }
 
+  // 21. PAY-TEAM-11: a payment after the plan LAPSED is a new period, not a duplicate.
+  {
+    const db = makeDb(seed()); const rz = makeRz();
+    const o1 = await createTeamSeatOrder(db, rz, "A", "team", NOW);
+    await fulfillTeamSeatPayment(db, captured((o1 as any).orderId, (o1 as any).amount, "pay_l1"), new Date(NOW));
+    const later = NOW + 70 * DAY; // first cycle ended 40 days ago
+    const o2 = await createTeamSeatOrder(db, rz, "A", "team", later);
+    const f2 = await fulfillTeamSeatPayment(db, captured((o2 as any).orderId, (o2 as any).amount, "pay_l2"), new Date(later + 1000));
+    const rec = db.store[`paymentIntents/${(o2 as any).orderId}`].reconciliation;
+    t("payment after a lapse → NOT flagged as same-period", f2.status === "fulfilled" && rec.samePeriodPaidOrders.length === 0, JSON.stringify(rec.samePeriodPaidOrders));
+  }
+
+  // 22. PAY-TEAM-12: own seat bought while own Individual Pro runs → starts after it (no overlap).
+  {
+    const s0: any = seed();
+    s0["users/B"] = { subscriptionTier: "Individual Pro", tierExpiresAt: iso(NOW + 15 * DAY) };
+    const db = makeDb(s0); const rz = makeRz();
+    const v = await getTeamPlanView(db, "B", NOW);
+    t("doctor told the own seat starts after their paid days", v.selfSeatStartsOn === iso(NOW + 15 * DAY));
+    const o = await createTeamSeatOrder(db, rz, "B", "self", NOW);
+    await fulfillTeamSeatPayment(db, captured((o as any).orderId, (o as any).amount, "pay_sp"), new Date(NOW));
+    t("own seat runs to own-plan end + 30 days (45 days total)", db.store["users/B"].selfSeatUntil === iso(NOW + 45 * DAY), db.store["users/B"].selfSeatUntil);
+  }
+
+  // 23. PAY-TEAM-13: admin loses authority / a charged member leaves between screen and checkout → refused.
+  {
+    const db = makeDb(seed()); const rz = makeRz();
+    const real = db.runTransaction; let first = true;
+    db.runTransaction = (fn: any) => { if (first) { first = false; db.store["team_members/A"].isTeamAdmin = false; db.store["team_members/A"].teamRole = "member"; } return real(fn); };
+    const r = await createTeamSeatOrder(db, rz, "A", "team", NOW);
+    t("admin removed just before checkout → refused", r.status === "error" && /no longer a Team Admin/.test((r as any).message), JSON.stringify(r));
+
+    const db2 = makeDb(seed()); const rz2 = makeRz();
+    const real2 = db2.runTransaction; let first2 = true;
+    db2.runTransaction = (fn: any) => { if (first2) { first2 = false; db2.store["team_members/B"].status = "inactive"; } return real2(fn); };
+    const r2 = await createTeamSeatOrder(db2, rz2, "A", "team", NOW);
+    t("charged member left just before checkout → refused, refresh", r2.status === "error" && /left the team/.test((r2 as any).message), JSON.stringify(r2));
+  }
+
+  // 24. PAY-TEAM-14: ₹350 renewal already in progress when the doctor switched → kept, paid days extended, visible.
+  {
+    const s0: any = seed();
+    s0["users/B"] = { subscriptionTier: "Individual Pro", tierExpiresAt: iso(NOW + 1 * DAY) };
+    s0["autopaySubscriptions/B"] = { status: "active", razorpaySubscriptionId: "sub_B" };
+    const db = makeDb(s0);
+    await switchToTeamPlan(db, "B", async () => {
+      db.store["autopaySubscriptions/B"] = { ...db.store["autopaySubscriptions/B"], status: "cancelled", cancelledAt: iso(NOW), cancelReason: "switch_to_team_plan" };
+      return { status: "cancelled" };
+    }, NOW);
+    const ev = {
+      event: "subscription.charged",
+      payload: {
+        subscription: { entity: { id: "sub_B", plan_id: "plan_350", notes: { app: "ermate", firebaseUid: "B" } } },
+        payment: { entity: { id: "pay_late350", amount: 35000, currency: "INR", status: "captured" } },
+      },
+    };
+    const r = await handleSubscriptionEvent(db, ev, { planId: "plan_350", now: new Date(NOW + 60_000) });
+    t("late ₹350 charge after switch is kept (not lost)", r.status === "fulfilled" && !!db.store["creditLedger/pay_late350"], JSON.stringify(r));
+    t("…and the doctor keeps those extra paid days", Date.parse(db.store["users/B"].tierExpiresAt) > NOW + 25 * DAY);
+    const ap = db.store["autopaySubscriptions/B"];
+    t("…and it is visible for review (charged after switch)", ap.status === "cancelled" && Date.parse(ap.lastChargedAt) > Date.parse(ap.cancelledAt));
+    const v = await getTeamPlanView(db, "A", NOW + 120_000);
+    const b = v.bill!.lines.find(l => l.uid === "B")!;
+    t("admin bill moves B's team start after the extra paid days", b.billableDays < 30 && b.paidThrough === db.store["users/B"].tierExpiresAt);
+  }
+
   // 15. Source checks (Team Health / independent HOD / leave keeps own seat / checkout timeout).
   const admin = readFileSync("server/routes/admin.routes.ts", "utf8");
   t("Team Health effective admin uses exact HOD labels only", /const effectiveAdmin[\s\S]{0,400}TEAM_HEALTH_HOD_ROLES\.has/.test(admin) && !/const effectiveAdmin[\s\S]{0,400}isHodDesignation/.test(admin));
@@ -361,6 +428,7 @@ async function main() {
   t("leave and removal keep an own seat", (routes.match(/keepOwnSeatPatch\(/g) || []).length >= 3);
   const card = readFileSync("src/components/TeamPlanCard.tsx", "utf8");
   t("checkout window closes after 15 minutes", /timeout: 900/.test(card));
+  t("Team Health lists ₹350 charged after Switch to Team Plan", /cancelReason", "==", "switch_to_team_plan"/.test(admin));
 
   console.log(`${passed} passed, ${failed} failed`);
   if (failed) process.exit(1);

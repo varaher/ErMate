@@ -980,10 +980,17 @@ router.get("/team-health", async (_req, res) => {
 
     // ₹300 Team plan reconciliation (re-audit PAY-TEAM-03 / refunds): payments where charged seats and
     // covered doctors differ, and refunded team payments. Read-only; refunds stay a manual decision.
-    const [reviewSnap, teamLedgerSnap] = await Promise.all([
+    const [reviewSnap, teamLedgerSnap, switchedSnap] = await Promise.all([
       db.collection("paymentIntents").where("needsReview", "==", true).limit(300).get(),
       db.collection("creditLedger").where("kind", "==", "team_seat").limit(2000).get(),
+      db.collection("autopaySubscriptions").where("cancelReason", "==", "switch_to_team_plan").limit(2000).get(),
     ]);
+    // PAY-TEAM-14: a ₹350 renewal that was already in progress when the doctor switched still went
+    // through. The money and the extra paid days are kept (existing AutoPay code); listed for review.
+    const chargedAfterSwitch = switchedSnap.docs
+      .map((d: any) => ({ uid: d.id, ...(d.data() || {}) }))
+      .filter((x: any) => x.lastChargedAt && x.cancelledAt && Date.parse(x.lastChargedAt) > Date.parse(x.cancelledAt))
+      .map((x: any) => ({ uid: x.uid, cancelledAt: x.cancelledAt, lastChargedAt: x.lastChargedAt, lastPaymentId: x.lastPaymentId || "" }));
     const teamPaymentsToReview = reviewSnap.docs.map((d: any) => {
       const x = d.data() || {};
       const r = x.reconciliation || {};
@@ -1015,10 +1022,11 @@ router.get("/team-health", async (_req, res) => {
         duplicateHospitalTeams: duplicateHospitalTeams.length, badInstitutionMirror: badInstitutionMirror.length,
         stalePending: stalePending.length,
         teamPaymentsToReview: teamPaymentsToReview.length, refundedTeamPayments: refundedTeamPayments.length,
+        chargedAfterSwitch: chargedAfterSwitch.length,
       },
       hodDowngraded, designationMismatch, adminFlagConflicts, teamsWithoutAdmin,
       duplicateHospitalTeams, badInstitutionMirror, stalePending,
-      teamPaymentsToReview, refundedTeamPayments,
+      teamPaymentsToReview, refundedTeamPayments, chargedAfterSwitch,
     });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "Could not build the team health report." });

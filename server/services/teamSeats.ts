@@ -121,6 +121,16 @@ interface SeatMember {
   amountPaise: number;     // billableDays × ₹10
 }
 
+/**
+ * PAY-TEAM-11: the paid-until date a new payment would extend — "" when nothing is running (first payment
+ * or a lapsed plan). Taken at order time (intent.periodBase) and again at fulfilment: another payment for
+ * the same period happened in between exactly when the value at fulfilment is non-empty and different.
+ * Two legitimate payments months apart after a lapse both see "" and are NOT flagged.
+ */
+function runningBase(untilMs: number, now: number): string {
+  return untilMs > now ? new Date(untilMs).toISOString() : "";
+}
+
 /** One frozen line of the admin's bill (stored in the payment intent). */
 export interface BillLine {
   uid: string;
@@ -302,7 +312,8 @@ async function reconcileStaleCheckouts(db: any, rz: any, teamId: string, now: nu
       if (order?.status === "paid") continue; // captured — the webhook will fulfil it
       const payments = await rz.orders.fetchPayments(orderId);
       const items: any[] = Array.isArray(payments?.items) ? payments.items : [];
-      if (items.some(p => p?.status === "authorized" || p?.status === "captured")) continue;
+      // Keep open while any payment could still turn into money (authorised / captured / still in progress).
+      if (items.some(p => ["authorized", "captured", "created", "pending"].includes(String(p?.status || "")))) continue;
       await db.runTransaction(async (tx: any) => {
         const fresh = await tx.get(intentRef);
         if (fresh.exists && fresh.data()?.status === "created") {
@@ -346,6 +357,8 @@ export interface TeamPlanView {
     notCharged: number;
     totalPaise: number;
   };
+  /** PAY-TEAM-12: if this doctor buys an own seat now, it starts on this date (after days already paid). */
+  selfSeatStartsOn?: string;
   /** Policy V1 Rule 3: this doctor has a live ₹350 AutoPay and can switch to the Team Plan. */
   mySwitch?: { paidThrough: string; teamPaidUntil: string; fundedBy: "team" | "not_yet" } | null;
   message?: string;
@@ -437,6 +450,11 @@ export async function getTeamPlanView(db: any, uid: string, now: number = Date.n
       notCharged: ctx.members.filter(m => m.billableDays === 0).length,
       totalPaise: ctx.billable.reduce((sum, m) => sum + m.amountPaise, 0),
     } : undefined,
+    selfSeatStartsOn: (() => {
+      const u = ctx.users.get(uid);
+      const start = Math.max(selfSeatEnd(u, ctx.me), ownPlanEnd(u, now), now);
+      return start > now + 60_000 ? new Date(start).toISOString() : "";
+    })(),
     mySwitch: mine?.reason === "autopay_350"
       ? { paidThrough: mine.paidThrough, teamPaidUntil: ms(ctx.paidUntil) > now ? ctx.paidUntil : "", fundedBy: ms(ctx.paidUntil) > now ? "team" : "not_yet" }
       : null,
@@ -479,8 +497,8 @@ export async function createTeamSeatOrder(db: any, rz: any, uid: string, mode: "
   // The period this payment extends: a second paid order for the same period is flagged at fulfilment.
   const mineNow = ctx.members.find(m => m.uid === uid);
   const periodBase = mode === "team"
-    ? (ms(ctx.paidUntil) > now ? ctx.paidUntil : "")
-    : (mineNow?.reason === "pays_self" ? mineNow.reasonUntil : "");
+    ? runningBase(ms(ctx.paidUntil), now)
+    : runningBase(selfSeatEnd(ctx.users.get(uid), ctx.me), now);
 
   // 0. PAY-TEAM-07: release checkouts whose old order Razorpay confirms can no longer be paid.
   await reconcileStaleCheckouts(db, rz, ctx.teamId, now);
@@ -491,6 +509,24 @@ export async function createTeamSeatOrder(db: any, rz: any, uid: string, mode: "
   const reserve: any = await db.runTransaction(async (tx: any) => {
     const snap = await tx.get(coRef);
     const open = await openCheckouts((ref: any) => tx.get(ref), db, snap.exists ? snap.data() : null, now);
+
+    // PAY-TEAM-13: the payer must still be an active, verified member of this team (and an admin for "team").
+    const payerSnap = await tx.get(db.collection("team_members").doc(uid));
+    const payerNow = payerSnap.exists ? payerSnap.data() || {} : null;
+    if (!payerNow || !isActive(payerNow.status) || payerNow.membershipVerified !== true || teamIdOf(payerNow) !== ctx.teamId) {
+      return { kind: "busy", message: "Your team membership changed. Please refresh." };
+    }
+    if (mode === "team" && !isAdminMember(payerNow)) {
+      return { kind: "busy", message: "You are no longer a Team Admin, so you cannot pay for the team." };
+    }
+    if (mode === "team" && coveredUids.length) {
+      const rosterNow = await tx.getAll(...coveredUids.map(u => db.collection("team_members").doc(u)));
+      const gone = rosterNow.some((d: any) => {
+        const m = d.exists ? d.data() || {} : null;
+        return !m || !isActive(m.status) || m.membershipVerified !== true || teamIdOf(m) !== ctx.teamId;
+      });
+      if (gone) return { kind: "busy", message: "A member left the team just now. Please refresh to see the new amount." };
+    }
 
     // Fresh reads so a payment that completed a moment ago is seen (stale billing context).
     if (mode === "team") {
@@ -715,16 +751,14 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
       : [payer];
     const userSnaps: any[] = userIds.length ? await tx.getAll(...userIds.map(u => db.collection("users").doc(u))) : [];
     const users = new Map<string, any>(userSnaps.filter((s: any) => s.exists).map((s: any) => [s.id, s.data() || {}]));
-    // PAY-TEAM-07: another order already paid for the SAME period (same starting point)?
-    const samePeriodSnap = await tx.get(
-      db.collection("paymentIntents")
-        .where(isTeam ? "teamId" : "uid", "==", isTeam ? teamId : payer)
-        .where("planKey", "==", intent.planKey)
-        .where("status", "==", "fulfilled")
-    );
-    const samePeriodPaid = (samePeriodSnap.docs as any[]).filter((d: any) =>
-      d.id !== orderId && String(d.data()?.periodBase ?? "") === String(intent.periodBase ?? "") && intent.periodBase !== undefined
-    ).map((d: any) => d.id);
+    // PAY-TEAM-07/11: did another payment extend the SAME period since this order was made?
+    const payerUser = users.get(payer) || {};
+    const baseNow = isTeam
+      ? runningBase(planSnap?.exists ? ms(planSnap.data()?.paidUntil) : 0, nowMs)
+      : runningBase(selfSeatEnd(payerUser, payerMemberSnap?.exists ? payerMemberSnap.data() : null), nowMs);
+    const periodChanged = intent.periodBase !== undefined && baseNow !== "" && baseNow !== String(intent.periodBase || "");
+    const lastOtherOrder = isTeam ? String(planSnap?.data()?.lastOrderId || "") : String(payerUser.selfSeatLastOrderId || "");
+    const samePeriodPaid = periodChanged ? [lastOtherOrder || "unknown"] : [];
     const intentCreatedMs = ms(intent.createdAt);
     // Policy V1: did a charged doctor's own plan renew / AutoPay restart during checkout? (overlap → review)
     const apSnaps: any[] = isTeam && chargedUids.length ? await tx.getAll(...chargedUids.map(u => db.collection("autopaySubscriptions").doc(u))) : [];
@@ -792,9 +826,12 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
       const user = users.get(payer) || {};
       const m = payerMemberSnap?.exists ? payerMemberSnap.data() || {} : null;
       const cur = selfSeatEnd(user, m);
-      newUntil = new Date(Math.max(cur, nowMs) + TEAM_SEAT.periodDays * DAY_MS).toISOString();
+      // PAY-TEAM-12: an own seat starts after every day the doctor already paid for (own seat or own
+      // Individual Pro), so no purchased day overlaps another.
+      const ownPro = ownPlanEnd(user, nowMs);
+      newUntil = new Date(Math.max(cur, ownPro, nowMs) + TEAM_SEAT.periodDays * DAY_MS).toISOString();
       // The doctor's own purchase lives on users/{uid} and survives leaving / changing team.
-      tx.set(db.collection("users").doc(payer), { selfSeatUntil: newUntil }, { merge: true });
+      tx.set(db.collection("users").doc(payer), { selfSeatUntil: newUntil, selfSeatLastOrderId: orderId }, { merge: true });
       const stillMember = !!m && isActive(m.status) && teamIdOf(m) === teamId;
       if (stillMember) {
         tx.update(payerMemberSnap!.ref, { teamPlanUntil: newUntil, teamPlanSource: "self", updatedAt: nowIso });

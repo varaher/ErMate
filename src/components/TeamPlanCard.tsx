@@ -39,6 +39,7 @@ type View = {
     notCharged: number;
     totalPaise: number;
   };
+  selfSeatStartsOn?: string;
   /** Policy V1 Rule 3: this doctor is on the ₹350 AutoPay and can switch. */
   mySwitch?: { paidThrough: string; teamPaidUntil: string; fundedBy: "team" | "not_yet" } | null;
 };
@@ -362,6 +363,11 @@ export default function TeamPlanCard() {
           >
             {busy === "self" ? "Opening payment…" : view.myOpenOrder?.mode === "self" ? `Pay again — finish ${rupees(view.pricePerSeatPaise)}` : `Pay ${rupees(view.pricePerSeatPaise)} for myself (30 days)`}
           </button>
+          {view.canSelfPay && view.selfSeatStartsOn && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Your own seat starts on {day(view.selfSeatStartsOn)}, after the days you have already paid for — none overlap.
+            </p>
+          )}
           {!view.canSelfPay && view.selfPayReason && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400">{view.selfPayReason}</p>
           )}
