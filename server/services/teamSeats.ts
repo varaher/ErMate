@@ -23,10 +23,16 @@ import { LIVE_STATUSES } from "./autopay.ts";
  *  Clients cannot write any of these (firestore.rules: team_members allows only `shift`; users locks
  *  selfSeatUntil / tierExpiresAt / hasPurchased).
  *
- * Checkout coordination (PAY-TEAM-01/05): team_plan_checkouts/{teamId} holds the team's open checkouts
- * for CHECKOUT_HOLD_MS. While the admin's team order is open, nobody it covers can start a self seat, and
- * the admin cannot start while a member's self-seat order is open. A second tap or a second device gets the
- * SAME open order back instead of a new one. Open checkouts are shown again after reload / on other devices.
+ * Checkout coordination (PAY-TEAM-01/05/07/08): team_plan_checkouts/{teamId} holds the team's open checkouts.
+ * While the admin's team order is open, nobody it covers can start a self seat, and the admin cannot start
+ * while a member's self-seat order is open. A second tap or a second device gets the SAME open order back.
+ * A checkout stays open while its order could still be paid: it is released only when the order is fulfilled,
+ * or — after CHECKOUT_HOLD_MS — when Razorpay itself confirms no payment was authorised or captured on it
+ * (the intent is then marked "abandoned"). Time alone never releases an order. Every release or replace
+ * checks the order id / reservation id, so a late webhook or a failed request never clears a newer checkout.
+ * Razorpay Checkout is opened with a 15-minute timeout (TeamPlanCard), shorter than the hold.
+ * If an abandoned order is still paid later (e.g. a delayed UPI approval), the money is kept: the payment is
+ * applied and flagged for review as a second payment for the same period — never discarded.
  *
  * A seat gives Pro access only: ZERO AI credits.
  */
@@ -168,10 +174,11 @@ async function loadContext(db: any, uid: string, now: number): Promise<{ ok: tru
 async function openCheckouts(read: (ref: any) => Promise<any>, db: any, data: any, now: number): Promise<{ team: OpenCheckout | null; self: Map<string, OpenCheckout> }> {
   const isOpen = async (c: any): Promise<boolean> => {
     if (!c || typeof c !== "object") return false;
-    if (now - Number(c.at || 0) > CHECKOUT_HOLD_MS) return false;
     const orderId = String(c.orderId || "");
     if (!orderId) return false;
-    if (orderId.startsWith("starting_")) return now - Number(c.at || 0) < 60 * 1000;
+    // A reservation whose order was never created (server stopped mid-way) is released after 2 minutes.
+    if (orderId.startsWith("starting_")) return now - Number(c.at || 0) < 2 * 60 * 1000;
+    // PAY-TEAM-07: open until fulfilled / mismatched / confirmed abandoned with Razorpay — never by time alone.
     const snap = await read(db.collection("paymentIntents").doc(orderId));
     return snap.exists && snap.data()?.status === "created";
   };
@@ -181,6 +188,44 @@ async function openCheckouts(read: (ref: any) => Promise<any>, db: any, data: an
     if (await isOpen(c)) self.set(u, c as OpenCheckout);
   }
   return { team, self };
+}
+
+/**
+ * PAY-TEAM-07: for checkouts older than CHECKOUT_HOLD_MS whose intent is still "created", ask Razorpay
+ * whether the order can still turn into money. Only when the order has no authorised / captured payment
+ * (and is not "paid") is the intent marked "abandoned", which releases the checkout. Any doubt (API error)
+ * keeps it open. Runs outside transactions (network); the transaction then reads the intent status.
+ */
+async function reconcileStaleCheckouts(db: any, rz: any, teamId: string, now: number): Promise<void> {
+  if (!rz) return;
+  const snap = await db.collection("team_plan_checkouts").doc(teamId).get();
+  if (!snap.exists) return;
+  const data = snap.data() || {};
+  const entries: any[] = [data.team, ...Object.values<any>(data.self || {})];
+  for (const c of entries) {
+    if (!c || typeof c !== "object") continue;
+    const orderId = String(c.orderId || "");
+    if (!orderId || orderId.startsWith("starting_")) continue;
+    if (now - Number(c.at || 0) <= CHECKOUT_HOLD_MS) continue;
+    const intentRef = db.collection("paymentIntents").doc(orderId);
+    const intentSnap = await intentRef.get();
+    if (!intentSnap.exists || intentSnap.data()?.status !== "created") continue;
+    try {
+      const order = await rz.orders.fetch(orderId);
+      if (order?.status === "paid") continue; // captured — the webhook will fulfil it
+      const payments = await rz.orders.fetchPayments(orderId);
+      const items: any[] = Array.isArray(payments?.items) ? payments.items : [];
+      if (items.some(p => p?.status === "authorized" || p?.status === "captured")) continue;
+      await db.runTransaction(async (tx: any) => {
+        const fresh = await tx.get(intentRef);
+        if (fresh.exists && fresh.data()?.status === "created") {
+          tx.update(intentRef, { status: "abandoned", abandonedAt: new Date(now).toISOString(), razorpayOrderStatus: String(order?.status || "") });
+        }
+      });
+    } catch (err: any) {
+      console.warn(`[teamSeats] could not check order ${orderId}; keeping it open:`, err?.message || err);
+    }
+  }
 }
 
 export interface TeamPlanView {
@@ -231,10 +276,11 @@ function selfBlock(ctx: TeamContext, now: number): string {
   return "";
 }
 
-export async function getTeamPlanView(db: any, uid: string, now: number = Date.now()): Promise<TeamPlanView> {
+export async function getTeamPlanView(db: any, uid: string, now: number = Date.now(), rz: any = null): Promise<TeamPlanView> {
   const r = await loadContext(db, uid, now);
   if (r.ok === false) return { available: false, pricePerSeatPaise: TEAM_SEAT.amountPaisePerSeat, message: r.message };
   const ctx = r.ctx;
+  await reconcileStaleCheckouts(db, rz, ctx.teamId, now);
   const mine = ctx.members.find(m => m.uid === uid);
 
   const coSnap = await db.collection("team_plan_checkouts").doc(ctx.teamId).get();
@@ -309,18 +355,49 @@ export async function createTeamSeatOrder(db: any, rz: any, uid: string, mode: "
   }
   const amount = seats * TEAM_SEAT.amountPaisePerSeat;
 
-  // 1. Reserve the checkout (or find the open one) in a transaction.
+  // The period this payment extends: a second paid order for the same period is flagged at fulfilment.
+  const mineNow = ctx.members.find(m => m.uid === uid);
+  const periodBase = mode === "team"
+    ? (ms(ctx.paidUntil) > now ? ctx.paidUntil : "")
+    : (mineNow?.reason === "pays_self" ? mineNow.reasonUntil : "");
+
+  // 0. PAY-TEAM-07: release checkouts whose old order Razorpay confirms can no longer be paid.
+  await reconcileStaleCheckouts(db, rz, ctx.teamId, now);
+
+  // 1. Reserve the checkout (or find the open one) in a transaction, re-checking eligibility inside it.
   const coRef = db.collection("team_plan_checkouts").doc(ctx.teamId);
   const placeholder = `starting_${crypto.randomUUID()}`;
-  const reserve = await db.runTransaction(async (tx: any) => {
+  const reserve: any = await db.runTransaction(async (tx: any) => {
     const snap = await tx.get(coRef);
     const open = await openCheckouts((ref: any) => tx.get(ref), db, snap.exists ? snap.data() : null, now);
+
+    // Fresh reads so a payment that completed a moment ago is seen (stale billing context).
+    if (mode === "team") {
+      const planSnap = await tx.get(db.collection("team_plans").doc(ctx.teamId));
+      const paidUntil = planSnap.exists ? String(planSnap.data()?.paidUntil || "") : "";
+      if (ms(paidUntil) - now > RENEW_WINDOW_MS) return { kind: "busy", message: `Team plan is already paid until ${day(paidUntil)}.` };
+      if (paidUntil !== ctx.paidUntil) return { kind: "busy", message: "The team plan was just paid. Please refresh." };
+      const userSnaps: any[] = coveredUids.length ? await tx.getAll(...coveredUids.map(u => db.collection("users").doc(u))) : [];
+      if (userSnaps.some((u: any) => u.exists && ms(u.data()?.selfSeatUntil) > now)) {
+        return { kind: "busy", message: "A member just paid for their own seat. Please refresh to see the new amount." };
+      }
+    } else {
+      const [uSnap, mSnap] = await Promise.all([
+        tx.get(db.collection("users").doc(uid)),
+        tx.get(db.collection("team_members").doc(uid)),
+      ]);
+      const m = mSnap.exists ? mSnap.data() || {} : {};
+      if (m.teamPlanSource === "team" && ms(m.teamPlanUntil) > now) return { kind: "busy", message: `Your team already covers you until ${day(m.teamPlanUntil)}.` };
+      const own = selfSeatEnd(uSnap.exists ? uSnap.data() : null, m);
+      if (own - now > RENEW_WINDOW_MS) return { kind: "busy", message: `Your seat is already paid until ${day(new Date(own).toISOString())}.` };
+    }
+
     if (mode === "team") {
       if (open.team) {
         if (open.team.orderId.startsWith("starting_")) return { kind: "busy", message: "A payment is being started on another device. Try again in a minute." };
-        if (open.team.uid !== uid) return { kind: "busy", message: "Another Team Admin has started paying for the team. Please wait a few minutes." };
-        if (Number(open.team.amount) === amount) return { kind: "reuse", orderId: open.team.orderId, seats: Number(open.team.seats || seats) };
-        return { kind: "busy", message: "Your earlier payment for a different team size is still open. Finish or close it, then try again in 20 minutes." };
+        if (open.team.uid !== uid) return { kind: "busy", message: "Another Team Admin has started paying for the team. Please wait for it to finish." };
+        // Same admin: reopen the SAME order (its own amount). Doctors added since are covered free until next month.
+        return { kind: "reuse", orderId: open.team.orderId, seats: Number(open.team.seats || seats), amount: Number(open.team.amount || amount) };
       }
       const selfOpen = coveredUids.filter(u => open.self.has(u));
       if (selfOpen.length) return { kind: "busy", message: "A member is paying for their own seat right now. Try again in a few minutes." };
@@ -330,7 +407,7 @@ export async function createTeamSeatOrder(db: any, rz: any, uid: string, mode: "
       const mine = open.self.get(uid);
       if (mine) {
         if (mine.orderId.startsWith("starting_")) return { kind: "busy", message: "A payment is being started on another device. Try again in a minute." };
-        return { kind: "reuse", orderId: mine.orderId, seats: 1 };
+        return { kind: "reuse", orderId: mine.orderId, seats: 1, amount: TEAM_SEAT.amountPaisePerSeat };
       }
       tx.set(coRef, { self: { [uid]: { orderId: placeholder, uid, at: now } }, updatedAt: new Date(now).toISOString() }, { merge: true });
     }
@@ -339,43 +416,53 @@ export async function createTeamSeatOrder(db: any, rz: any, uid: string, mode: "
 
   if (reserve.kind === "busy") return { status: "error", http: 409, message: reserve.message };
   if (reserve.kind === "reuse") {
-    return { status: "reused", orderId: reserve.orderId, amount, currency: "INR", seats: reserve.seats, planKey };
+    return { status: "reused", orderId: reserve.orderId, amount: reserve.amount, currency: "INR", seats: reserve.seats, planKey };
   }
 
-  // 2. Create the Razorpay order and its intent; release the reservation if that fails.
-  const clear = async () => {
-    const field = mode === "team" ? "team" : `self.${uid}`;
-    await coRef.update({ [field]: null }).catch(() => undefined);
+  // 2. Create the Razorpay order and its intent. The reservation is replaced or released ONLY if it is
+  //    still OUR placeholder (PAY-TEAM-08) — never someone else's newer checkout.
+  const field = mode === "team" ? "team" : `self.${uid}`;
+  const entryOf = (data: any) => (mode === "team" ? data?.team : data?.self?.[uid]);
+  const swapIfMine = async (value: any) => {
+    await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(coRef);
+      if (snap.exists && String(entryOf(snap.data())?.orderId || "") === placeholder) {
+        tx.update(coRef, { [field]: value, updatedAt: new Date().toISOString() });
+      }
+    });
   };
+  let order: any;
   try {
-    const order = await rz.orders.create({
+    order = await rz.orders.create({
       amount,
       currency: "INR",
       receipt: `emt_${crypto.randomUUID().replace(/-/g, "").slice(0, 30)}`,
       notes: { app: "ermate", firebaseUid: uid, planKey, teamId: ctx.teamId, seats: String(seats) },
     });
-    await db.collection("paymentIntents").doc(order.id).set({
-      orderId: order.id,
-      uid,
-      planKey,
-      teamId: ctx.teamId,
-      seats,
-      coveredUids,
-      amountPaise: amount,
-      credits: 0,
-      currency: "INR",
-      status: "created",
-      createdAt: new Date(now).toISOString(),
-    });
-    const entry = mode === "team"
-      ? { team: { orderId: order.id, uid, at: now, uids: coveredUids, amount, seats } }
-      : { self: { [uid]: { orderId: order.id, uid, at: now } } };
-    await coRef.set({ ...entry, updatedAt: new Date().toISOString() }, { merge: true });
-    return { status: "created", orderId: order.id, amount, currency: "INR", seats, planKey };
   } catch (err) {
-    await clear();
+    await swapIfMine(null).catch(() => undefined);
     throw err;
   }
+  // The order exists at Razorpay from here on: record it before anything else can fail.
+  await db.collection("paymentIntents").doc(order.id).set({
+    orderId: order.id,
+    uid,
+    planKey,
+    teamId: ctx.teamId,
+    seats,
+    coveredUids,
+    periodBase,
+    amountPaise: amount,
+    credits: 0,
+    currency: "INR",
+    status: "created",
+    createdAt: new Date(now).toISOString(),
+  });
+  const entry = mode === "team"
+    ? { orderId: order.id, uid, at: now, uids: coveredUids, amount, seats }
+    : { orderId: order.id, uid, at: now };
+  await swapIfMine(entry);
+  return { status: "created", orderId: order.id, amount, currency: "INR", seats, planKey };
 }
 
 /** True when this Razorpay order is a Team plan order (so the normal ₹600 / recharge fulfilment must not touch it). */
@@ -412,6 +499,9 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
     const intent = intentSnap.data() || {};
     if (!isTeamSeatPlanKey(intent.planKey)) return { status: "unknown_order" };
     if (intent.status === "fulfilled") return { status: "duplicate" };
+    // "abandoned" intents are still fulfilled: Razorpay said no payment existed, but one arrived later
+    // (e.g. a delayed UPI approval). The money is kept and the payment is flagged for review below.
+    const wasAbandoned = intent.status === "abandoned";
     const ledgerSnap = await tx.get(ledgerRef);
     if (ledgerSnap.exists) return { status: "duplicate" };
 
@@ -447,6 +537,17 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
       : [payer];
     const userSnaps: any[] = userIds.length ? await tx.getAll(...userIds.map(u => db.collection("users").doc(u))) : [];
     const users = new Map<string, any>(userSnaps.filter((s: any) => s.exists).map((s: any) => [s.id, s.data() || {}]));
+    // PAY-TEAM-07: another order already paid for the SAME period (same starting point)?
+    const samePeriodSnap = await tx.get(
+      db.collection("paymentIntents")
+        .where(isTeam ? "teamId" : "uid", "==", isTeam ? teamId : payer)
+        .where("planKey", "==", intent.planKey)
+        .where("status", "==", "fulfilled")
+    );
+    const samePeriodPaid = (samePeriodSnap.docs as any[]).filter((d: any) =>
+      d.id !== orderId && String(d.data()?.periodBase ?? "") === String(intent.periodBase ?? "") && intent.periodBase !== undefined
+    ).map((d: any) => d.id);
+    const intentCreatedMs = ms(intent.createdAt);
 
     // ---- Writes ----
     let newUntil: string;
@@ -459,6 +560,10 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
       const coveredUids: string[] = [];
       const selfPayingCharged: string[] = [];
       const joinedDuringCheckout: string[] = [];
+      // PAY-TEAM-09 (policy, Neeraj 2 Dec 2026): doctors left out of the bill because they have their own
+      // ₹600 / ₹350 Pro period are still covered by the team payment, free, so there is no gap when their
+      // own period ends mid-month. Recorded separately from genuinely new members.
+      const coveredWithoutCharge: string[] = [];
       const activeIds = new Set<string>();
       for (const d of teamMembersSnap!.docs as any[]) {
         const m = d.data() || {};
@@ -470,7 +575,11 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
         }
         tx.update(d.ref, { teamPlanUntil: newUntil, teamPlanSource: "team", updatedAt: nowIso });
         coveredUids.push(d.id);
-        if (!chargedUids.includes(d.id)) joinedDuringCheckout.push(d.id); // free until next payment (agreed policy)
+        if (!chargedUids.includes(d.id)) {
+          const joinedMs = ms(m.approvedAt) || ms(m.joinedAt);
+          if (joinedMs && intentCreatedMs && joinedMs > intentCreatedMs) joinedDuringCheckout.push(d.id); // new: free until next payment
+          else coveredWithoutCharge.push(d.id);                                                        // own plan / AutoPay: free cover
+        }
       }
       const leftBeforePayment = chargedUids.filter(u => !activeIds.has(u));
       covered = coveredUids.length;
@@ -483,6 +592,7 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
         selfPayingCharged,
         leftBeforePayment,
         joinedDuringCheckout,
+        coveredWithoutCharge,
       });
       tx.set(planRef, {
         teamId, paidUntil: newUntil, seats, paidByUid: payer, chargedUids, coveredUids,
@@ -509,9 +619,14 @@ export async function fulfillTeamSeatPayment(db: any, payment: any, now: Date = 
       });
     }
 
-    const needsReview = Number(review.overpaidSeats || 0) > 0;
+    review.samePeriodPaidOrders = samePeriodPaid;
+    review.paidAfterAbandoned = wasAbandoned;
+    const needsReview = Number(review.overpaidSeats || 0) > 0 || samePeriodPaid.length > 0 || wasAbandoned;
+    // PAY-TEAM-08: release the checkout ONLY if it is this order's checkout — a late webhook for an older
+    // order must never clear a newer checkout.
     const field = isTeam ? "team" : `self.${payer}`;
-    if (coSnap.exists) tx.update(coRef, { [field]: null, updatedAt: nowIso });
+    const coEntry = coSnap.exists ? (isTeam ? coSnap.data()?.team : coSnap.data()?.self?.[payer]) : null;
+    if (coEntry && String(coEntry.orderId || "") === orderId) tx.update(coRef, { [field]: null, updatedAt: nowIso });
 
     tx.update(intentRef, {
       status: "fulfilled", fulfilledAt: nowIso, razorpayPaymentId: paymentId, paidUntil: newUntil,
