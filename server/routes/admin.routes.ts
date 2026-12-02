@@ -891,7 +891,12 @@ router.get("/me", (req: AuthRequest, res) => {
  */
 const teamActive = (s: unknown) => ["active", "active (joined)"].includes(String(s || "").trim().toLowerCase());
 const TEAM_HEALTH_HOD_ROLES = new Set(["hod", "hod / department lead", "hod / shift lead"]);
-const isHodDesignation = (r: unknown) => TEAM_HEALTH_HOD_ROLES.has(String(r || "").trim().toLowerCase());
+// Re-audit: also catch custom wording like "HOD & Consultant Emergency Medicine" or "Head of Department".
+// Rows are candidates for review only — never proof, never an automatic change.
+const isHodDesignation = (r: unknown) => {
+  const t = String(r || "").trim().toLowerCase();
+  return TEAM_HEALTH_HOD_ROLES.has(t) || /\bhod\b/.test(t) || /head of (the )?(emergency )?department/.test(t) || /department (head|lead)/.test(t);
+};
 const roleKey = (r: unknown) => String(r || "").trim().toLowerCase().replace(/_/g, " ");
 const effectiveAdmin = (m: any) =>
   teamActive(m?.status) && (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true || (m.membershipVerified === true && isHodDesignation(m.role)));
@@ -969,6 +974,33 @@ router.get("/team-health", async (_req, res) => {
     }
     const duplicateHospitalTeams = [...groups.values()].filter(g => g.length > 1);
 
+    // ₹300 Team plan reconciliation (re-audit PAY-TEAM-03 / refunds): payments where charged seats and
+    // covered doctors differ, and refunded team payments. Read-only; refunds stay a manual decision.
+    const [reviewSnap, teamLedgerSnap] = await Promise.all([
+      db.collection("paymentIntents").where("needsReview", "==", true).limit(300).get(),
+      db.collection("creditLedger").where("kind", "==", "team_seat").limit(2000).get(),
+    ]);
+    const teamPaymentsToReview = reviewSnap.docs.map((d: any) => {
+      const x = d.data() || {};
+      const r = x.reconciliation || {};
+      return {
+        orderId: d.id, paymentId: x.razorpayPaymentId || "", planKey: x.planKey || "", teamId: x.teamId || "",
+        teamName: teams.get(String(x.teamId || ""))?.teamName || "", payerUid: x.uid || "", status: x.status || "",
+        amountPaise: x.amountPaise || 0, chargedSeats: r.chargedSeats ?? x.seats ?? null, coveredCount: r.coveredCount ?? null,
+        overpaidSeats: r.overpaidSeats ?? null, mismatchReason: x.mismatchReason || "",
+        leftBeforePayment: (r.leftBeforePayment || []).length, selfPayingCharged: (r.selfPayingCharged || []).length,
+        paidWhileTeamCovered: r.paidWhileTeamCovered === true, at: x.fulfilledAt || x.updatedAt || x.createdAt || "",
+      };
+    });
+    const refundedTeamPayments = teamLedgerSnap.docs
+      .map((d: any) => ({ id: d.id, ...(d.data() || {}) }))
+      .filter((x: any) => Number(x.refundedPaise || 0) > 0)
+      .map((x: any) => ({
+        paymentId: x.id, teamId: x.teamId || "", teamName: teams.get(String(x.teamId || ""))?.teamName || "",
+        source: x.source || "", amountPaise: x.amountPaise || 0, refundedPaise: x.refundedPaise || 0,
+        paidUntil: x.paidUntil || "", at: x.lastRefundAt || x.createdAt || "",
+      }));
+
     res.json({
       generatedAt: new Date().toISOString(),
       counts: {
@@ -977,9 +1009,11 @@ router.get("/team-health", async (_req, res) => {
         adminFlagConflicts: adminFlagConflicts.length, teamsWithoutAdmin: teamsWithoutAdmin.length,
         duplicateHospitalTeams: duplicateHospitalTeams.length, badInstitutionMirror: badInstitutionMirror.length,
         stalePending: stalePending.length,
+        teamPaymentsToReview: teamPaymentsToReview.length, refundedTeamPayments: refundedTeamPayments.length,
       },
       hodDowngraded, designationMismatch, adminFlagConflicts, teamsWithoutAdmin,
       duplicateHospitalTeams, badInstitutionMirror, stalePending,
+      teamPaymentsToReview, refundedTeamPayments,
     });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "Could not build the team health report." });

@@ -32,7 +32,10 @@ export default function RoleChangeSection({
   onRoleUpdated,
 }: RoleChangeSectionProps) {
   const profile = propProfile || currentProfile || ({} as UserProfile);
-  const currentRole = teamRoleLabel(profile.role) || "EM Resident";
+  // TEAM-02 (2 Dec 2026): "Current" is the team's approved designation (from the server); before it
+  // loads, the doctor's own professional designation — never the legacy "EM Resident" default.
+  const [teamRole, setTeamRole] = useState("");
+  const currentRole = teamRoleLabel(teamRole || profile.displayRole || profile.role) || "—";
 
   const [loading, setLoading] = useState(true);
   const [inTeam, setInTeam] = useState(false);
@@ -52,6 +55,7 @@ export default function RoleChangeSection({
     try {
       const r = await listRoleRequests();
       setInTeam(r.inTeam);
+      setTeamRole(r.myRole || "");
       setCanReview(r.canReview);
       setMine(r.mine);
       setToReview(r.toReview || []);

@@ -1226,6 +1226,8 @@ useEffect(() => {
    coveredByTeam: isVerifiedTeamUser && hospitalSubscription?.active === true,
     // ₹300 Team plan seat (server-written on team_members/{uid}); only while the membership is active and verified.
     teamPlanUntil: isVerifiedTeamUser ? selfMembership?.teamPlanUntil : undefined,
+    // The doctor's own ₹300 seat — kept even after leaving or changing team.
+    selfSeatUntil: (profile as any)?.selfSeatUntil,
   });
   // Free/Pro (26 Nov 2026): share access with every screen (ER Guide, Handover, ICU, Learn, Analytics).
   useEffect(() => { publishAccess(access); }, [access.state, access.isPro, access.daysLeft]);

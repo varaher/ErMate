@@ -42,6 +42,10 @@ export interface AccessInput {
    * (server-written; clients cannot write it). Gives Pro access, never AI credits.
    */
   teamPlanUntil?: unknown;
+  /**
+   * The doctor's own ₹300 seat (users/{uid}.selfSeatUntil, server-written). Kept when they leave or change team.
+   */
+  selfSeatUntil?: unknown;
   now?: number;
   /** Test hook / config override. */
   liveAt?: string;
@@ -82,7 +86,10 @@ export function computeAccess(input: AccessInput): AccessResult {
   }
 
   // 0. ₹300 Team plan seat — used when it runs later than any individual plan.
-  const teamEnd = parse(input.teamPlanUntil);
+  const teamEnd = Math.max(
+    Number.isFinite(parse(input.teamPlanUntil)) ? parse(input.teamPlanUntil) : -Infinity,
+    Number.isFinite(parse(input.selfSeatUntil)) ? parse(input.selfSeatUntil) : -Infinity,
+  );
   const indivEnd = isProTier(input.subscriptionTier) ? parse(input.tierExpiresAt) : NaN;
   const indivOpenEnded = isProTier(input.subscriptionTier) && !Number.isFinite(indivEnd);
   if (Number.isFinite(teamEnd) && !indivOpenEnded && !(Number.isFinite(indivEnd) && indivEnd >= teamEnd)) {

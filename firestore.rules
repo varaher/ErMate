@@ -119,6 +119,10 @@ service cloud.firestore {
       );
     }
 
+    // TEAM-03 (2 Dec 2026, decided): checkAdminMember / isHospitalAdminFor guard ONLY mortality audits
+    // (clinical governance), so they stay HOD-only on purpose — an appointed Consultant/Resident Team Admin
+    // must not read colleagues' mortality audits. Team management in rules (rota, shift timings, member
+    // shift edits) goes through checkRotaManagerMember below, which already accepts any Team Admin.
     function checkAdminMember(m, hospId) {
       return m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
@@ -441,6 +445,12 @@ service cloud.firestore {
         && (!('hospitalLabel' in incoming()) || (incoming().hospitalLabel is string && incoming().hospitalLabel.size() <= 100))
         && incoming().get('aiCredits', 100) == 100
         && incoming().get('streak', 1) == 1
+        // Plan, payment and team-authority fields are server-only (2 Dec 2026).
+        && !('tierExpiresAt' in incoming())
+        && !('hasPurchased' in incoming())
+        && !('selfSeatUntil' in incoming())
+        && !('isTeamAdmin' in incoming())
+        && !('teamRole' in incoming())
       && incoming().get('subscriptionTier', 'Free Standard')
      == 'Free Standard';
 
@@ -470,6 +480,15 @@ service cloud.firestore {
 
   && incoming().get('hospital', '')
        == existing().get('hospital', '')
+
+  // Plan, payment and team-authority fields are server-only (2 Dec 2026): only the payment
+  // webhook / trusted backend may change them. Before this, a doctor could extend their own
+  // Pro end date (tierExpiresAt) from the browser.
+  && incoming().get('tierExpiresAt', null) == existing().get('tierExpiresAt', null)
+  && incoming().get('hasPurchased', null) == existing().get('hasPurchased', null)
+  && incoming().get('selfSeatUntil', null) == existing().get('selfSeatUntil', null)
+  && incoming().get('isTeamAdmin', null) == existing().get('isTeamAdmin', null)
+  && incoming().get('teamRole', null) == existing().get('teamRole', null)
 )
         )
         && incoming().name is string && incoming().name.size() <= 100

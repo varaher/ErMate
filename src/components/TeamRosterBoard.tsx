@@ -230,6 +230,9 @@ export default function TeamRosterBoard({
   // A network or server error must never look like "no team" (that invited a duplicate team).
   const [selfCheck, setSelfCheck] = useState<"checking" | "none" | "pending" | "active" | "error">("checking");
   const [selfCheckRun, setSelfCheckRun] = useState(0);
+  const [pendingTeamName, setPendingTeamName] = useState("");
+  const [pendingCancelBusy, setPendingCancelBusy] = useState(false);
+  const [pendingCancelError, setPendingCancelError] = useState("");
   useEffect(() => {
     if (isCanonicalTeamMember) { setSelfCheck("active"); return; }
     const u = auth.currentUser;
@@ -241,7 +244,11 @@ export default function TeamRosterBoard({
         if (cancelled) return;
         if (!snap.exists()) { setSelfCheck("none"); return; }
         const st = String(snap.data()?.status || "");
-        if (isPendingApprovalStatus(st)) setSelfCheck("pending");
+        if (isPendingApprovalStatus(st)) {
+          const d = snap.data() || {};
+          setPendingTeamName(String(d.teamName || d.hospitalName || d.hospital || ""));
+          setSelfCheck("pending");
+        }
         else if (isActiveMembershipStatus(st) && snap.data()?.membershipVerified === true) setSelfCheck("active");
         else setSelfCheck("none");
       })
@@ -762,6 +769,47 @@ export default function TeamRosterBoard({
               Try again
             </button>
           )}
+        </div>
+      </div>
+    );
+  }
+
+  // TEAM-10 (re-audit): a doctor whose join request is waiting must not be offered Create / Join.
+  if (!isCanonicalTeamMember && selfCheck === "pending") {
+    const cancelRequest = async () => {
+      if (pendingCancelBusy) return;
+      setPendingCancelBusy(true);
+      setPendingCancelError("");
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (!token) throw new Error("Please sign in again.");
+        const res = await fetch("/api/team/cancel-request", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || "Could not cancel the request.");
+        setSelfCheckRun((n) => n + 1);
+      } catch (e: any) {
+        setPendingCancelError(e?.message || "Could not cancel the request.");
+      } finally {
+        setPendingCancelBusy(false);
+      }
+    };
+    return (
+      <div id="team-roster-board" className="max-w-4xl mx-auto text-left animate-fade-in">
+        <div data-testid="team-request-pending" className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/50 rounded-2xl p-5 space-y-3">
+          <p className="text-sm font-bold text-slate-900 dark:text-white">Request sent — waiting for approval</p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            {pendingTeamName ? `Your request to join ${pendingTeamName} is waiting for the Team Admin.` : "Your join request is waiting for the Team Admin."}
+            {" "}You can keep using ErMate on your own meanwhile.
+          </p>
+          <div className="flex gap-3">
+            <button type="button" onClick={() => setSelfCheckRun((n) => n + 1)} className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs rounded-xl">
+              Check again
+            </button>
+            <button type="button" disabled={pendingCancelBusy} onClick={() => void cancelRequest()} className="px-3.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-bold text-xs rounded-xl disabled:opacity-50">
+              {pendingCancelBusy ? "Cancelling…" : "Cancel request"}
+            </button>
+          </div>
+          {pendingCancelError && <p className="text-xs text-rose-600">{pendingCancelError}</p>}
         </div>
       </div>
     );

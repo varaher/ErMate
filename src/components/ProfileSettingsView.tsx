@@ -528,11 +528,11 @@ export default function ProfileSettingsView({
     );
     const isResident = !isHOD && !isConsultant;
 
-    const displayedRoleLabel = isHOD
-      ? (profile.role && profile.role.toLowerCase().includes("hod") ? profile.role : "HOD / Department Lead")
-      : isConsultant
-        ? (profile.role && profile.role.toLowerCase().includes("consultant") ? profile.role : "Senior Consultant")
-        : (profile.role || "ER Resident");
+    // TEAM-02 (2 Dec 2026): in a team, show the team's approved designation; otherwise the doctor's own
+    // professional designation (displayRole). Never the legacy users.role "EM Resident" default.
+    const displayedRoleLabel = isMembershipActive && myMembership?.role
+      ? String(myMembership.role)
+      : (profile.displayRole || profile.role || "Emergency Physician");
 
     return (
       <div className="space-y-6 pb-24 animate-fade-in">
@@ -1088,7 +1088,10 @@ export default function ProfileSettingsView({
                 m.role?.toLowerCase().includes("head") || 
                 m.role?.toLowerCase().includes("lead")
               );
-              const isSelfHOD = profile.role?.toLowerCase().includes("hod") || profile.role?.toLowerCase().includes("owner") || profile.role?.toLowerCase().includes("head");
+              // TEAM-02: own designation from the team membership first, then the professional profile.
+              const selfMember = teamMembers.find(m => (m.email || "").toLowerCase().trim() === (profile.email || "").toLowerCase().trim());
+              const selfRoleStr = String(selfMember?.role || profile.displayRole || profile.role || "").toLowerCase();
+              const isSelfHOD = selfRoleStr.includes("hod") || selfRoleStr.includes("owner") || selfRoleStr.includes("head");
               const hodDisplayName = departmentHOD ? departmentHOD.name : (isSelfHOD ? profile.name : (profile.hospital ? `Dr. ${profile.hospital.split(' ')[0]} HOD` : "Department Head"));
               const hodEmail = departmentHOD ? departmentHOD.email : (isSelfHOD ? profile.email : "hod@" + (profile.hospital ? profile.hospital.toLowerCase().replace(/[^a-z]/g, '') : "ermate") + ".in");
 
@@ -2340,7 +2343,7 @@ export default function ProfileSettingsView({
             </label>
             <input
               type="text"
-              value={profile.role || "Emergency Physician"}
+              value={profile.displayRole || profile.role || "Emergency Physician"}
               disabled
               className="w-full bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl px-4 py-2.5 text-xs font-bold text-slate-500 cursor-not-allowed"
             />
@@ -2446,7 +2449,10 @@ export default function ProfileSettingsView({
             <MoreView
               profile={profile}
               normalizedRole={(() => {
-                const roleStr = (profile.role || "").toLowerCase();
+                // TEAM-02: team designation for active verified members, else the professional designation.
+                const selfMember = teamMembers.find(m => (m.email || "").toLowerCase().trim() === (profile.email || "").toLowerCase().trim());
+                const selfActive = !!selfMember && isActiveMembershipStatus(selfMember.status) && selfMember.membershipVerified === true;
+                const roleStr = String((selfActive ? selfMember!.role : "") || profile.displayRole || profile.role || "").toLowerCase();
                 const emailStr = (profile.email || "").toLowerCase();
                 const isHOD = roleStr.includes("hod") || roleStr.includes("owner") || roleStr.includes("head") || emailStr === "varahgrp@gmail.com";
                 const isConsultant = !isHOD && roleStr.includes("consultant");

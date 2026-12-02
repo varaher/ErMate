@@ -26,6 +26,9 @@ type View = {
   mySource?: string;
   canSelfPay?: boolean;
   selfPayReason?: string;
+  /** PAY-TEAM-05: a checkout this doctor opened that is not finished (from the server, so it survives reload/devices). */
+  myOpenOrder?: { orderId: string; mode: "team" | "self"; amountPaise: number; startedAt: string } | null;
+  blockedBy?: string;
 };
 
 const rupees = (paise?: number) => `₹${((paise || 0) / 100).toLocaleString("en-IN")}`;
@@ -78,8 +81,16 @@ export default function TeamPlanCard() {
   const load = useCallback(async () => {
     setLoadError("");
     try {
-      const v = await call("/api/payments/team-plan");
-      if (alive.current) setView(v);
+      const v: View = await call("/api/payments/team-plan");
+      if (!alive.current) return;
+      setView(v);
+      // PAY-TEAM-05: an unfinished checkout from before a reload / on another device.
+      if (v.myOpenOrder?.orderId) {
+        setPendingOrder((cur) => cur || v.myOpenOrder!.orderId);
+        setMessage((cur) => cur || `A payment of ${rupees(v.myOpenOrder!.amountPaise)} you started is not confirmed yet. Tap Check payment. If you did not finish paying, you can complete it with Pay again.`);
+      } else {
+        setPendingOrder("");
+      }
     } catch (e: any) {
       if (alive.current) setLoadError(e.message || "Could not load the team plan.");
     }
@@ -116,7 +127,9 @@ export default function TeamPlanCard() {
   };
 
   const pay = async (mode: "team" | "self") => {
-    if (busy || pendingOrder) return;
+    if (busy) return;
+    // An open checkout of mine: reopen the SAME order (the server returns it), never a second one.
+    if (pendingOrder && view?.myOpenOrder?.mode !== mode) return;
     setBusy(mode); setError(""); setMessage("");
     try {
       await loadCheckout();
@@ -124,7 +137,8 @@ export default function TeamPlanCard() {
       if (!order.orderId || !order.keyId || order.currency !== "INR" || !Number.isInteger(order.amount) || order.amount <= 0) {
         throw new Error("Invalid checkout response. Please contact support.");
       }
-      const expected = mode === "team" ? view?.amountPaise : view?.pricePerSeatPaise;
+      const expected = view?.myOpenOrder?.mode === mode ? view.myOpenOrder.amountPaise
+        : mode === "team" ? view?.amountPaise : view?.pricePerSeatPaise;
       if (order.amount !== expected) {
         setBusy("");
         await load();
@@ -201,11 +215,11 @@ export default function TeamPlanCard() {
           )}
           <button
             type="button"
-            disabled={!view.canAdminPay || !view.paymentsEnabled || !!busy || !!pendingOrder}
+            disabled={!view.paymentsEnabled || !!busy || !(view.canAdminPay || view.myOpenOrder?.mode === "team")}
             onClick={() => void pay("team")}
             className={`${btn} bg-indigo-600 hover:bg-indigo-500 text-white`}
           >
-            {busy === "team" ? "Opening payment…" : `Pay ${rupees(view.amountPaise)} for ${view.billableCount || 0} member${view.billableCount === 1 ? "" : "s"}`}
+            {busy === "team" ? "Opening payment…" : view.myOpenOrder?.mode === "team" ? `Pay again — finish ${rupees(view.myOpenOrder.amountPaise)}` : `Pay ${rupees(view.amountPaise)} for ${view.billableCount || 0} member${view.billableCount === 1 ? "" : "s"}`}
           </button>
           {view.adminPayReason && <p className="text-[11px] text-slate-500 dark:text-slate-400">{view.adminPayReason}</p>}
           {!!view.members?.length && (
@@ -228,15 +242,15 @@ export default function TeamPlanCard() {
         </div>
       )}
 
-      {(view.canSelfPay || !view.isAdmin) && (
+      {(view.canSelfPay || !view.isAdmin || view.myOpenOrder?.mode === "self") && (
         <div className="space-y-2">
           <button
             type="button"
-            disabled={!view.canSelfPay || !view.paymentsEnabled || !!busy || !!pendingOrder}
+            disabled={!view.paymentsEnabled || !!busy || !(view.canSelfPay || view.myOpenOrder?.mode === "self")}
             onClick={() => void pay("self")}
             className={`${btn} border border-indigo-200 dark:border-indigo-900 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40`}
           >
-            {busy === "self" ? "Opening payment…" : `Pay ${rupees(view.pricePerSeatPaise)} for myself (30 days)`}
+            {busy === "self" ? "Opening payment…" : view.myOpenOrder?.mode === "self" ? `Pay again — finish ${rupees(view.pricePerSeatPaise)}` : `Pay ${rupees(view.pricePerSeatPaise)} for myself (30 days)`}
           </button>
           {!view.canSelfPay && view.selfPayReason && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400">{view.selfPayReason}</p>
@@ -244,6 +258,7 @@ export default function TeamPlanCard() {
         </div>
       )}
 
+      {view.blockedBy && <p className="text-[11px] text-amber-600">{view.blockedBy}</p>}
       {!view.paymentsEnabled && <p className="text-[11px] text-amber-600">Payments are not switched on yet.</p>}
       {message && <p className="text-xs text-emerald-700 dark:text-emerald-400">{message}</p>}
       {error && <p className="text-xs text-rose-600">{error}</p>}

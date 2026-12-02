@@ -216,6 +216,8 @@ export async function getMyTeam(): Promise<{
   myRole?: string;
   verificationStatus?: string;
   pendingRequest?: any;
+  loadError?: boolean;
+  status?: number;
 }> {
   const user = auth.currentUser;
   if (!user) return { hasTeam: false };
@@ -224,10 +226,12 @@ export async function getMyTeam(): Promise<{
     const res = await fetch("/api/team/my-team", {
       headers: { Authorization: `Bearer ${idToken}` }
     });
-    if (!res.ok) return { hasTeam: false };
+    // TEAM-10 (2 Dec 2026): a server or network error is NOT "no team". Callers get loadError: true
+    // and must show a retry, never the Create Team option.
+    if (!res.ok) return { hasTeam: false, loadError: true, status: res.status };
     return await res.json();
   } catch (e) {
-    return { hasTeam: false };
+    return { hasTeam: false, loadError: true };
   }
 }
 
@@ -615,7 +619,7 @@ export interface RoleChangeRequest {
   teamId?: string;
 }
 
-export function listRoleRequests(): Promise<{ mine: RoleChangeRequest | null; toReview: RoleChangeRequest[]; canReview: boolean; inTeam: boolean }> {
+export function listRoleRequests(): Promise<{ mine: RoleChangeRequest | null; toReview: RoleChangeRequest[]; canReview: boolean; inTeam: boolean; myRole?: string }> {
   return teamApi("role-requests");
 }
 export function createRoleRequest(requestedRole: string, reason: string): Promise<{ success: boolean; id: string }> {

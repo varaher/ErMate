@@ -1163,6 +1163,13 @@ export function TeamHealthPage() {
           {list("Member says hospital verified, team does not", "Member record carries a verified badge the team record does not have.", data.badInstitutionMirror, person.slice(0, 2))}
           {list("Other designation differences", "Profile and team designation differ (often fine — the team's is the approved one).", data.designationMismatch, person)}
           {list("Join requests waiting over 30 days", "Old pending requests.", data.stalePending, [...person.slice(0, 2), ["Requested", r => day(r.requestedAt)]])}
+          {list("Team plan payments to review", "Charged seats and covered doctors differ (a doctor left or started paying for themselves during checkout), or the payment did not match. Nothing was refunded automatically — decide each one.", data.teamPaymentsToReview || [],
+            [["Team", r => r.teamName || r.teamId], ["Paid", r => `${inr((r.amountPaise || 0) / 100)} · ${r.planKey === "team_seat_self_monthly" ? "own seat" : "team"}`],
+             ["Seats", r => r.mismatchReason ? `Not applied: ${r.mismatchReason}` : `charged ${r.chargedSeats ?? "—"} · covered ${r.coveredCount ?? "—"} · extra ${r.overpaidSeats ?? 0}`],
+             ["Why", r => [r.leftBeforePayment ? `${r.leftBeforePayment} left before payment` : "", r.selfPayingCharged ? `${r.selfPayingCharged} paying own seat` : "", r.paidWhileTeamCovered ? "paid while team covered" : ""].filter(Boolean).join(" · ") || "—"],
+             ["Payment", r => <>{r.paymentId || r.orderId}<div style={{ color: "var(--adm-muted)", fontSize: 11 }}>{dateTime(r.at)}</div></>]])}
+          {list("Refunded team plan payments", "A refund does not remove team cover automatically. Check whether the cover should end early.", data.refundedTeamPayments || [],
+            [["Team", r => r.teamName || r.teamId], ["Paid", r => inr((r.amountPaise || 0) / 100)], ["Refunded", r => inr((r.refundedPaise || 0) / 100)], ["Cover until", r => day(r.paidUntil)], ["Payment", r => r.paymentId]])}
           <p style={{ color: "var(--adm-muted)", fontSize: 11 }}>Checked {c.members} memberships across {c.teams} teams · {dateTime(data.generatedAt)}</p>
         </>
       )}

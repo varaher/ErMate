@@ -1,6 +1,7 @@
 import { Router } from "express";
+import { FieldValue } from "firebase-admin/firestore";
 import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChecks.ts";
-import { findExistingHospitalTeam, identityFromUser, hospitalKey, hospitalLockKeys } from "../services/hospitalTeamMatch.ts";
+import { findExistingHospitalTeam, identityFromUser, hospitalKey, hospitalLockDocIds, conflictingLockEntries } from "../services/hospitalTeamMatch.ts";
 import { randomBytes, createHash } from "crypto";
 import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/firebase-admin.ts";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
@@ -1299,8 +1300,18 @@ router.post("/approve-member", async (req: AuthRequest, res) => {
             : [];
       }
 
-      const approvedRole = req.body.role ? String(req.body.role).trim() : (latestTarget.role || "Resident");
-      const isAppointedAdmin = req.body.isTeamAdmin === true || req.body.teamRole === "admin";
+      // TEAM-13 (2 Dec 2026): validate the approved designation and never fall back to Resident.
+      // HOD means Team Admin, so an approved HOD gets consistent admin flags.
+      const approvedRole = String(req.body.role || latestTarget.role || "").trim().slice(0, 100);
+      if (!approvedRole) {
+        throw new Error("Choose a designation before approving.");
+      }
+      const requestedRole = String(latestTarget.role || "").trim();
+      if (!INVITE_ALLOWED_ROLES.has(approvedRole.toLowerCase()) && approvedRole !== requestedRole) {
+        throw new Error(`"${approvedRole}" is not a designation ErMate supports. Choose one from the list.`);
+      }
+      const isAppointedAdmin =
+        req.body.isTeamAdmin === true || req.body.teamRole === "admin" || isExactHospitalAdminRole(approvedRole);
 
       // Check if the team is institutionally verified
       let isInstVerified = false;
@@ -1913,7 +1924,8 @@ router.get("/role-requests", async (req: AuthRequest, res) => {
         .filter(r => r.status === "pending" && r.requestedBy !== uid)
         .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
     }
-    return res.json({ success: true, mine, toReview, canReview, inTeam: !!me });
+    // TEAM-02: the approved team designation, so the role-change card shows the right "Current".
+    return res.json({ success: true, mine, toReview, canReview, inTeam: !!me, myRole: me ? String(me.role || "") : "" });
   } catch (error: any) {
     console.error("[Team] role-requests list failed:", error?.message || error);
     return res.status(500).json({ error: "Could not load role requests." });
@@ -2700,7 +2712,8 @@ router.get("/my-team", async (req: AuthRequest, res) => {
         status: data.status || "active",
         isTeamAdmin: isTeamAdmin(data),
         teamRole: isTeamAdmin(data) ? "admin" : "member",
-        verificationStatus: data.verificationStatus || (data.membershipVerified ? "verified" : "unverified"),
+        // TEAM-11: member rows carry the team's institutional status, never membershipVerified.
+        verificationStatus: teamData.verificationStatus || "unverified",
         shift: data.shift || "Active",
         joinedAt: data.joinedAt || data.createdAt
       };
@@ -2729,8 +2742,8 @@ router.get("/my-team", async (req: AuthRequest, res) => {
       members,
       pendingRequests: callerIsAdmin ? pendingRequests : [],
       isTeamAdmin: callerIsAdmin,
-      myRole: member.role || "Resident",
-      verificationStatus: teamData.verificationStatus || (member.membershipVerified ? "verified" : "unverified")
+      myRole: member.role || "",
+      verificationStatus: teamData.verificationStatus || "unverified"
     });
   } catch (error: any) {
     console.error("Error loading my team:", error);
@@ -3104,22 +3117,32 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
     }
 
     // TEAM-05: reserve the hospital inside the same transaction that creates the team.
-    const lockRefs = isPlatformAdminReq(req)
-      ? []
-      : hospitalLockKeys(myHospital).map((k) => db.collection("hospital_team_locks").doc(k));
+    // Platform admins may create a team for any hospital (support/migration), so they skip the lock;
+    // their team is still recorded in the lock docs so doctors cannot create a second one later.
+    const platformAdminCreate = isPlatformAdminReq(req);
+    const lockRefs = hospitalLockDocIds(myHospital).map((k) => db.collection("hospital_team_locks").doc(k));
+    const lockEntry = {
+      nameKey: myHospital.nameKey || "",
+      district: myHospital.district ? String(myHospital.district) : "",
+      directoryId: myHospital.directoryId ? String(myHospital.directoryId) : "",
+      hospitalName: rawHospitalName,
+      createdByUid: uid,
+      createdAt: nowIso(),
+    };
 
     await db.runTransaction(async (tx) => {
+      const deadTeamIds = new Set<string>();
       for (const lockRef of lockRefs) {
         const lockSnap = await tx.get(lockRef);
         if (!lockSnap.exists) continue;
-        const lockedTeamId = String(lockSnap.data()?.teamId || "");
-        if (!lockedTeamId) continue;
-        const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", lockedTeamId));
-        const live = holders.docs.some((d: any) => isActiveStatus(d.data()?.status));
-        if (live) {
+        for (const entry of conflictingLockEntries(myHospital, lockSnap.data())) {
+          const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", entry.teamId));
+          const live = holders.docs.some((d: any) => isActiveStatus(d.data()?.status));
+          if (!live) { deadTeamIds.add(entry.teamId); continue; }
+          if (platformAdminCreate) continue;
           const err: any = new Error(`${rawHospitalName} already has a team. Request to join it instead.`);
           err.code = "HOSPITAL_TEAM_EXISTS";
-          err.teamId = lockedTeamId;
+          err.teamId = entry.teamId;
           throw err;
         }
       }
@@ -3213,9 +3236,11 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
         updatedByEmail: userEmail
       }, { merge: true });
 
-      // 4b. TEAM-05: hospital reservation (overwrites a lock whose team has no active members).
+      // 4b. TEAM-05: hospital reservation — add this team, drop reserved teams that have no active members.
       for (const lockRef of lockRefs) {
-        tx.set(lockRef, { teamId: uniqueTeamId, hospitalName: rawHospitalName, createdByUid: uid, createdAt: now });
+        const teamsPatch: any = { [uniqueTeamId]: lockEntry };
+        deadTeamIds.forEach((id) => { teamsPatch[id] = FieldValue.delete(); });
+        tx.set(lockRef, { teams: teamsPatch, updatedAt: now }, { merge: true });
       }
 
       // 5. Audit log
