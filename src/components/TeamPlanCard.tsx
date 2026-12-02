@@ -151,6 +151,9 @@ export default function TeamPlanCard() {
         description: mode === "team" ? `Team plan · ${order.seats} member${order.seats === 1 ? "" : "s"} · 30 days` : "Team seat for myself · 30 days",
         prefill: { email: auth.currentUser?.email || "" },
         theme: { color: "#4f46e5" },
+        // PAY-TEAM-07: the checkout closes after 15 minutes (shorter than the server's 20-minute hold),
+        // so an old payment window cannot be paid long after the app moved on.
+        timeout: 900,
         handler: () => { setBusy(""); void confirm(order.orderId); },
         modal: { ondismiss: () => setBusy("") },
       });

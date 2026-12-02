@@ -2452,8 +2452,12 @@ export default function ProfileSettingsView({
                 // TEAM-02: team designation for active verified members, else the professional designation.
                 const selfMember = teamMembers.find(m => (m.email || "").toLowerCase().trim() === (profile.email || "").toLowerCase().trim());
                 const selfActive = !!selfMember && isActiveMembershipStatus(selfMember.status) && selfMember.membershipVerified === true;
-                const roleStr = String((selfActive ? selfMember!.role : "") || profile.displayRole || profile.role || "").toLowerCase();
+                // TEAM-15 (re-audit): only an APPROVED team designation decides team navigation. A doctor
+                // outside a team is "independent" whatever they call themselves (an independent HOD
+                // gets no HOD menus).
                 const emailStr = (profile.email || "").toLowerCase();
+                if (!selfActive && emailStr !== "varahgrp@gmail.com") return "independent";
+                const roleStr = String((selfActive ? selfMember!.role : "") || "").toLowerCase();
                 const isHOD = roleStr.includes("hod") || roleStr.includes("owner") || roleStr.includes("head") || emailStr === "varahgrp@gmail.com";
                 const isConsultant = !isHOD && roleStr.includes("consultant");
                 return isHOD ? "hod" : isConsultant ? "consultant" : roleStr.includes("resident") ? "resident" : "independent";

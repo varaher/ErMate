@@ -898,8 +898,12 @@ const isHodDesignation = (r: unknown) => {
   return TEAM_HEALTH_HOD_ROLES.has(t) || /\bhod\b/.test(t) || /head of (the )?(emergency )?department/.test(t) || /department (head|lead)/.test(t);
 };
 const roleKey = (r: unknown) => String(r || "").trim().toLowerCase().replace(/_/g, " ");
+// TEAM-14 (re-audit): effective admin = EXACTLY the backend rule (isTeamAdmin() in team.routes.ts):
+// explicit flags, or a verified member whose role is one of the exact HOD labels. The broad HOD
+// matching above is for spotting designation differences only, never for deciding who is admin.
 const effectiveAdmin = (m: any) =>
-  teamActive(m?.status) && (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true || (m.membershipVerified === true && isHodDesignation(m.role)));
+  teamActive(m?.status) && (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true ||
+    (m.membershipVerified === true && TEAM_HEALTH_HOD_ROLES.has(String(m.role || "").trim().toLowerCase())));
 const nameKeyOf = (t: string) => String(t || "").toLowerCase().replace(/[.'’`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 
 router.get("/team-health", async (_req, res) => {
@@ -989,6 +993,7 @@ router.get("/team-health", async (_req, res) => {
         amountPaise: x.amountPaise || 0, chargedSeats: r.chargedSeats ?? x.seats ?? null, coveredCount: r.coveredCount ?? null,
         overpaidSeats: r.overpaidSeats ?? null, mismatchReason: x.mismatchReason || "",
         leftBeforePayment: (r.leftBeforePayment || []).length, selfPayingCharged: (r.selfPayingCharged || []).length,
+        samePeriodPaid: (r.samePeriodPaidOrders || []).length, paidAfterAbandoned: r.paidAfterAbandoned === true,
         paidWhileTeamCovered: r.paidWhileTeamCovered === true, at: x.fulfilledAt || x.updatedAt || x.createdAt || "",
       };
     });

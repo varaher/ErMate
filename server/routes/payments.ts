@@ -252,7 +252,10 @@ router.get("/team-plan", requireAuth, async (req: AuthRequest, res: Response) =>
   const uid = req.user?.uid;
   if (!uid) return res.status(401).json({ error: "Unauthorized" });
   try {
-    const view = await getTeamPlanView(db, uid);
+    // PAY-TEAM-07: the view also releases checkouts Razorpay confirms can no longer be paid.
+    let rz: any = null;
+    try { rz = RAZORPAY_ENABLED ? getRazorpayClient() : null; } catch { rz = null; }
+    const view = await getTeamPlanView(db, uid, Date.now(), rz);
     return res.json({ ...view, paymentsEnabled: RAZORPAY_ENABLED });
   } catch (err: any) {
     console.error("Team plan view failed:", err?.message || err);

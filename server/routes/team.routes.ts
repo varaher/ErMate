@@ -159,6 +159,20 @@ async function assertAnotherAdminInTx(tx: any, teamId: string, excludeUid: strin
   }
 }
 
+/**
+ * PAY-TEAM-10 (2 Dec 2026): a doctor's OWN ₹300 seat must survive leaving / removal. Seats bought before
+ * users.selfSeatUntil existed live only on team_members (teamPlanSource "self"). Returns the users patch
+ * that keeps the later of the two dates (idempotent), or null. Call with data read in the same transaction.
+ */
+function keepOwnSeatPatch(member: any, user: any): { selfSeatUntil: string } | null {
+  if (member?.teamPlanSource !== "self") return null;
+  const seat = Date.parse(String(member?.teamPlanUntil || ""));
+  if (!Number.isFinite(seat) || seat <= Date.now()) return null;
+  const onUser = Date.parse(String(user?.selfSeatUntil || ""));
+  if (Number.isFinite(onUser) && onUser >= seat) return null;
+  return { selfSeatUntil: new Date(seat).toISOString() };
+}
+
 function isPlatformAdminReq(req: AuthRequest): boolean {
   const email = (req.user?.email || "").trim().toLowerCase();
   return email === PLATFORM_ADMIN_EMAIL;
@@ -2223,6 +2237,10 @@ router.post("/remove-member", async (req: AuthRequest, res) => {
         }
       }
 
+      // PAY-TEAM-10: keep the doctor's own paid seat (read before any write).
+      const removedUserSnap = await tx.get(userRef);
+      const removedSeatPatch = keepOwnSeatPatch(target, removedUserSnap.exists ? removedUserSnap.data() : null);
+
       tx.update(targetRef, {
         status: "inactive",
         removedAt: nowIso(),
@@ -2246,6 +2264,7 @@ router.post("/remove-member", async (req: AuthRequest, res) => {
           teamRole: "",
           isRotaManager: false,
           rotaManager: false,
+          ...(removedSeatPatch || {}),
           updatedAt: nowIso()
         },
         { merge: true }
@@ -2383,6 +2402,9 @@ const memSnap = await tx.get(memRef);
       }
 
       const userRef = db.collection("users").doc(uid);
+      // PAY-TEAM-10: keep the doctor's own paid seat (read before any write).
+      const leavingUserSnap = await tx.get(userRef);
+      const leavingSeatPatch = keepOwnSeatPatch(me, leavingUserSnap.exists ? leavingUserSnap.data() : null);
 tx.update(memRef, {
   status: "inactive",
   leftAt: nowIso(),
@@ -2400,6 +2422,7 @@ tx.update(memRef, {
     teamRole: "",
     isRotaManager: false,
     rotaManager: false,
+    ...(leavingSeatPatch || {}),
     updatedAt: nowIso()
   },
   { merge: true }
