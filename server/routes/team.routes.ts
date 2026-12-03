@@ -6,6 +6,7 @@ import { randomBytes, createHash } from "crypto";
 import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/firebase-admin.ts";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { normalizeShift, ROTA_MAX_SHIFTS_PER_PUBLISH } from "../../src/lib/rotasync.ts";
+import { planRotaPublish } from "../services/rotaPublish.ts";
 
 export function hashInviteToken(token: string): string {
   return createHash("sha256").update(token.trim()).digest("hex");
@@ -3379,69 +3380,116 @@ router.post("/rota/publish", async (req: AuthRequest, res) => {
  
     // Only real, active members of THIS team can receive a shift. An AI-parsed email is never trusted on its own.
     const membersSnap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
-    const roster = new Set<string>();
+    const roster = new Map<string, string>(); // email -> uid
     membersSnap.docs.forEach((d) => {
       const m = d.data();
       if (["active", "active (joined)"].includes(String(m.status || "").trim().toLowerCase()) && m.email) {
-        roster.add(String(m.email).trim().toLowerCase());
+        roster.set(String(m.email).trim().toLowerCase(), d.id);
       }
     });
- 
-    const publishedAt = nowIso();
-    const teamName = String(caller.teamName || caller.hospitalName || caller.hospital || "Your team").slice(0, 120);
-    const batch = db.batch();
-    let saved = 0;
+
+    const valid: any[] = [];
     let skipped = 0;
-    const notified = new Set<string>();
     for (const raw of incoming) {
       const shift = normalizeShift(raw);
-      if (!shift || !roster.has(shift.doctorEmail)) {
-        skipped++;
-        continue;
-      }
-      // Same team, doctor and start time always maps to the same document: syncing again updates, never duplicates.
-      const id = createHash("sha256").update(`${teamId}|${shift.doctorEmail}|${shift.startIso}`).digest("hex").slice(0, 40);
-      batch.set(db.collection("rota_shifts").doc(id), {
-        id,
+      if (!shift || !roster.has(shift.doctorEmail)) { skipped++; continue; }
+      valid.push(shift);
+    }
+    if (valid.length === 0) {
+      return res.status(400).json({ error: "None of these shifts belong to doctors in your team.", skipped });
+    }
+
+    // ROTA-03: replace the duties on the dates this rota covers (default) — changed and removed duties are
+    // cancelled so their reminders stop. replace:false only adds/updates (nothing is cancelled).
+    const replace = req.body?.replace !== false;
+    const dryRun = req.body?.dryRun === true;
+    const existingSnap = await db.collection("rota_shifts").where("teamId", "==", teamId).get();
+    const existing = existingSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+    const plan = planRotaPublish(teamId, valid, existing, replace);
+
+    if (dryRun) {
+      return res.json({ success: true, dryRun: true, range: plan.range, counts: plan.counts, skipped, doctors: new Set(valid.map((v) => v.doctorEmail)).size });
+    }
+
+    const publishedAt = nowIso();
+    const teamName = String(caller.teamName || caller.hospitalName || caller.hospital || "Your team").slice(0, 120);
+    const ops: Array<(b: any) => void> = [];
+    for (const u of plan.upserts) {
+      if (!u.isNew && !u.isChanged) continue; // unchanged: nothing to write, no "rota updated" notice
+      const ref = db.collection("rota_shifts").doc(u.id);
+      ops.push((b) => b.set(ref, {
+        id: u.id,
         teamId,
         teamName,
-        doctorEmail: shift.doctorEmail,
-        shiftType: shift.shiftType,
-        startIso: shift.startIso,
-        endIso: shift.endIso,
+        doctorEmail: u.shift.doctorEmail,
+        doctorUid: roster.get(u.shift.doctorEmail) || "",
+        shiftType: u.shift.shiftType,
+        startIso: u.shift.startIso,
+        endIso: u.shift.endIso,
+        status: "active",
         publishedBy: uid,
         publishedAt,
-      });
-      notified.add(shift.doctorEmail);
-      saved++;
+      }));
     }
-    if (saved > 0) await batch.commit();
- 
+    for (const c of plan.cancels) {
+      const ref = db.collection("rota_shifts").doc(c.id);
+      ops.push((b) => b.set(ref, {
+        status: "cancelled",
+        cancelledAt: publishedAt,
+        cancelledBy: uid,
+        cancelReason: c.moved ? "moved" : "removed_from_rota",
+        publishedAt, // so the doctor's ErMate sees a change and tells them
+      }, { merge: true }));
+    }
+    for (let k = 0; k < ops.length; k += 400) {
+      const batch = db.batch();
+      ops.slice(k, k + 400).forEach((op) => op(batch));
+      await batch.commit();
+    }
+
     db.collection("teamAuditLog").doc().set({
       eventType: "ROTA_PUBLISHED",
       actorUid: uid,
       actorEmail: (req.user?.email || "").trim().toLowerCase(),
       teamId,
-      saved,
+      saved: plan.counts.new + plan.counts.changed + plan.counts.moved,
+      unchanged: plan.counts.unchanged,
+      cancelled: plan.counts.cancelled + plan.counts.moved,
+      range: plan.range,
+      replace,
       skipped,
       createdAt: publishedAt,
     }).catch(() => {});
- 
-    return res.json({ success: true, saved, skipped, doctors: notified.size });
+
+    return res.json({
+      success: true,
+      saved: plan.upserts.length,
+      skipped,
+      doctors: new Set(valid.map((v) => v.doctorEmail)).size,
+      counts: plan.counts,
+      range: plan.range,
+    });
   } catch (error: any) {
     console.error("Error publishing rota:", error);
     return res.status(500).json({ error: "Could not save the rota. Please try again." });
   }
 });
- 
+
 router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
   try {
+    const uid = req.user!.uid;
     const email = String(req.user?.email || "").trim().toLowerCase();
-    if (!email) return res.json({ shifts: [], latestPublishedAt: "" });
+    // ROTA-04 (3 Dec 2026): only duties of the team the doctor is in NOW (active, verified membership).
+    // A doctor who left a team no longer gets that team's reminders.
+    const meSnap = await db.collection("team_members").doc(uid).get();
+    const me = meSnap.exists ? meSnap.data() || {} : null;
+    const myTeamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+    if (!email || !myTeamId) return res.json({ shifts: [], latestPublishedAt: "" });
     const snap = await db.collection("rota_shifts").where("doctorEmail", "==", email).get();
     const cutoff = Date.now() - 60 * 60 * 1000; // keep shifts that ended in the last hour or are still to come
-    const shifts = snap.docs
-      .map((d) => d.data())
+    const mine = snap.docs.map((d) => d.data()).filter((s) => String(s.teamId || "") === myTeamId);
+    const shifts = mine
+      .filter((s) => s.status !== "cancelled")
       .filter((s) => Date.parse(String(s.endIso)) >= cutoff)
       .sort((a, b) => Date.parse(String(a.startIso)) - Date.parse(String(b.startIso)))
       .slice(0, 60)
@@ -3453,8 +3501,11 @@ router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
         teamName: String(s.teamName || ""),
         publishedAt: String(s.publishedAt || ""),
       }));
-    const latestPublishedAt = shifts.reduce((m, s) => (s.publishedAt > m ? s.publishedAt : m), "");
-    return res.json({ shifts, latestPublishedAt });
+    // A cancelled or moved upcoming duty also counts as a rota change (so the doctor is told).
+    const latestPublishedAt = mine
+      .filter((s) => Date.parse(String(s.endIso)) >= cutoff)
+      .reduce((m, s) => (String(s.publishedAt || "") > m ? String(s.publishedAt || "") : m), "");
+    return res.json({ shifts, latestPublishedAt, teamId: myTeamId });
   } catch (error: any) {
     console.error("Error loading my shifts:", error);
     return res.status(500).json({ error: "Could not load your shifts." });
