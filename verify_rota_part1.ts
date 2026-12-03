@@ -5,7 +5,7 @@
  * "my duties" store and the real shift-timing rules; source checks for the screen wiring.
  */
 import { readFileSync } from "fs";
-import { planRotaPublish, dutyId, istDateKey, checkReplaceRange, rotaRevision, runRotaPreview, runRotaPublish, ROTA_MAX_WRITES, type ExistingDuty, type PublishShift } from "./server/services/rotaPublish";
+import { planRotaPublish, dutyId, istDateKey, checkReplaceRange, rotaRevision, previewToken, runRotaPreview, runRotaPublish, ROTA_MAX_WRITES, type ExistingDuty, type PublishShift } from "./server/services/rotaPublish";
 import { refreshMyShiftsWith, getMyShiftsState, resetMyShifts, subscribeMyShifts } from "./src/lib/myShiftsStore";
 import { normalizeShiftSlot, validateShiftSlots, toStoredSlot } from "./src/components/ShiftTimingsEditor";
 
@@ -134,6 +134,7 @@ t("ErMate rota saved BEFORE Google Calendar", modal.indexOf("publishRota(rowsToS
   t("ROTA-10: Send only with a valid preview for the exact rows", /preview\.key !== previewKey\) return/.test(send) && /disabled=\{!canSend\}/.test(modal));
   t("ROTA-15: send carries the preview revision", /expectedRevision: preview\.revision/.test(send));
   t("ROTA-15: 'rota changed' sends the admin back to a fresh check", /ROTA_CHANGED/.test(send) && /setPreviewNonce/.test(send));
+  t("ROTA-18: Calendar loop uses only server-confirmed new/changed duties", /pub\.assignments\.filter\(a => a\.change !== "unchanged"\)/.test(modal) && !/for \(const row of rowsToSync\)/.test(modal));
 }
 t("ROTA-11: replace is OFF by default", /useState\(false\);\s*const \[rangeFrom/.test(modal));
 t("ROTA-11: replace needs both dates and lists every duty to cancel", /rota-replace-range/.test(modal) && /rota-cancel-list/.test(modal) && /Yes, cancel these duties/.test(modal));
@@ -273,8 +274,63 @@ async function behaviour() {
     const db = makeDb(s0);
     const range = { from: "2026-12-04", to: "2026-12-24" };
     const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)], replace: true, range }, deps);
-    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], replace: true, range, expectedRevision: pv.body.revision }, deps);
+    t("ROTA-15: preview already refuses more than 450 changes", pv.status === 400 && /Too many changes/.test(pv.body.error));
+    // a valid token for this exact send (as if previewed elsewhere) still cannot get past the limit
+    const existing = Object.entries(db.store).filter(([k]) => k.startsWith("rota_shifts/")).map(([k, v]: any) => ({ id: k.split("/")[1], ...v }));
+    const token = previewToken(existing, [A10], range);
+    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], replace: true, range, expectedRevision: token }, deps);
     t("ROTA-15: more than 450 changes in one send → refused, nothing written", r.status === 400 && /Too many changes/.test(r.body.error) && db.writes === 0, JSON.stringify(r.body));
+  }
+
+  // ROTA-16: token bound to the exact reviewed send
+  {
+    const db = makeDb(seed());
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const other = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(B8)], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-16: different rows than previewed → refused, nothing written", other.status === 409 && db.writes === 0);
+    const timeEdit = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire({ ...A10, endIso: "2026-12-04T12:30:00.000Z" })], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-16: same doctor/start but different end time → refused", timeEdit.status === 409 && db.writes === 0);
+    const pvR = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], replace: true, range: R([A10, C5]) }, deps);
+    const modeSwap = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], replace: true, range: { from: "2026-12-03", to: "2026-12-06" }, expectedRevision: pvR.body.revision }, deps);
+    t("ROTA-16: different replace dates than previewed → refused", modeSwap.status === 409 && db.writes === 0);
+    const addInstead = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], expectedRevision: pvR.body.revision }, deps);
+    t("ROTA-16: previewed as replace, sent as add → refused", addInstead.status === 409 && db.writes === 0);
+    t("ROTA-16: token differs by mode", previewToken([], [A10], null) !== previewToken([], [A10], R([A10])));
+    const ok = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-16: exact previewed send goes through", ok.status === 200);
+    // ROTA-18: committed assignments come back
+    t("ROTA-18: publish returns the committed duties", Array.isArray(ok.body.assignments) && ok.body.assignments.length === 1 && ok.body.assignments[0].doctorEmail === "a@x.in" && ok.body.assignments[0].change === "new");
+    const pv2 = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const again = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv2.body.revision }, deps);
+    t("ROTA-18: same duty sent again is marked unchanged (no new invite)", again.status === 200 && again.body.assignments[0].change === "unchanged");
+  }
+  // ROTA-17: authority + membership re-checked INSIDE the transaction
+  {
+    const db = makeDb(seed());
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const realTx = db.runTransaction;
+    db.runTransaction = (fn: any) => { db.store["team_members/ADM"].isTeamAdmin = false; return realTx(fn); }; // demoted after the check
+    const r = await runRotaPublish(db, "ADM", { ...admin(db), isTeamAdmin: true }, { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-17: admin demoted just before the write → refused, nothing written", r.status === 403 && db.writes === 0, JSON.stringify(r));
+  }
+  {
+    const db = makeDb(seed());
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)] }, deps);
+    const realTx = db.runTransaction;
+    db.runTransaction = (fn: any) => { db.store["team_members/C"].status = "inactive"; return realTx(fn); }; // C left meanwhile
+    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-17: recipient left just before the write → refused (no duty for an ex-member), nothing written", r.status === 409 && db.writes === 0, JSON.stringify(r.body));
+  }
+  // every cancellation is listed (no 200 cap)
+  {
+    const s0 = seed();
+    for (let i = 0; i < 260; i++) {
+      const start = new Date(Date.parse("2026-12-04T02:30:00.000Z") + (i % 20) * 86400000 + Math.floor(i / 20) * 60000).toISOString();
+      Object.assign(s0, duty(sh("b@x.in", start, new Date(Date.parse(start) + 3600000).toISOString())));
+    }
+    const db = makeDb(s0);
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)], replace: true, range: { from: "2026-12-04", to: "2026-12-24" } }, deps);
+    t("preview lists EVERY duty to be cancelled (260+, not capped at 200)", pv.status === 200 && pv.body.toCancel.length === pv.body.counts.cancelled + pv.body.counts.moved && pv.body.toCancel.length >= 260, String(pv.body.toCancel?.length));
   }
 
   // ROTA-13: shared "my duties" store

@@ -195,13 +195,24 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       return;
     }
 
+    // ROTA-18: Calendar invites only for duties the SERVER confirmed, and only new or changed ones
+    // (re-sending the same rota does not invite again). Rows the server rejected never get an invite.
+    const toInvite = pub.assignments.filter(a => a.change !== "unchanged");
+    if (source !== "google" || !confirmedToken) {
+      // Upload path: ErMate only, never Google Calendar.
+      setProgress(rowsToSync.length);
+      setResult({ invites: 0, attempted: 0, saved: pub.saved, doctors: pub.doctors, calendarNote: "", saveNote: "", counts: pub.counts });
+      setStep("done");
+      return;
+    }
+    setTotal(toInvite.length);
+    setProgress(0);
+    const nameOf = (email: string) => teamMembers.find(m => m.email.toLowerCase().trim() === email)?.name || email;
     let invites = 0;
     let firstCalendarError = "";
-    for (const row of rowsToSync) {
-      if (source !== "google" || !confirmedToken) { setProgress(p => p + 1); continue; }
-      const clean = row.clean as RotaShift;
+    for (const clean of toInvite) {
       const out = await createGoogleCalendarEvent(confirmedToken, {
-        summary: `ER Shift: ${clean.shiftType} - ${row.matchedName}`,
+        summary: `ER Shift: ${clean.shiftType} - ${nameOf(clean.doctorEmail)}`,
         description: `Rota sent from ErMate\nShift: ${clean.shiftType}`,
         startDateTime: clean.startIso,
         endDateTime: clean.endIso,
@@ -213,7 +224,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       setProgress(p => p + 1);
     }
 
-    setResult({ invites, attempted: source === "google" ? rowsToSync.length : 0, saved: pub.saved, doctors: pub.doctors, calendarNote: firstCalendarError, saveNote: "", counts: pub.counts });
+    setResult({ invites, attempted: toInvite.length, saved: pub.saved, doctors: pub.doctors, calendarNote: firstCalendarError, saveNote: "", counts: pub.counts });
     setStep("done");
   };
 

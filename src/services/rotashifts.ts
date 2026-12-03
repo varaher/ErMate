@@ -7,9 +7,11 @@ export type { MyShift };
 
 export interface RotaPublishCounts { new: number; changed: number; unchanged: number; moved: number; cancelled: number }
 export interface RotaRange { from: string; to: string }
+/** ROTA-18: a duty the server actually saved (or found already saved). External tools use only these. */
+export interface CommittedAssignment { id: string; doctorEmail: string; shiftType: string; startIso: string; endIso: string; change: "new" | "changed" | "unchanged" }
 export interface RotaPublishResult {
   saved: number; skipped: number; doctors: number;
-  counts?: RotaPublishCounts; range?: RotaRange | null;
+  counts?: RotaPublishCounts; range?: RotaRange | null; assignments: CommittedAssignment[];
 }
 export interface RotaPreview {
   revision: string; replace: boolean; range: RotaRange | null; fileRange: RotaRange | null;
@@ -57,7 +59,10 @@ export async function publishRota(shifts: RotaShift[], opts: RotaSendOpts & { ex
     throw err;
   }
   invalidateMyShifts();
-  return { saved: data.saved || 0, skipped: data.skipped || 0, doctors: data.doctors || 0, counts: data.counts, range: data.range ?? null };
+  return {
+    saved: data.saved || 0, skipped: data.skipped || 0, doctors: data.doctors || 0, counts: data.counts, range: data.range ?? null,
+    assignments: Array.isArray(data.assignments) ? data.assignments : [],
+  };
 }
 
 /** The signed-in doctor's own upcoming shifts (raw call — use the shared store below in the app). */

@@ -134,7 +134,7 @@ export interface RotaDeps { isTeamAdmin: (m: any) => boolean; isActiveStatus: (s
 const activeVerified = (deps: RotaDeps, m: any) => !!m && deps.isActiveStatus(m.status) && m.membershipVerified === true;
 const teamOf = (m: any) => String(m?.teamId || m?.hospitalId || "").trim();
 
-async function prepareRota(db: any, uid: string, caller: any, body: any, deps: RotaDeps): Promise<
+async function prepareRota(db: any, read: (q: any) => Promise<any>, uid: string, caller: any, body: any, deps: RotaDeps): Promise<
   | { ok: false; res: RotaResult }
   | { ok: true; teamId: string; valid: PublishShift[]; skipped: number; roster: Map<string, string>; replaceRange: { from: string; to: string } | null; fileRange: { from: string; to: string } | null }
 > {
@@ -151,7 +151,7 @@ async function prepareRota(db: any, uid: string, caller: any, body: any, deps: R
   if (incoming.length > ROTA_MAX_SHIFTS_PER_PUBLISH) return fail(400, { error: `Send at most ${ROTA_MAX_SHIFTS_PER_PUBLISH} shifts at a time.` });
 
   // Only real, active, VERIFIED members of THIS team can receive a shift. An AI-read email is never trusted alone.
-  const membersSnap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
+  const membersSnap = await read(db.collection("team_members").where("hospitalId", "==", teamId));
   const roster = new Map<string, string>(); // email -> uid
   membersSnap.docs.forEach((d: any) => {
     const m = d.data();
@@ -186,53 +186,84 @@ async function prepareRota(db: any, uid: string, caller: any, body: any, deps: R
   return { ok: true, teamId, valid, skipped, roster, replaceRange, fileRange };
 }
 
+/**
+ * ROTA-16: the confirmation token binds the EXACT reviewed send — the team's current duties, the checked
+ * assignments (who / shift / start / end), the mode (add or replace) and the replace dates. Publishing anything
+ * different from what was previewed is refused.
+ */
+export function previewToken(existing: ExistingDuty[], valid: PublishShift[], replaceRange: { from: string; to: string } | null): string {
+  const rows = valid.map((v) => `${v.doctorEmail}|${v.shiftType}|${v.startIso}|${v.endIso}`).sort();
+  const mode = replaceRange ? `replace:${replaceRange.from}..${replaceRange.to}` : "add";
+  return createHash("sha256").update(`${rotaRevision(existing)}\n${mode}\n${rows.join("\n")}`).digest("hex").slice(0, 24);
+}
+const changeWrites = (p: RotaPlan) => p.upserts.filter((u) => u.isNew || u.isChanged).length + p.cancels.length;
+const readQuery = (q: any) => q.get();
+
 /** ROTA-10: read-only. Never writes. */
 export async function runRotaPreview(db: any, uid: string, caller: any, body: any, deps: RotaDeps): Promise<RotaResult> {
-  const prep = await prepareRota(db, uid, caller, body, deps);
+  const prep = await prepareRota(db, readQuery, uid, caller, body, deps);
   if (prep.ok === false) return prep.res;
   const existingSnap = await db.collection("rota_shifts").where("teamId", "==", prep.teamId).get();
   const existing = existingSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) }));
   const plan = planRotaPublish(prep.teamId, prep.valid, existing, prep.replaceRange);
+  const writes = changeWrites(plan);
+  if (writes > ROTA_MAX_WRITES) {
+    return { status: 400, body: { error: `Too many changes in one send (${writes}). Send fewer dates at a time.` } };
+  }
   return {
     status: 200,
     body: {
       success: true,
       preview: true,
-      revision: rotaRevision(existing),
+      revision: previewToken(existing, prep.valid, prep.replaceRange), // ROTA-16
       replace: !!prep.replaceRange,
       range: prep.replaceRange,
       fileRange: prep.fileRange,
       counts: plan.counts,
-      toCancel: plan.cancels.slice(0, 200).map((c) => ({ doctorEmail: c.doctorEmail, startIso: c.startIso, shiftType: c.shiftType, moved: c.moved })),
+      // Every duty that would be cancelled — never cut short (at most ROTA_MAX_WRITES, checked above).
+      toCancel: plan.cancels.map((c) => ({ doctorEmail: c.doctorEmail, startIso: c.startIso, shiftType: c.shiftType, moved: c.moved })),
       skipped: prep.skipped,
       doctors: new Set(prep.valid.map((v) => v.doctorEmail)).size,
     },
   };
 }
 
-/** ROTA-15: needs the preview's revision; reads, plans and writes in ONE transaction (all or nothing). */
+export interface CommittedAssignment { id: string; doctorEmail: string; shiftType: string; startIso: string; endIso: string; change: "new" | "changed" | "unchanged" }
+
+/**
+ * ROTA-15/16/17: needs the preview token. Inside ONE transaction it re-reads the publisher's membership, the
+ * team roster and the team's duties, re-checks everything, confirms the token still matches, then writes all
+ * or nothing. ROTA-18: returns the committed assignments so Calendar uses only server-confirmed duties.
+ * (`caller` from outside is only a quick pre-check; the transaction's own read decides.)
+ */
 export async function runRotaPublish(db: any, uid: string, caller: any, body: any, deps: RotaDeps): Promise<RotaResult & { plan?: RotaPlan; teamId?: string; replaceRange?: any; skipped?: number }> {
   if (body?.dryRun === true) return { status: 400, body: { error: "Use the preview to check changes." } };
-  const prep = await prepareRota(db, uid, caller, body, deps);
-  if (prep.ok === false) return prep.res;
+  const pre = await prepareRota(db, readQuery, uid, caller, body, deps);
+  if (pre.ok === false) return pre.res;
   const expectedRevision = String(body?.expectedRevision || "");
   if (!expectedRevision) return { status: 400, body: { error: "Check the changes (preview) before sending." } };
 
-  const { teamId, valid, roster, replaceRange, skipped } = prep;
   const publishedAt = deps.now ? deps.now() : new Date().toISOString();
-  const teamName = String(caller.teamName || caller.hospitalName || caller.hospital || "Your team").slice(0, 120);
   try {
-    const plan: RotaPlan = await db.runTransaction(async (tx: any) => {
+    const out = await db.runTransaction(async (tx: any) => {
+      const read = (q: any) => tx.get(q);
+      const meSnap = await tx.get(db.collection("team_members").doc(uid));
+      const me = meSnap.exists ? meSnap.data() : null;
+      const prep = await prepareRota(db, read, uid, me, body, deps); // ROTA-17: authority + roster re-checked here
+      if (prep.ok === false) throw Object.assign(new Error(prep.res.body?.error || "Could not send the rota."), { status: prep.res.status, body: prep.res.body });
+      if (prep.teamId !== pre.teamId) throw Object.assign(new Error("Your team changed. Check the rota again."), { status: 409 });
+      const { teamId, valid, roster, replaceRange } = prep;
       const existingSnap = await tx.get(db.collection("rota_shifts").where("teamId", "==", teamId));
       const existing = existingSnap.docs.map((d: any) => ({ id: d.id, ...(d.data() as any) }));
-      if (rotaRevision(existing) !== expectedRevision) {
-        throw Object.assign(new Error("The rota changed since you checked it (another admin may have sent one). Check the changes again before sending."), { status: 409 });
+      if (previewToken(existing, valid, replaceRange) !== expectedRevision) {
+        throw Object.assign(new Error("The rota or the team changed since you checked it (or the rows differ from what you checked). Check the changes again before sending."), { status: 409 });
       }
       const p = planRotaPublish(teamId, valid, existing, replaceRange);
-      const writes = p.upserts.filter((u) => u.isNew || u.isChanged).length + p.cancels.length;
+      const writes = changeWrites(p);
       if (writes > ROTA_MAX_WRITES) {
         throw Object.assign(new Error(`Too many changes in one send (${writes}). Send fewer dates at a time.`), { status: 400 });
       }
+      const teamName = String(me.teamName || me.hospitalName || me.hospital || "Your team").slice(0, 120);
       for (const u of p.upserts) {
         if (!u.isNew && !u.isChanged) continue; // unchanged: nothing to write, no "rota updated" notice
         tx.set(db.collection("rota_shifts").doc(u.id), {
@@ -250,16 +281,21 @@ export async function runRotaPublish(db: any, uid: string, caller: any, body: an
           publishedAt, // so the doctor's ErMate sees a change and tells them
         }, { merge: true });
       }
-      return p;
+      return { plan: p, teamId, replaceRange, skipped: prep.skipped, valid };
     });
+    const plan: RotaPlan = out.plan;
+    const assignments: CommittedAssignment[] = plan.upserts.map((u) => ({
+      id: u.id, doctorEmail: u.shift.doctorEmail, shiftType: u.shift.shiftType, startIso: u.shift.startIso, endIso: u.shift.endIso,
+      change: u.isNew ? "new" : u.isChanged ? "changed" : "unchanged",
+    }));
     return {
       status: 200,
-      body: { success: true, saved: plan.upserts.length, skipped, doctors: new Set(valid.map((v) => v.doctorEmail)).size, counts: plan.counts, range: replaceRange },
-      plan, teamId, replaceRange, skipped,
+      body: { success: true, saved: plan.upserts.length, skipped: out.skipped, doctors: new Set(out.valid.map((v: PublishShift) => v.doctorEmail)).size, counts: plan.counts, range: out.replaceRange, assignments },
+      plan, teamId: out.teamId, replaceRange: out.replaceRange, skipped: out.skipped,
     };
   } catch (e: any) {
     if (e?.status === 409) return { status: 409, body: { error: e.message, code: "ROTA_CHANGED" } };
-    if (e?.status === 400) return { status: 400, body: { error: e.message } };
+    if (e?.status === 400 || e?.status === 403) return { status: e.status, body: e.body || { error: e.message } };
     throw e;
   }
 }
