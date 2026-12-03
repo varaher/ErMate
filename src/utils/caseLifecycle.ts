@@ -24,7 +24,10 @@ export const INCOMPLETE_CASE_ARCHIVE_MS = 24 * 60 * 60 * 1000; // 24 hours in mi
  */
 export function isCaseArchived(c: ClinicalCase): boolean {
   if (!c) return false;
-  return Boolean(c.archivedAt && String(c.archivedAt).trim() !== "");
+  // All archive markers, old and new (3 Dec 2026): archivedAt, isArchived, legacy status "Archived".
+  return Boolean(c.archivedAt && String(c.archivedAt).trim() !== "")
+    || (c as any).isArchived === true
+    || (c.status as string) === "Archived";
 }
 
 /**
@@ -86,6 +89,9 @@ export function isCaseEligibleFor24hArchive(c: ClinicalCase, now = new Date()): 
 
   // Rule 1: Idempotency - skip already archived cases
   if (isCaseArchived(c)) return false;
+
+  // Rule 1b (3 Dec 2026): a doctor restored this case from the archive — never auto-archive it again.
+  if ((c as any).restoredFromArchiveAt) return false;
 
   // Rule 2: Never archive formally discharged or finalized records
   if (c.status === "Discharged") return false;
@@ -169,4 +175,25 @@ export function hasAnyClinicalContent(c: ClinicalCase): boolean {
 export function filterActiveNonArchivedCases(cases: ClinicalCase[]): ClinicalCase[] {
   if (!cases || !Array.isArray(cases)) return [];
   return cases.filter(c => !isCaseArchived(c));
+}
+/**
+ * "My cases" on Home for a team clinician (3 Dec 2026). Not tied to the duty-session id: with one login shared
+ * by several phones each "Start duty" replaced the session and earlier cases vanished on every device.
+ * Assigned to this account → mine. Handed to a colleague → theirs. Never assigned → mine if this account created it.
+ */
+export function isMyCurrentCase(c: ClinicalCase, userEmailLower: string, uid: string | null | undefined): boolean {
+  const assignee = String((c as any).currentAssigneeEmail || "").toLowerCase().trim();
+  if (assignee) return assignee === userEmailLower;
+  return Boolean(
+    (c.doctorEmail && c.doctorEmail.toLowerCase().trim() === userEmailLower) ||
+    (uid && (((c as any).createdByUid === uid) || (c as any).ownerUid === uid))
+  );
+}
+
+/** Team-stream cases plus this account's personal (individual-workspace) cases, one entry per id. */
+export function mergeCaseStreams(teamCases: ClinicalCase[], personalCases: ClinicalCase[]): ClinicalCase[] {
+  const merged = new Map<string, ClinicalCase>();
+  for (const c of teamCases) if (c && c.id) merged.set(c.id, c);
+  for (const c of personalCases) if (c && c.id && !merged.has(c.id)) merged.set(c.id, c);
+  return Array.from(merged.values());
 }

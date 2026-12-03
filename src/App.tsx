@@ -20,8 +20,12 @@ import {
   DischargeInfo, TriageCategory, ArrivalMode, HandoverRecord, TeamMember, QuickPastePatient, HandoverPatient,
   VitalsRecord, PrimarySurvey, getInitialPrimarySurvey, isPendingApprovalStatus, isActiveMembershipStatus
 } from "./types";
-import { isCaseEligibleFor24hArchive, filterActiveNonArchivedCases, isCaseArchived } from "./utils/caseLifecycle";
-import { archiveIfStillEligible } from "./utils/caseArchive";
+import { isCaseEligibleFor24hArchive, filterActiveNonArchivedCases, isCaseArchived, isCaseOperationallyActive } from "./utils/caseLifecycle";
+import {
+  caseQueryPlan, filterAuthorizedCases, mergeCaseParts, EMPTY_SYNC_STATUS, syncLevel,
+  type CaseAccessContext, type CaseQueryKey, type CaseQuerySpec, type CaseSyncStatus,
+} from "./utils/caseRetrieval";
+import { archiveIfStillEligible, planRestore } from "./utils/caseArchive";
 import { saveHandoverPatient } from "./utils/handoverUtils";
 import { clearHandoverLocalCache, enforceHandoverCacheOwner } from "./utils/handoverLocalCache";
 import { triggerPrintWithTip } from "./utils/printWithTip";
@@ -115,7 +119,10 @@ import {
   onSnapshot,
   query,
   where,
-  runTransaction
+  runTransaction,
+  deleteField,
+  getDocsFromServer,
+  arrayUnion
 } from "firebase/firestore";
 interface StaticReference {
   id: string;
@@ -239,6 +246,11 @@ export default function App() {
   const isInitialHandovers = React.useRef(true);
   const isInitialContributions = React.useRef(true);
   const processedArchiveIdsRef = useRef<Set<string>>(new Set());
+  // Cross-device case sync (3 Dec 2026): shared by the live listener and manual refresh.
+  const caseStreamEpochRef = useRef(0);
+  const caseCtxRef = useRef<CaseAccessContext | null>(null);
+  const casePartsRef = useRef<Partial<Record<CaseQueryKey, ClinicalCase[]>>>({});
+  const [caseSync, setCaseSync] = useState<CaseSyncStatus>(EMPTY_SYNC_STATUS);
 
   useEffect(() => {
     try {
@@ -1702,48 +1714,69 @@ useEffect(() => {
     // own constraints. canAccessCase() branches on workspaceType, so every case query
     // must constrain workspaceType + the owning key (ownerUid / hospitalId).
     const teamHospitalId = hasActiveHospitalTeam ? String(selfMembership?.hospitalId || "").trim() : "";
-    const casesQuery = (hasActiveHospitalTeam && teamHospitalId)
-      ? query(collection(db, "cases"), where("workspaceType", "==", "hospital"), where("hospitalId", "==", teamHospitalId))
-      : (hasActiveHospitalTeam && userHospital)
-        ? query(collection(db, "cases"), where("hospital", "==", userHospital))
-        : (auth.currentUser
-            ? query(collection(db, "cases"), where("workspaceType", "==", "individual"), where("ownerUid", "==", auth.currentUser.uid))
-            : (profile.email ? query(collection(db, "cases"), where("doctorEmail", "==", profile.email)) : collection(db, "cases")));
+    // 3 Dec 2026 — cross-device sync package: ONE authorised query plan (src/utils/caseRetrieval.ts) shared by
+    // this live listener and manual refresh. A team account ALSO streams its own personal cases, so cases saved
+    // before joining the team (workspaceType "individual" + ownerUid) never vanish. Each query keeps its own last
+    // good result: a failing query never empties the registry. De-duplicated by Firestore document id only.
+    const caseCtx: CaseAccessContext = {
+      uid: auth.currentUser?.uid || null,
+      email: (profile.email || auth.currentUser?.email || "").trim().toLowerCase(),
+      hasActiveHospitalTeam,
+      teamHospitalId,
+      teamHospitalName: hasActiveHospitalTeam ? userHospital : "",
+      isPlatformAdmin,
+    };
+    const plan = caseQueryPlan(caseCtx);
+    const epoch = ++caseStreamEpochRef.current;          // stale callbacks from a previous account/workspace are ignored
+    const previousUid = caseCtxRef.current?.uid ?? null;
+    caseCtxRef.current = caseCtx;
+    casePartsRef.current = {};
+    setCaseSync({ ...EMPTY_SYNC_STATUS });
+    if (previousUid !== caseCtx.uid) setCases([]); // another account: never show its cases here
+    const publishCases = () => {
+      if (epoch !== caseStreamEpochRef.current) return;
+      setCases(mergeCaseParts(casePartsRef.current));
+    };
+    const noteMeta = (key: CaseQueryKey, fromCache: boolean, pending: boolean) => {
+      if (epoch !== caseStreamEpochRef.current) return;
+      setCaseSync((prev) => {
+        const fc = { ...prev.fromCache, [key]: fromCache };
+        const errors = { ...prev.errors };
+        delete errors[key];
+        const allServer = plan.every((p) => fc[p.key] === false);
+        return { fromCache: fc, errors, pendingWrites: pending, lastServerConfirmedAt: allServer ? new Date().toISOString() : prev.lastServerConfirmedAt };
+      });
+    };
+    const noteError = (key: CaseQueryKey, error: any) => {
+      if (epoch !== caseStreamEpochRef.current) return;
+      setCaseSync((prev) => ({ ...prev, errors: { ...prev.errors, [key]: String(error?.code || error?.message || "unavailable") } }));
+    };
+    const toQuery = (spec: CaseQuerySpec) => query(collection(db, "cases"), ...spec.where.map(([f, op, v]) => where(f, op, v)));
+
+    // Extra queries (a team account's own personal cases)
+    const extraUnsubs = plan.slice(1).map((spec) => {
+      listenerDiagnostics.trackSubscribe(`cases_${spec.key}`);
+      return onSnapshot(toQuery(spec), { includeMetadataChanges: true }, (snap) => {
+        if (epoch !== caseStreamEpochRef.current) return;
+        const loaded = snap.docs.map((d) => withoutIdentity(d.data() as ClinicalCase));
+        casePartsRef.current = { ...casePartsRef.current, [spec.key]: filterAuthorizedCases(loaded, spec.key, caseCtx) };
+        noteMeta(spec.key, snap.metadata.fromCache, snap.metadata.hasPendingWrites);
+        publishCases();
+      }, (error) => noteError(spec.key, error));
+    });
+    const unsubscribePersonalCases = () => extraUnsubs.forEach((u) => u());
+    const mainSpec = plan[0];
 
     listenerDiagnostics.trackSubscribe("cases");
-    const unsubscribeCases = onSnapshot(casesQuery, async (snapshot) => {
+    const unsubscribeCases = !mainSpec ? () => {} : onSnapshot(toQuery(mainSpec), { includeMetadataChanges: true }, async (snapshot) => {
+      if (epoch !== caseStreamEpochRef.current) return;
       const loadedCases: ClinicalCase[] = [];
       snapshot.forEach((doc) => {
         // No patient name / UHID is kept: the bed label stands in (see lib/patientIdentity.ts)
         loadedCases.push(withoutIdentity(doc.data() as ClinicalCase));
       });
-      
-      const filteredCases = loadedCases.filter(c => {
-        if (!c || !c.id) return false;
-
-        if (!hasActiveHospitalTeam && !isPlatformAdmin) {
-          // Individual workspace: only cases owned or created by this clinician
-          const currentUid = auth.currentUser?.uid;
-          const currentEmail = (profile.email || auth.currentUser?.email || "").trim().toLowerCase();
-          return Boolean(
-            (currentUid && (c.ownerUid === currentUid || c.createdByUid === currentUid || c.lastEditedBy === currentUid)) ||
-            (currentEmail && c.doctorEmail && c.doctorEmail.trim().toLowerCase() === currentEmail)
-          );
-        }
-
-        // Exact account match (UID or Email) OR exact hospital name match (no fuzzy substring matching)
-        const currentEmail = (profile.email || auth.currentUser?.email || "").trim().toLowerCase();
-        const currentUid = auth.currentUser?.uid;
-        const isMyCase = Boolean(
-          (currentUid && (c.lastEditedBy === currentUid || (c as any).createdByUid === currentUid)) ||
-          (currentEmail && c.doctorEmail && c.doctorEmail.trim().toLowerCase() === currentEmail)
-        );
-        if (isMyCase) return true;
-        if (teamHospitalId && c.hospitalId === teamHospitalId) return true;
-
-        const caseHospitalLower = (c.hospital || "").trim().toLowerCase();
-        return userHospitalLower ? caseHospitalLower === userHospitalLower : true;
-      });
+      noteMeta(mainSpec.key, snapshot.metadata.fromCache, snapshot.metadata.hasPendingWrites);
+      const filteredCases = filterAuthorizedCases(loadedCases, mainSpec.key, caseCtx);
 
         const uniqueMap = new Map<string, ClinicalCase>();
         filteredCases.forEach(c => {
@@ -1751,7 +1784,8 @@ useEffect(() => {
             uniqueMap.set(c.id, c);
           }
         });
-              setCases(Array.from(uniqueMap.values()));
+        casePartsRef.current = { ...casePartsRef.current, [mainSpec.key]: Array.from(uniqueMap.values()) };
+        publishCases();
 
         // MATE Events: re-check alerts for cases that were added or changed (ids only). // ← NEW
         // Initial load: active cases only. Later: any changed case (so discharge/normal readings close alerts). // ← NEW
@@ -1798,6 +1832,7 @@ useEffect(() => {
         }
         isInitialCases.current = false;
     }, (error) => {
+      noteError(mainSpec.key, error); // the other queries' cases stay on screen
       handleFirestoreError(error, OperationType.LIST, "cases");
     });
 
@@ -2264,6 +2299,8 @@ useEffect(() => {
     return () => {
       listenerDiagnostics.trackUnsubscribe("cases");
       unsubscribeCases();
+      plan.slice(1).forEach((spec) => listenerDiagnostics.trackUnsubscribe(`cases_${spec.key}`));
+      unsubscribePersonalCases();
       listenerDiagnostics.trackUnsubscribe("handovers");
       unsubscribeHandovers();
       listenerDiagnostics.trackUnsubscribe("quick_paste_patients");
@@ -2385,6 +2422,40 @@ useEffect(() => {
     setSelectedCaseId(null);
     setActiveFormMode(null);
     setShowDischargeSummaryId(null);
+  };
+
+  // Restore an archived case (3 Dec 2026) — rules in src/utils/caseArchive.ts planRestore():
+  // closed cases come back as records (status/disposition unchanged); open cases return to the active ER only
+  // after their bed is re-validated; an occupied bed is never taken (the doctor may restore without a bed).
+  const handleRestoreCase = async (caseId: string): Promise<boolean> => {
+    const c = cases.find((x) => x.id === caseId);
+    if (!c || !isCaseArchived(c)) return true;
+    const bedCheck = (bed: string, active: ClinicalCase[], selfId: string) => {
+      const r = allocateOrValidateBed(bed, active, erPhysicalBedCapacity || 30, selfId);
+      return { ok: r.success, canonical: r.canonicalBed, occupantId: r.existingOccupant?.id };
+    };
+    const activeNow = cases.filter(isCaseOperationallyActive);
+    const now = new Date();
+    let plan = planRestore({ c, activeCases: activeNow, bedCheck, uid: auth.currentUser?.uid || null, now, remove: deleteField() });
+    if (plan.kind === "bedOccupied") {
+      if (!window.confirm(plan.message)) return false;
+      plan = planRestore({ c, activeCases: activeNow, bedCheck, uid: auth.currentUser?.uid || null, now, remove: deleteField(), withoutBed: true });
+    }
+    if (plan.kind !== "ok") return false;
+    try {
+      await updateDoc(doc(db, "cases", caseId), { ...plan.patch, archiveHistory: arrayUnion(plan.history) });
+      processedArchiveIdsRef.current.add(caseId); // this session's archive engine leaves it alone
+      triggerNotification("Case restored",
+        plan.returnsToEr ? "The case is back on the active ER list." : "The case is back in the records (its discharge/disposition is unchanged).",
+        "success");
+      return true;
+    } catch (err: any) {
+      console.error("Restore failed:", err);
+      triggerNotification("Could not restore", err?.code === "permission-denied"
+        ? "This account cannot change this case (it belongs to another workspace)."
+        : "Please check your connection and try again. Nothing was changed.", "warning");
+      return false;
+    }
   };
 
   // Delete a case
@@ -7065,47 +7136,43 @@ const handleSignOut = async () => {
           : (isPlatformAdmin ? (profile?.hospital || "").trim() : "");
         const userHospitalLower = userHospital.trim().toLowerCase();
         const teamHospitalId = hasActiveHospitalTeam ? String(selfMembership?.hospitalId || "").trim() : "";
-        const casesQuery = (hasActiveHospitalTeam && teamHospitalId)
-          ? query(collection(db, "cases"), where("workspaceType", "==", "hospital"), where("hospitalId", "==", teamHospitalId))
-          : (hasActiveHospitalTeam && userHospital)
-            ? query(collection(db, "cases"), where("hospital", "==", userHospital))
-            : (auth.currentUser
-                ? query(collection(db, "cases"), where("workspaceType", "==", "individual"), where("ownerUid", "==", auth.currentUser.uid))
-                : (profile?.email ? query(collection(db, "cases"), where("doctorEmail", "==", profile.email)) : collection(db, "cases")));
-        const snapshot = await getDocs(casesQuery);
-        const loadedCases: ClinicalCase[] = [];
-        snapshot.forEach((d) => {
-          loadedCases.push(d.data() as ClinicalCase);
-        });
-        const filteredCases = loadedCases.filter(c => {
-          if (!c || !c.id) return false;
-          if (!hasActiveHospitalTeam && !isPlatformAdmin) {
-            const currentUid = auth.currentUser?.uid;
-            const currentEmail = (profile?.email || auth.currentUser?.email || "").trim().toLowerCase();
-            return Boolean(
-              (currentUid && (c.ownerUid === currentUid || c.createdByUid === currentUid || c.lastEditedBy === currentUid)) ||
-              (currentEmail && c.doctorEmail && c.doctorEmail.trim().toLowerCase() === currentEmail)
-            );
+        // Same authorised plan as the live listener (src/utils/caseRetrieval.ts), read FROM THE SERVER so a
+        // refresh never reports success from the device cache. Each query is independent: one failure keeps the
+        // other results and that query's previous cases.
+        const caseCtx: CaseAccessContext = {
+          uid: auth.currentUser?.uid || null,
+          email: (profile?.email || auth.currentUser?.email || "").trim().toLowerCase(),
+          hasActiveHospitalTeam,
+          teamHospitalId,
+          teamHospitalName: hasActiveHospitalTeam ? userHospital : "",
+          isPlatformAdmin,
+        };
+        void userHospitalLower;
+        const epoch = caseStreamEpochRef.current;
+        const plan = caseQueryPlan(caseCtx);
+        const results = await Promise.all(plan.map(async (spec) => {
+          try {
+            const snap = await getDocsFromServer(query(collection(db, "cases"), ...spec.where.map(([f, op, v]) => where(f, op, v))));
+            const loaded = snap.docs.map((d) => withoutIdentity(d.data() as ClinicalCase));
+            return { key: spec.key, ok: true as const, cases: filterAuthorizedCases(loaded, spec.key, caseCtx) };
+          } catch (e: any) {
+            return { key: spec.key, ok: false as const, error: String(e?.code || e?.message || "unavailable") };
           }
-          const currentEmail = (profile?.email || auth.currentUser?.email || "").trim().toLowerCase();
-          const currentUid = auth.currentUser?.uid;
-          const isMyCase = Boolean(
-            (currentUid && (c.lastEditedBy === currentUid || (c as any).createdByUid === currentUid)) ||
-            (currentEmail && c.doctorEmail && c.doctorEmail.trim().toLowerCase() === currentEmail)
-          );
-          if (isMyCase) return true;
-          if (teamHospitalId && c.hospitalId === teamHospitalId) return true;
-          const caseHospitalLower = (c.hospital || "").trim().toLowerCase();
-          return userHospitalLower ? caseHospitalLower === userHospitalLower : true;
+        }));
+        if (epoch !== caseStreamEpochRef.current) return; // account/workspace changed meanwhile
+        const parts = { ...casePartsRef.current };
+        for (const r of results) if (r.ok) parts[r.key] = r.cases;
+        casePartsRef.current = parts;
+        setCases(mergeCaseParts(parts));
+        const failedKeys = results.filter((r) => !r.ok);
+        setCaseSync((prev) => {
+          const errors: CaseSyncStatus["errors"] = {};
+          for (const r of failedKeys) errors[r.key] = (r as any).error;
+          const fromCache = { ...prev.fromCache };
+          for (const r of results) if (r.ok) fromCache[r.key] = false;
+          return { ...prev, fromCache, errors, lastServerConfirmedAt: failedKeys.length ? prev.lastServerConfirmedAt : new Date().toISOString() };
         });
-
-        const uniqueMap = new Map<string, ClinicalCase>();
-        filteredCases.forEach(c => {
-          if (c && c.id && !uniqueMap.has(c.id)) {
-            uniqueMap.set(c.id, c);
-          }
-        });
-        setCases(Array.from(uniqueMap.values()));
+        if (plan.length && failedKeys.length === plan.length) throw new Error("Could not reach the server to refresh cases.");
 
         // If on profile tab, also refresh user profile doc
         if (activeTab === "profile" && auth.currentUser) {
@@ -7813,6 +7880,19 @@ const handleSignOut = async () => {
               {activeTab === "cases" && !isIcuUser && (
                 <CasesListView
                   cases={cases}
+                  onRestoreCase={handleRestoreCase}
+                  scopeLabel={(() => {
+                    // Shown so devices sharing one login can be compared: same account ID + workspace = same list.
+                    const email = profile?.email || auth.currentUser?.email || "";
+                    const uidTail = (auth.currentUser?.uid || "").slice(-6);
+                    const team = selfMembership && isActiveMembershipStatus(String(selfMembership.status || "")) && selfMembership.membershipVerified === true
+                      ? `Team: ${String(selfMembership.teamName || selfMembership.hospitalName || selfMembership.hospital || selfMembership.hospitalId || "").trim()}`
+                      : "Personal workspace";
+                    return `Signed in as ${email} · account …${uidTail} · ${team}`;
+                  })()}
+                  syncLevel={syncLevel(caseSync, caseQueryPlan(caseCtxRef.current || { uid: null, email: "", hasActiveHospitalTeam: false, teamHospitalId: "", teamHospitalName: "", isPlatformAdmin: false }).map((p) => p.key))}
+                  lastServerConfirmedAt={caseSync.lastServerConfirmedAt}
+                  syncErrors={Object.values(caseSync.errors).filter(Boolean) as string[]}
                   onSelectCase={handleSelectCase}
                   onViewSheet={handleViewPrintSheet}
                   onNavigateToDischarge={handleNavigateToDischarge}

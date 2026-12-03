@@ -22,9 +22,10 @@ import DischargeSummariesPanel from "./DischargeSummariesPanel";
 import DrugDilutionsView from "./DrugDilutionsView";
 import { guardPro } from "../lib/entitlements";
 import { getCasePendingStatus } from "../utils/caseHelper";
-import { getCaseCreationTimestamp, isCaseEligibleFor24hArchive, isCaseOperationallyActive } from "../utils/caseLifecycle";
+import { getCaseCreationTimestamp, isCaseEligibleFor24hArchive, isCaseOperationallyActive, isMyCurrentCase } from "../utils/caseLifecycle";
 import { triggerPrintWithTip } from "../utils/printWithTip";
-import { doc, updateDoc } from "firebase/firestore";
+import { doc, updateDoc, arrayUnion } from "firebase/firestore";
+import { archiveHistoryEntry } from "../utils/caseArchive";
 import { db, auth } from "../firebase";
 import GoogleCalendarModal from "./GoogleCalendarModal";
 import GoogleClassroomModal from "./GoogleClassroomModal";
@@ -172,12 +173,14 @@ export default function DashboardView({
   // Doctor-initiated archive: removes the case from the current list (never deletes it).
   const handleArchiveCase = async (c: ClinicalCase) => {
     const label = c.bedNo || c.patient?.bed ? `Bed ${c.bedNo || c.patient?.bed}` : "this case";
-    if (!window.confirm(`Archive ${label}? It will leave the current list but stays in Case Registry.`)) return;
+    if (!window.confirm(`Archive ${label}? It will leave the current list but stays in Case Registry, where it can be restored.`)) return;
     try {
+      const now = new Date();
       await updateDoc(doc(db, "cases", c.id), {
-        archivedAt: new Date().toISOString(),
+        archivedAt: now.toISOString(),
         archivedBy: auth.currentUser?.uid || "unknown",
         archiveReason: "user_archived",
+        archiveHistory: arrayUnion(archiveHistoryEntry(c, auth.currentUser?.uid || null, now, "Archived by doctor")), // audit trail
       });
     } catch (err: any) {
       console.error("Archive failed:", err);
@@ -203,16 +206,12 @@ export default function DashboardView({
   // Without an active duty session the doctor still sees every active case they
   // own, created or are assigned to — a saved case never "disappears" because no
   // duty session was started.
-  const myCurrentDutyCases = validActiveDutySession && activeDutySession
-    ? currentListDepartmentCases.filter(c =>
-        c.currentAssigneeEmail?.toLowerCase().trim() === userEmailLower &&
-        c.currentAssignmentDutySessionId === activeDutySession.id
-      )
-    : currentListDepartmentCases.filter(c => Boolean(
-        (c.currentAssigneeEmail && c.currentAssigneeEmail.toLowerCase().trim() === userEmailLower) ||
-        (c.doctorEmail && c.doctorEmail.toLowerCase().trim() === userEmailLower) ||
-        (auth.currentUser?.uid && ((c as any).createdByUid === auth.currentUser.uid || c.ownerUid === auth.currentUser.uid))
-      ));
+  //
+  // 3 Dec 2026 (shared-login audit): the duty session is per ACCOUNT and synced across devices. When several
+  // phones share one login, each "Start duty" replaced the session, and cases assigned under the previous session
+  // vanished from "My cases" on every device. A case stays here while it is in the current list and is assigned
+  // to this account — or, if it was never handed to anyone, was created by this account.
+  const myCurrentDutyCases = currentListDepartmentCases.filter(c => isMyCurrentCase(c, userEmailLower, auth.currentUser?.uid));
 
   // INDEPENDENT HOME = CURRENT LOCAL DAY (Patch H1A)
   // For individual/independent workspace, Home personal cases must be:

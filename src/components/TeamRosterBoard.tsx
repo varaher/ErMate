@@ -3,6 +3,8 @@ import TeamStartCard from "./TeamStartCard"; // ← NEW
 import TeamPlanCard from "./TeamPlanCard";
 import ShiftTimingsEditor from "./ShiftTimingsEditor";
 import { HowTeamsWorks, HowRotaWorks, MyUpcomingDuties } from "./TeamGuides";
+import { DutyBoard } from "./DutyBoard";
+import RotaPlanner from "./RotaPlanner";
 import { WorkspaceRotaSyncModal } from "./shared/WorkspaceRotaSyncModal";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { TEAM_ROLE_OPTIONS, teamRoleLabel, teamRoleOptionsFor } from "../lib/teamRoles";
@@ -113,6 +115,9 @@ export default function TeamRosterBoard({
     } catch { /* storage unavailable: start on Team home */ }
     return "home";
   });
+
+  // Duty board (Rota Part 2 · Step 3): live counts from the sent rota + doctors' own check-ins.
+  const [boardCounts, setBoardCounts] = useState<{ scheduledNow: number; checkedIn: number; awaiting: number } | null>(null);
 
   // Active dynamic shifts
   const activeShifts = shifts && shifts.length > 0 ? shifts : ROTA_SHIFTS;
@@ -673,7 +678,8 @@ export default function TeamRosterBoard({
   const totalPending = pendingApprovals.length + pendingInvites.length;
 
   const onDutyMembers = teamMembers.filter(m => m.shift && m.shift !== "off" && isActiveMembershipStatus(m.status));
-  const onDutyCount = onDutyMembers.length;
+  // Checked-in doctors from the duty board once it has loaded (being on the rota is not "on duty").
+  const onDutyCount = boardCounts ? boardCounts.checkedIn : onDutyMembers.length;
 
   if (!isCanonicalTeamMember && (selfCheck === "checking" || selfCheck === "active" || selfCheck === "error")) {
     return (
@@ -1105,7 +1111,7 @@ export default function TeamRosterBoard({
                 {activeHospitalName}
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                {joinedMembers.length} clinicians · {onDutyCount} on duty
+                {joinedMembers.length} clinicians · {onDutyCount} {boardCounts ? "checked in" : "on duty"}
               </p>
             </div>
 
@@ -1188,7 +1194,7 @@ export default function TeamRosterBoard({
                 <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
               </div>
               <p className="text-[10.5px] text-slate-500 dark:text-slate-400 font-mono">
-                Active clinical shift
+                {boardCounts ? `Checked in · ${boardCounts.scheduledNow} scheduled` : "Active clinical shift"}
               </p>
             </div>
 
@@ -1209,6 +1215,9 @@ export default function TeamRosterBoard({
               </p>
             </div>
           </div>
+
+          {/* Duty board — scheduled (rota) vs checked in (actual) */}
+          <DutyBoard onCounts={setBoardCounts} />
 
           {/* Pending Approval Alert if any */}
           {isUserHOD && pendingApprovals.length > 0 && (
@@ -1998,6 +2007,13 @@ export default function TeamRosterBoard({
         <div className="space-y-6 animate-fade-in">
           <HowRotaWorks canEdit={canEditShifts} />
           <MyUpcomingDuties />
+          {/* Rota Part 2A: day / week / month rota; admins add, edit, transfer or cancel duties through the same send engine */}
+          <RotaPlanner
+            members={joinedMembers.filter(m => !!m.email).map(m => ({ email: String(m.email).toLowerCase(), name: m.name || String(m.email) }))}
+            shifts={activeShifts}
+            canEdit={canEditShifts}
+            onSent={() => { import("../services/rotashifts").then(({ invalidateMyShifts }) => invalidateMyShifts()); }}
+          />
 
           {/* Section Header */}
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">

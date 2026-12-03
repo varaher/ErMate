@@ -6,6 +6,7 @@ import { randomBytes, createHash } from "crypto";
 import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/firebase-admin.ts";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { runRotaPreview, runRotaPublish } from "../services/rotaPublish.ts";
+import { computeDutyBoard, checkOverride } from "../services/dutyBoard.ts";
 
 export function hashInviteToken(token: string): string {
   return createHash("sha256").update(token.trim()).digest("hex");
@@ -3406,6 +3407,34 @@ router.post("/rota/publish", async (req: AuthRequest, res) => {
   }
 });
 
+/**
+ * Rota Part 2A: the team's ACTIVE duties between two IST dates (max 62 days) for the rota planner.
+ * Any active verified member can view; only Team Admin / HOD / Rota Manager can change (via preview + publish).
+ */
+router.get("/rota/duties", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const meSnap = await db.collection("team_members").doc(uid).get();
+    const me = meSnap.exists ? meSnap.data() || {} : null;
+    const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+    if (!teamId) return res.status(403).json({ error: "Join a team to see the rota." });
+    const from = String(req.query.from || ""), to = String(req.query.to || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) return res.status(400).json({ error: "Choose valid dates." });
+    const startMs = Date.parse(`${from}T00:00:00+05:30`), endMs = Date.parse(`${to}T00:00:00+05:30`) + 86400000;
+    if ((endMs - startMs) / 86400000 > 62) return res.status(400).json({ error: "Show at most 62 days at a time." });
+    const snap = await db.collection("rota_shifts").where("teamId", "==", teamId).get();
+    const duties = snap.docs.map((d) => d.data() as any)
+      .filter((d) => d.status !== "cancelled")
+      .filter((d) => Date.parse(String(d.endIso)) > startMs && Date.parse(String(d.startIso)) < endMs) // overlaps the range (overnight / month edges included)
+      .sort((a, b) => Date.parse(String(a.startIso)) - Date.parse(String(b.startIso)))
+      .map((d) => ({ id: String(d.id), doctorEmail: String(d.doctorEmail || ""), doctorUid: String(d.doctorUid || ""), shiftType: String(d.shiftType || "Shift"), startIso: String(d.startIso), endIso: String(d.endIso) }));
+    return res.json({ duties, teamId, canEdit: isTeamAdmin(me) || me?.isRotaManager === true || me?.rotaManager === true });
+  } catch (error: any) {
+    console.error("Error loading team duties:", error);
+    return res.status(500).json({ error: "Could not load the rota." });
+  }
+});
+
 router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
@@ -3444,7 +3473,104 @@ router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
     return res.status(500).json({ error: "Could not load your shifts." });
   }
 });
- 
+
+
+/**
+ * Duty board (Rota Part 2 · Step 3). Scheduled (published rota) and actual (doctor's own check-in) are shown
+ * side by side; being scheduled never marks anyone present. Any active verified member of the team can view.
+ * Overrides (Team Admin / HOD / Rota Manager) change only the board display, with reason + expiry + audit.
+ */
+async function dutyBoardCaller(uid: string) {
+  const snap = await db.collection("team_members").doc(uid).get();
+  const me = snap.exists ? snap.data() || {} : null;
+  const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+  return { me, teamId };
+}
+const canOverrideDuty = (m: any) => isTeamAdmin(m) || m?.isRotaManager === true || m?.rotaManager === true;
+const overrideDocId = (teamId: string, uid: string) => `${teamId}__${uid}`.replace(/\//g, "_");
+
+router.get("/duty-board", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const { me, teamId } = await dutyBoardCaller(uid);
+    if (!teamId) return res.status(403).json({ error: "Join a team to see the duty board." });
+    const now = Date.now();
+    const [membersSnap, dutiesSnap, overridesSnap] = await Promise.all([
+      db.collection("team_members").where("hospitalId", "==", teamId).get(),
+      db.collection("rota_shifts").where("teamId", "==", teamId).get(),
+      db.collection("team_duty_overrides").where("teamId", "==", teamId).get(),
+    ]);
+    const members = membersSnap.docs
+      .map((d) => ({ uid: d.id, ...(d.data() as any) }))
+      .filter((m) => isActiveStatus(m.status) && m.membershipVerified === true)
+      .map((m) => ({ uid: m.uid, name: String(m.name || m.displayName || m.email || ""), email: String(m.email || ""), designation: String(m.displayRole || m.designation || m.role || "") }));
+    const windowStart = now - 24 * 3600_000, windowEnd = now + 24 * 3600_000;
+    const duties = dutiesSnap.docs.map((d) => d.data() as any)
+      .filter((d) => Date.parse(String(d.endIso)) >= windowStart && Date.parse(String(d.startIso)) <= windowEnd)
+      .map((d) => ({ id: String(d.id), doctorUid: String(d.doctorUid || ""), doctorEmail: String(d.doctorEmail || ""), shiftType: String(d.shiftType || "Shift"), startIso: String(d.startIso), endIso: String(d.endIso), status: String(d.status || "active"), teamId: String(d.teamId || "") }));
+    const sessionSnaps = members.length ? await db.getAll(...members.map((m) => db.collection("users").doc(m.uid).collection("meta").doc("activeDutySession"))) : [];
+    const sessions: Record<string, any> = {};
+    sessionSnaps.forEach((sn, i) => {
+      const d = sn.exists ? (sn.data() as any) : null;
+      // only what the board needs — no clinical data
+      sessions[members[i].uid] = d ? { status: d.status, start: d.start, end: d.end, startedAt: d.startedAt, endedAt: d.endedAt ?? null, hospitalId: d.hospitalId || "" } : null;
+    });
+    const overrides = overridesSnap.docs.map((d) => d.data() as any);
+    const board = computeDutyBoard({ teamId, now, members, duties, sessions, overrides });
+    return res.json({ ...board, canOverride: canOverrideDuty(me), timeZone: "Asia/Kolkata" });
+  } catch (error: any) {
+    console.error("Error loading duty board:", error);
+    return res.status(500).json({ error: "Could not load the duty board." });
+  }
+});
+
+router.post("/duty-board/override", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const { me, teamId } = await dutyBoardCaller(uid);
+    if (!teamId || !canOverrideDuty(me)) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can change the duty board." });
+    const targetUid = String(req.body?.uid || "").trim();
+    const tSnap = targetUid ? await db.collection("team_members").doc(targetUid).get() : null;
+    const target = tSnap?.exists ? tSnap.data() || {} : null;
+    if (!target || memberTeamId(target) !== teamId || !isActiveStatus(target.status) || target.membershipVerified !== true) {
+      return res.status(400).json({ error: "That doctor is not an active member of your team." });
+    }
+    const now = Date.now();
+    const problem = checkOverride(req.body, now);
+    if (problem) return res.status(400).json({ error: problem });
+    const record = {
+      teamId, uid: targetUid,
+      status: String(req.body.status),
+      reason: String(req.body.reason).trim(),
+      byUid: uid, byName: String(me?.name || me?.displayName || req.user?.email || "").slice(0, 80),
+      setAt: new Date(now).toISOString(),
+      expiresAt: new Date(Date.parse(String(req.body.expiresAt))).toISOString(),
+    };
+    await db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)).set(record);
+    await db.collection("teamAuditLog").doc().set({ eventType: "DUTY_OVERRIDE_SET", actorUid: uid, teamId, targetUid, status: record.status, reason: record.reason, expiresAt: record.expiresAt, createdAt: record.setAt });
+    return res.json({ success: true, override: record });
+  } catch (error: any) {
+    console.error("Error setting duty override:", error);
+    return res.status(500).json({ error: "Could not save. Please try again." });
+  }
+});
+
+router.post("/duty-board/override/clear", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const { me, teamId } = await dutyBoardCaller(uid);
+    if (!teamId || !canOverrideDuty(me)) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can change the duty board." });
+    const targetUid = String(req.body?.uid || "").trim();
+    if (!targetUid) return res.status(400).json({ error: "Choose a doctor." });
+    await db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)).delete();
+    await db.collection("teamAuditLog").doc().set({ eventType: "DUTY_OVERRIDE_CLEARED", actorUid: uid, teamId, targetUid, createdAt: new Date().toISOString() });
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error clearing duty override:", error);
+    return res.status(500).json({ error: "Could not save. Please try again." });
+  }
+});
+
 router.post("/create-team", handleCreateTeam);
 
 // ── GET /hospital-team ───────────────────────────────────────────────────────

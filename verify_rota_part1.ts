@@ -22,6 +22,7 @@ const A10 = sh("a@x.in", "2026-12-04T04:30:00.000Z", "2026-12-04T10:30:00.000Z")
 const B8 = sh("b@x.in", "2026-12-04T02:30:00.000Z", "2026-12-04T08:30:00.000Z");
 const C5 = sh("c@x.in", "2026-12-05T02:30:00.000Z", "2026-12-05T08:30:00.000Z");
 const A20 = sh("a@x.in", "2026-12-20T02:30:00.000Z", "2026-12-20T08:30:00.000Z"); // other week
+const AL = sh("a@x.in", "2026-12-04T09:30:00.000Z", "2026-12-04T15:30:00.000Z"); // 4 Dec 15:00–21:00 IST (after A8 ends)
 /** the dates the file covers — what an admin would pick as the replace range */
 const R = (list: PublishShift[]) => { const d = list.map(x => istDateKey(x.startIso)).sort(); return { from: d[0], to: d[d.length - 1] }; };
 
@@ -215,11 +216,11 @@ async function behaviour() {
   // ROTA-11: default = add / update only
   {
     const db = makeDb(seed());
-    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
-    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
-    t("ROTA-11: default send adds the new duty", r.status === 200 && active(db, A10) === "active");
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL)] }, deps);
+    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(AL)], expectedRevision: pv.body.revision }, deps);
+    t("ROTA-11: default send adds the new duty", r.status === 200 && active(db, AL) === "active");
     t("ROTA-11: default send cancels NOTHING (old 8 AM and other dates kept)", active(db, A8) === "active" && active(db, C5) === "active" && active(db, A20) === "active");
-    t("ROTA-15: duty stamped with the doctor's uid", db.store[`rota_shifts/${dutyId(T, "a@x.in", A10.startIso)}`].doctorUid === "A");
+    t("ROTA-15: duty stamped with the doctor's uid", db.store[`rota_shifts/${dutyId(T, "a@x.in", AL.startIso)}`].doctorUid === "A");
   }
   // ROTA-11: replace rules
   {
@@ -232,7 +233,7 @@ async function behaviour() {
     t("ROTA-11: replace range too long → refused", huge.status === 400);
     const partial = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), { doctorEmail: "ghost@x.in", shiftType: "Night", startIso: "2026-12-05T14:30:00.000Z", endIso: "2026-12-06T02:30:00.000Z" }], replace: true, range: R([A10, C5]) }, deps);
     t("ROTA-11: partial upload (unmatched row) cannot replace", partial.status === 400 && partial.body.skipped === 1 && /could not be matched/.test(partial.body.error));
-    const addOnly = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), { doctorEmail: "ghost@x.in", shiftType: "N", startIso: "2026-12-05T14:30:00.000Z", endIso: "2026-12-06T02:30:00.000Z" }] }, deps);
+    const addOnly = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL), { doctorEmail: "ghost@x.in", shiftType: "N", startIso: "2026-12-05T14:30:00.000Z", endIso: "2026-12-06T02:30:00.000Z" }] }, deps);
     t("…but the same file can still be ADDED (skipped row reported)", addOnly.status === 200 && addOnly.body.skipped === 1 && addOnly.body.counts.cancelled === 0);
     t("…and all of that wrote nothing", db.writes === 0);
 
@@ -244,12 +245,12 @@ async function behaviour() {
   // ROTA-15: revision conflict (another admin sent in between) → 409, nothing written
   {
     const db = makeDb(seed());
-    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL)] }, deps);
     db.store[`rota_shifts/${dutyId(T, "b@x.in", B8.startIso)}`] = { id: dutyId(T, "b@x.in", B8.startIso), teamId: T, status: "active", publishedAt: "2026-12-03T09:00:00.000Z", ...B8 };
     const before = db.writes;
-    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
+    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(AL)], expectedRevision: pv.body.revision }, deps);
     t("ROTA-15: rota changed since preview → 409 ROTA_CHANGED", r.status === 409 && r.body.code === "ROTA_CHANGED");
-    t("ROTA-15: …and nothing was written", db.writes === before && active(db, A10) === undefined);
+    t("ROTA-15: …and nothing was written", db.writes === before && active(db, AL) === undefined);
     t("revision changes when a duty is cancelled", rotaRevision([{ id: "x", teamId: T, status: "active" } as any]) !== rotaRevision([{ id: "x", teamId: T, status: "cancelled" } as any]));
   }
   // ROTA-15: verified membership
@@ -277,7 +278,7 @@ async function behaviour() {
     t("ROTA-15: preview already refuses more than 450 changes", pv.status === 400 && /Too many changes/.test(pv.body.error));
     // a valid token for this exact send (as if previewed elsewhere) still cannot get past the limit
     const existing = Object.entries(db.store).filter(([k]) => k.startsWith("rota_shifts/")).map(([k, v]: any) => ({ id: k.split("/")[1], ...v }));
-    const token = previewToken(existing, [A10], range);
+    const token = previewToken(existing, [A10], range, { teamId: T, uid: "ADM", roster: new Map([["a@x.in", "A"]]), cancelIds: [] });
     const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], replace: true, range, expectedRevision: token }, deps);
     t("ROTA-15: more than 450 changes in one send → refused, nothing written", r.status === 400 && /Too many changes/.test(r.body.error) && db.writes === 0, JSON.stringify(r.body));
   }
@@ -285,10 +286,10 @@ async function behaviour() {
   // ROTA-16: token bound to the exact reviewed send
   {
     const db = makeDb(seed());
-    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL)] }, deps);
     const other = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(B8)], expectedRevision: pv.body.revision }, deps);
     t("ROTA-16: different rows than previewed → refused, nothing written", other.status === 409 && db.writes === 0);
-    const timeEdit = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire({ ...A10, endIso: "2026-12-04T12:30:00.000Z" })], expectedRevision: pv.body.revision }, deps);
+    const timeEdit = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire({ ...AL, endIso: "2026-12-04T16:30:00.000Z" })], expectedRevision: pv.body.revision }, deps);
     t("ROTA-16: same doctor/start but different end time → refused", timeEdit.status === 409 && db.writes === 0);
     const pvR = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], replace: true, range: R([A10, C5]) }, deps);
     const modeSwap = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], replace: true, range: { from: "2026-12-03", to: "2026-12-06" }, expectedRevision: pvR.body.revision }, deps);
@@ -296,29 +297,29 @@ async function behaviour() {
     const addInstead = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], expectedRevision: pvR.body.revision }, deps);
     t("ROTA-16: previewed as replace, sent as add → refused", addInstead.status === 409 && db.writes === 0);
     t("ROTA-16: token differs by mode", previewToken([], [A10], null) !== previewToken([], [A10], R([A10])));
-    const ok = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
+    const ok = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(AL)], expectedRevision: pv.body.revision }, deps);
     t("ROTA-16: exact previewed send goes through", ok.status === 200);
     // ROTA-18: committed assignments come back
     t("ROTA-18: publish returns the committed duties", Array.isArray(ok.body.assignments) && ok.body.assignments.length === 1 && ok.body.assignments[0].doctorEmail === "a@x.in" && ok.body.assignments[0].change === "new");
-    const pv2 = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
-    const again = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10)], expectedRevision: pv2.body.revision }, deps);
+    const pv2 = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL)] }, deps);
+    const again = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(AL)], expectedRevision: pv2.body.revision }, deps);
     t("ROTA-18: same duty sent again is marked unchanged (no new invite)", again.status === 200 && again.body.assignments[0].change === "unchanged");
   }
   // ROTA-17: authority + membership re-checked INSIDE the transaction
   {
     const db = makeDb(seed());
-    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10)] }, deps);
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL)] }, deps);
     const realTx = db.runTransaction;
     db.runTransaction = (fn: any) => { db.store["team_members/ADM"].isTeamAdmin = false; return realTx(fn); }; // demoted after the check
-    const r = await runRotaPublish(db, "ADM", { ...admin(db), isTeamAdmin: true }, { shifts: [wire(A10)], expectedRevision: pv.body.revision }, deps);
+    const r = await runRotaPublish(db, "ADM", { ...admin(db), isTeamAdmin: true }, { shifts: [wire(AL)], expectedRevision: pv.body.revision }, deps);
     t("ROTA-17: admin demoted just before the write → refused, nothing written", r.status === 403 && db.writes === 0, JSON.stringify(r));
   }
   {
     const db = makeDb(seed());
-    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)] }, deps);
+    const pv = await runRotaPreview(db, "ADM", admin(db), { shifts: [wire(AL), wire(C5)] }, deps);
     const realTx = db.runTransaction;
     db.runTransaction = (fn: any) => { db.store["team_members/C"].status = "inactive"; return realTx(fn); }; // C left meanwhile
-    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(A10), wire(C5)], expectedRevision: pv.body.revision }, deps);
+    const r = await runRotaPublish(db, "ADM", admin(db), { shifts: [wire(AL), wire(C5)], expectedRevision: pv.body.revision }, deps);
     t("ROTA-17: recipient left just before the write → refused (no duty for an ex-member), nothing written", r.status === 409 && db.writes === 0, JSON.stringify(r.body));
   }
   // every cancellation is listed (no 200 cap)

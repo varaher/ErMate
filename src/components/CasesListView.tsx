@@ -7,6 +7,8 @@ import { getTriageDisplay, triageBadgeClass, matchesTriageCode } from "../utils/
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { MateCaseAlert } from "./shared/MateCaseAlert";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
+import { isCaseArchived } from "../utils/caseLifecycle";
+import { caseSyncHealth, SYNC_TEXT, type SyncLevel } from "../utils/caseRetrieval";
 
 interface CasesListViewProps {
   cases: ClinicalCase[];
@@ -23,6 +25,14 @@ interface CasesListViewProps {
   physicalBedCapacity?: number;
   isIndependent?: boolean;
   isPlatformAdmin?: boolean;
+  /** Put an archived case back on the active list (3 Dec 2026). Resolves true when saved. */
+  onRestoreCase?: (caseId: string) => Promise<boolean>;
+  /** Which account / workspace this list comes from — lets devices sharing a login be compared. */
+  scopeLabel?: string;
+  /** Server-sync state of the case list (3 Dec 2026). */
+  syncLevel?: SyncLevel;
+  lastServerConfirmedAt?: string | null;
+  syncErrors?: string[];
 }
 
 export default function CasesListView({
@@ -40,6 +50,11 @@ export default function CasesListView({
   physicalBedCapacity = 30,
   isIndependent = false,
   isPlatformAdmin = false,
+  onRestoreCase,
+  scopeLabel,
+  syncLevel,
+  lastServerConfirmedAt,
+  syncErrors = [],
 }: CasesListViewProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [assigningBedCase, setAssigningBedCase] = useState<ClinicalCase | null>(null);
@@ -67,7 +82,13 @@ export default function CasesListView({
   };
   const [caseToDelete, setCaseToDelete] = useState<{ id: string; name: string } | null>(null);
   const [showDeleteAllConfirm, setShowDeleteAllConfirm] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<"All" | "Active" | "Triage" | "Admitted" | "Discharged" | "Transferred" | "MLC">("All");
+  const [statusFilter, setStatusFilter] = useState<"All" | "Active" | "Triage" | "Admitted" | "Discharged" | "Transferred" | "MLC" | "Archived">("All");
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const restore = async (id: string) => {
+    if (!onRestoreCase || restoringId) return;
+    setRestoringId(id);
+    try { await onRestoreCase(id); } finally { setRestoringId(null); }
+  };
   const [triageFilter, setTriageFilter] = useState<"All" | "P1" | "P2" | "P3" | "P4" | "P5">("All");
   const [ageGroupFilter, setAgeGroupFilter] = useState<"All" | "Adult" | "Pediatric">("All");
 
@@ -83,15 +104,17 @@ export default function CasesListView({
     let matchesStatus = true;
     const dispType = c.dispositionDetails?.dispositionType || c.dispositionAndPlan?.dispositionStatus;
     if (statusFilter === "Active") {
-      matchesStatus = !c.archivedAt && (c.status === "Active" || !c.status);
+      matchesStatus = !isCaseArchived(c) && (c.status === "Active" || !c.status);
     } else if (statusFilter === "Triage") {
-      matchesStatus = !c.archivedAt && c.status === "Triage";
+      matchesStatus = !isCaseArchived(c) && c.status === "Triage";
     } else if (statusFilter === "Discharged") {
       matchesStatus = c.status === "Discharged" || dispType === "Discharge";
     } else if (statusFilter === "Admitted") {
       matchesStatus = dispType === "Admit" || dispType === "ICU" || (c.status as string) === "Admitted";
     } else if (statusFilter === "Transferred") {
       matchesStatus = dispType === "Refer" || (c.status as string) === "Transferred";
+    } else if (statusFilter === "Archived") {
+      matchesStatus = isCaseArchived(c);
     } else if (statusFilter === "MLC") {
       matchesStatus = Boolean(c.patient.isMlc || c.patient.mlcDetails?.isMlc || (c as any).isMLC);
     }
@@ -145,6 +168,29 @@ export default function CasesListView({
               ? "Searchable registry of your emergency patient records, clinical history, and discharge summaries. For live real-time management and active triage, use Dashboard."
               : "Searchable registry of authorized emergency patient records, clinical history, and discharge summaries. For live real-time bed management and active triage, use Dashboard."}
           </p>
+          {scopeLabel && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 font-mono" data-testid="cases-scope">{scopeLabel}</p>
+          )}
+          {syncLevel && (
+            <p data-testid="cases-sync" className={`text-[11px] mt-1 font-semibold ${syncLevel === "verified" ? "text-emerald-700 dark:text-emerald-300" : syncLevel === "failed" ? "text-rose-700 dark:text-rose-300" : "text-amber-700 dark:text-amber-300"}`}>
+              {SYNC_TEXT[syncLevel]}{lastServerConfirmedAt ? ` · last server check ${new Date(lastServerConfirmedAt).toLocaleTimeString()}` : ""}
+              {syncErrors.length > 0 ? ` (${syncErrors.join(", ")})` : ""}
+            </p>
+          )}
+          <details className="mt-1 text-[11px] text-slate-500 dark:text-slate-400" data-testid="cases-health">
+            <summary className="cursor-pointer font-semibold">Case sync health · How this list works</summary>
+            {(() => {
+              const h = caseSyncHealth(cases);
+              return (
+                <div className="mt-1 space-y-0.5">
+                  <p>{h.total} cases on this account: {h.team} team · {h.personal} personal · {h.legacy} older records · {h.archived} archived{h.missingOwnership ? ` · ${h.missingOwnership} without owner details` : ""}</p>
+                  {h.duplicateDisplayIds.length > 0 && <p className="text-amber-700 dark:text-amber-300">Same case number used twice: {h.duplicateDisplayIds.slice(0, 5).join(", ")}</p>}
+                  <p>"All" shows every case this account can open — team and personal, current and old, archived included. Home shows only the current shift; this registry is the full list on every device.</p>
+                  <p>Archived cases: use the Archived filter and Restore. Discharged cases come back as records; open cases return to the ER only if their bed is still free.</p>
+                </div>
+              );
+            })()}
+          </details>
         </div>
         <div className="flex flex-wrap gap-2.5">
           <button
@@ -238,7 +284,7 @@ export default function CasesListView({
         {/* Status Filter buttons */}
         <div className="flex items-center justify-between gap-2 overflow-x-auto pb-1">
           <div className="flex gap-1 bg-slate-50 dark:bg-slate-950 p-1 rounded-lg border border-slate-200 dark:border-slate-800">
-            {(["All", "Active", "Triage", "Admitted", "Discharged", "Transferred", "MLC"] as const).map((filter) => (
+            {(["All", "Active", "Triage", "Admitted", "Discharged", "Transferred", "MLC", "Archived"] as const).map((filter) => (
               <button
                 key={filter}
                 onClick={() => setStatusFilter(filter)}
@@ -336,9 +382,19 @@ export default function CasesListView({
                       </h3>
                     </div>
 
-                    {c.archivedAt ? (
-                      <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 font-mono" title={`Archived: ${c.archiveReason || "incomplete_case_24h"}`}>
-                        Archived
+                    {isCaseArchived(c) ? (
+                      <span className="flex items-center gap-1.5">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 font-mono" title={`Archived: ${c.archiveReason || "incomplete_case_24h"}`}>
+                          Archived
+                        </span>
+                        {onRestoreCase && (
+                          <button type="button" disabled={restoringId === c.id}
+                            onClick={(e) => { e.stopPropagation(); void restore(c.id); }}
+                            className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50"
+                            title="Put this case back on the active list">
+                            {restoringId === c.id ? "Restoring…" : "Restore"}
+                          </button>
+                        )}
                       </span>
                     ) : (
                       <span className={`text-[10px] px-2 py-0.5 rounded-full font-semibold ${

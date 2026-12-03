@@ -252,7 +252,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
     const key = previewKey;
     previewRota(validatedRows.filter(sendable).map(r => r.clean as RotaShift), { replace: wantReplace, range: wantReplace ? { from: rangeFrom, to: rangeTo } : null })
       .then(p => { if (!stop) setPreview({ ...p, key }); })
-      .catch(e => { if (!stop) setPreview({ key, error: e?.message || "Could not check the changes." }); });
+      .catch(e => { if (!stop) setPreview({ key, error: [e?.message || "Could not check the changes.", ...((e?.conflicts || []) as string[]).slice(0, 8)].join(" • ") }); });
     return () => { stop = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [previewKey, replaceRange, previewNonce]);

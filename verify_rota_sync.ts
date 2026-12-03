@@ -68,7 +68,7 @@ t("my-shifts route exists", team.includes('router.get("/rota/my-shifts"'));
 const rotaPublishSrc = readFileSync("server/services/rotaPublish.ts", "utf8");
 t("publish limited to admin or rota manager", /deps\.isTeamAdmin\(caller\) \|\| caller\.isRotaManager === true/.test(rotaPublishSrc) && /rota\/publish[\s\S]{0,400}runRotaPublish\(db, uid, await rotaCaller\(req\)/.test(team));
 t("publish checks the team roster", /roster\.has\(shift\.doctorEmail\)/.test(rotaPublishSrc));
-t("deterministic ids (no duplicates)", rotaPublishSrc.includes('createHash("sha256").update(`${teamId}|${doctorEmail}|${startIso}`)') && /runRotaPublish[\s\S]{0,4000}planRotaPublish\(teamId, valid, existing, replaceRange\)/.test(rotaPublishSrc));
+t("deterministic ids (no duplicates)", rotaPublishSrc.includes('createHash("sha256").update(`${teamId}|${doctorEmail}|${startIso}`)') && /runRotaPublish[\s\S]{0,6000}planRotaPublish\(teamId, valid, existing, replaceRange, \{ cancelIds \}\)/.test(rotaPublishSrc));
 t("my-shifts reads own email only", /rota\/my-shifts[\s\S]{0,1500}where\("doctorEmail", "==", email\)/.test(team));
 t("my-shifts limited to the doctor's current team (ROTA-04)", /rota\/my-shifts[\s\S]{0,2000}String\(s\.teamId \|\| ""\) === myTeamId/.test(team));
 t("firestore.rules untouched by rota", !read("firestore.rules").includes("rota_shifts"));

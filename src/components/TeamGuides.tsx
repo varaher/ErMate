@@ -11,7 +11,7 @@ import { getMyShiftsState, refreshMyShifts, subscribeMyShifts, MyShiftsState } f
  */
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
-const VERSION = "v1";
+const VERSION = "v3";
 
 function useGuide(name: string): [boolean, () => void, () => void] {
   const key = `ermate.guide.${name}.${VERSION}:${auth.currentUser?.uid || "anon"}`;
@@ -86,16 +86,19 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
   const steps: [string, string][] = canEdit
     ? [
         ["Shift timings", "Open Edit shift timings. Keep the default template or set your hospital's own hours. Night shifts that end the next morning are marked automatically."],
-        ["Prepare", "Upload the monthly rota — Excel, CSV, PDF, photo or Google Sheets."],
+        ["Prepare", "Upload the monthly rota — Excel, CSV, PDF, photo or Google Sheets — or build it in the Rota planner (day, week or month view): Add duty from a hospital shift or custom times."],
+        ["Edit a duty", "In the planner, Edit changes the time or gives the duty to another doctor (they are both told); Cancel duty removes just that one. Overlapping duties for one doctor are flagged and cannot be sent."],
         ["Review", "Check each doctor, date and time. ErMate shows what will be new, changed, moved or removed."],
         ["Send", "Send to your team. ErMate adds new duties and updates changed ones — nothing else is removed."],
         ["Change later", "To redo a period, tick Replace and choose the dates. Duties on those dates that are not in the new file are cancelled, so old reminders stop."],
         ["Reminders", "Doctors are reminded 30 minutes before each duty while ErMate is open. Google Calendar invites are optional."],
+        ["Duty board", "Overview shows who is scheduled now (from the sent rota) and who has checked in. Being on the rota does not mark anyone present. You can mark a doctor present, absent or off duty for a set time with a reason — the rota is not changed."],
       ]
     : [
-        ["Your duties", "Your duties appear here when the Team Admin or Rota Manager sends the rota."],
+        ["Your duties", "Your duties appear here when the Team Admin or Rota Manager sends the rota. The Rota planner shows the whole team's rota by day, week or month."],
         ["Changes", "If a duty is moved or cancelled, ErMate tells you and the old reminder stops."],
         ["Reminders", "While ErMate is open, you are reminded 30 minutes before each duty."],
+        ["Check in", "Being on the rota does not mark you present. Start your duty in ErMate when you arrive — the duty board then shows you as checked in."],
       ];
   return <GuideCard title="How Rota works" steps={steps} onHide={hide} testId="how-rota-works" />;
 }
