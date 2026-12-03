@@ -1,14 +1,15 @@
 import { useEffect, useRef } from "react";
 import { auth } from "../firebase";
-import { fetchMyShifts, MyShift } from "../services/rotashifts";
+import { refreshMyShifts, resetMyShifts, getMyShiftsState } from "../services/rotashifts";
 import { pingDue, shiftNoticeText } from "../lib/rotasync";
 
 type Notify = (title: string, message: string, type?: "info" | "success" | "warning", linkView?: string, actionKey?: string) => void;
 
 const REFRESH_MS = 5 * 60 * 1000;
 const TICK_MS = 30 * 1000;
-/** ROTA-06: after this long without a successful refresh, old shifts are not used for reminders. */
-const STALE_AFTER_MS = 30 * 60 * 1000;
+/** ROTA-06/13: after this long without a successful refresh, old shifts are not used for reminders
+ *  (two missed 5-minute refreshes + margin). */
+const STALE_AFTER_MS = 12 * 60 * 1000;
 
 // ROTA-06 (3 Dec 2026): reminder memory is kept per account, so two doctors on one device never
 // silence or repeat each other's reminders.
@@ -25,25 +26,22 @@ function readPinged(uid: string): string[] {
  * (the server checks). It cannot ring a phone while the app is closed (that needs push notifications).
  */
 export function useRotaShiftAlerts(signedIn: boolean, notify: Notify) {
-  const shiftsRef = useRef<MyShift[]>([]);
   const ownerRef = useRef<string>("");
-  const lastOkRef = useRef<number>(0);
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
 
   useEffect(() => {
-    if (!signedIn) { shiftsRef.current = []; ownerRef.current = ""; return; }
+    if (!signedIn) { ownerRef.current = ""; resetMyShifts(); return; }
     let cancelled = false;
 
     const refresh = async () => {
       const uid = auth.currentUser?.uid || "";
-      if (!uid) { shiftsRef.current = []; ownerRef.current = ""; return; }
-      if (ownerRef.current !== uid) { shiftsRef.current = []; ownerRef.current = uid; lastOkRef.current = 0; }
+      if (!uid) { ownerRef.current = ""; resetMyShifts(); return; }
+      if (ownerRef.current !== uid) { ownerRef.current = uid; }
       try {
-        const { shifts, latestPublishedAt } = await fetchMyShifts();
-        if (cancelled || (auth.currentUser?.uid || "") !== uid) return;
-        shiftsRef.current = shifts;
-        lastOkRef.current = Date.now();
+        const st = await refreshMyShifts(uid);
+        if (cancelled || (auth.currentUser?.uid || "") !== uid || st.uid !== uid || st.error) return;
+        const { shifts, latestPublishedAt } = st;
         if (latestPublishedAt) {
           let seen = "";
           try { seen = localStorage.getItem(seenKey(uid)) || ""; } catch { /* ignore */ }
@@ -65,10 +63,14 @@ export function useRotaShiftAlerts(signedIn: boolean, notify: Notify) {
       const uid = auth.currentUser?.uid || "";
       if (!uid || uid !== ownerRef.current) return;
       const now = Date.now();
-      if (!lastOkRef.current || now - lastOkRef.current > STALE_AFTER_MS) return; // never remind from an old rota
+      const st = getMyShiftsState(uid);
+      if (!st.loadedAt || now - st.loadedAt > STALE_AFTER_MS) {
+        if (!st.loading) refreshMyShifts(uid).catch(() => {}); // try again sooner than the 5-min cycle
+        return; // never remind from an old rota
+      }
       const pinged = readPinged(uid);
       let changed = false;
-      for (const s of shiftsRef.current) {
+      for (const s of st.shifts) {
         const start = Date.parse(s.startIso);
         if (pingDue(start, now) && !pinged.includes(s.id + "|" + s.startIso)) {
           const t = shiftNoticeText(s.shiftType, start, now);

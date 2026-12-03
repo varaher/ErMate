@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Plus, RotateCcw, Trash2 } from "lucide-react";
 
 /**
@@ -117,9 +117,20 @@ export default function ShiftTimingsEditor({ shifts, defaultShifts, colorOptions
   const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [blockedDelete, setBlockedDelete] = useState("");
+  const [conflict, setConflict] = useState(false);
+  // ROTA-12: the timings this edit STARTED from. Frozen while there are unsaved edits, so a live update from
+  // another admin can never silently become our "base" (which would let our save overwrite theirs).
+  const editBaseRef = useRef<ShiftSlot[]>(shifts);
 
   // Follow live changes from other admins while this editor has no unsaved edits.
-  useEffect(() => { if (!dirty) setRows(base); }, [base, dirty]);
+  useEffect(() => { if (!dirty) { setRows(base); editBaseRef.current = shifts; } }, [base, dirty]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const loadTheirVersion = () => {
+    editBaseRef.current = shifts;
+    setRows(base);
+    setDirty(false); setConflict(false);
+    setStatus({ ok: true, text: "Loaded the latest timings. Make your change again if it is still needed." });
+  };
 
   const inUse = (id: string) => members.filter(m => isActiveStatus(m.status) && String(m.shift || "") === id);
 
@@ -165,12 +176,18 @@ export default function ShiftTimingsEditor({ shifts, defaultShifts, colorOptions
     if (errors.length) { setStatus({ ok: false, text: errors[0] }); return; }
     setSaving(true); setStatus(null);
     try {
-      await onSave(rows.map(toStoredSlot), shifts);
-      setDirty(false);
+      await onSave(rows.map(toStoredSlot), editBaseRef.current);
+      editBaseRef.current = rows.map(toStoredSlot);
+      setDirty(false); setConflict(false);
       setStatus({ ok: true, text: "Saved. Every member of your team now sees these timings." });
       onSaved?.();
     } catch (e: any) {
-      setStatus({ ok: false, text: e?.message || "Could not save. Nothing was changed — please try again." });
+      if (/someone else changed/i.test(String(e?.message || ""))) {
+        setConflict(true); // keep the user's edits on screen; let them choose
+        setStatus({ ok: false, text: "Someone else changed the shift timings while you were editing. Nothing was saved. Load their version, then make your change again." });
+      } else {
+        setStatus({ ok: false, text: e?.message || "Could not save. Nothing was changed — please try again." });
+      }
     } finally {
       setSaving(false);
     }
@@ -270,6 +287,9 @@ export default function ShiftTimingsEditor({ shifts, defaultShifts, colorOptions
       {status && (
         <p className={`text-xs font-bold px-3 py-2 rounded-xl ${status.ok ? "text-emerald-700 bg-emerald-50 border border-emerald-200" : "text-rose-700 bg-rose-50 border border-rose-200"}`}>
           {status.text}
+          {conflict && !status.ok && (
+            <button type="button" onClick={loadTheirVersion} className="ml-2 underline" data-testid="shift-load-theirs">Load their version</button>
+          )}
         </p>
       )}
     </div>

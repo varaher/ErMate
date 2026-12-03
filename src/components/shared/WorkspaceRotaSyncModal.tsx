@@ -3,7 +3,7 @@ import { X, FileSpreadsheet, Loader2, CalendarCheck, AlertCircle, CheckCircle2, 
 import { authenticateGoogleWorkspace, getRecentSpreadsheets, getSpreadsheetData, WorkspaceError } from "../../services/googleWorkspace";
 import { createGoogleCalendarEvent } from "../../services/googleCalendar";
 import { authenticatedFetch } from "../../services/authenticatedFetch";
-import { publishRota, RotaPublishCounts } from "../../services/rotashifts";
+import { publishRota, previewRota, RotaPublishCounts, RotaPreview } from "../../services/rotashifts";
 import { normalizeShift, ROTA_PING_LEAD_MIN, SAMPLE_ROTA_TSV, RotaShift } from "../../lib/rotasync";
 import { classifyRotaFile, rotaFileProblem, xlsxToRows, csvToRows, rowsToRotaText } from "../../lib/rotaupload";
 
@@ -35,9 +35,14 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   const [confirmedToken, setConfirmedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [result, setResult] = useState<{ invites: number; attempted: number; saved: number; doctors: number; calendarNote: string; saveNote: string; counts?: RotaPublishCounts } | null>(null);
-  // ROTA-03: what sending will change (checked on the server before sending), and whether to replace.
-  const [replaceRange, setReplaceRange] = useState(true);
-  const [preview, setPreview] = useState<{ counts?: RotaPublishCounts; range?: { from: string; to: string } | null; error?: string } | null>(null);
+  // ROTA-10/11: what sending will change (checked on the server's read-only preview), and — only if the
+  // admin ticks it AND picks dates — which dates to replace. Default: add / update only, nothing removed.
+  const [replaceRange, setReplaceRange] = useState(false);
+  const [rangeFrom, setRangeFrom] = useState("");
+  const [rangeTo, setRangeTo] = useState("");
+  const [preview, setPreview] = useState<(RotaPreview & { key: string }) | { key: string; error: string } | null>(null);
+  const [confirmReplace, setConfirmReplace] = useState(false);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   const connect = async () => {
     setSource("google");
@@ -162,23 +167,32 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
 
   const handleConfirmSync = async () => {
     if (source === "google" && !confirmedToken) return;
+    if (!preview || "error" in preview || preview.key !== previewKey) return; // ROTA-10: only after a valid, current preview
+    if (preview.replace && (preview.counts.cancelled + preview.counts.moved) > 0 && !confirmReplace) return;
     setStep("syncing");
     const rowsToSync = validatedRows.filter(sendable);
     setTotal(rowsToSync.length);
     setProgress(0);
 
-    // ROTA-03 / Rota audit: save ErMate's own rota FIRST; Google Calendar is an optional extra after it.
-    let saved = 0;
-    let doctors = 0;
-    let saveNote = "";
-    let counts: RotaPublishCounts | undefined;
+    // ErMate's own rota is saved FIRST. ROTA-14: if that fails, NO Google Calendar invites are sent —
+    // otherwise doctors would get Calendar invites that ErMate does not know about.
+    let pub;
     try {
-      const pub = await publishRota(rowsToSync.map(r => r.clean as RotaShift), { replace: replaceRange });
-      saved = pub.saved;
-      doctors = pub.doctors;
-      counts = pub.counts;
+      pub = await publishRota(rowsToSync.map(r => r.clean as RotaShift), {
+        replace: preview.replace, range: preview.range, expectedRevision: preview.revision,
+      });
     } catch (e: any) {
-      saveNote = e?.message || "Could not save the rota in ErMate.";
+      if (e?.code === "ROTA_CHANGED") {
+        setProblem({ title: "The rota changed.", body: e.message });
+        setPreview(null);
+        setConfirmReplace(false);
+        setPreviewNonce(n => n + 1); // check again
+        setStep("review");
+        return;
+      }
+      setResult({ invites: 0, attempted: 0, saved: 0, doctors: 0, calendarNote: "", saveNote: `${e?.message || "Could not save the rota in ErMate."} Nothing was sent${source === "google" ? " — no Calendar invites either" : ""}.`, counts: undefined });
+      setStep("done");
+      return;
     }
 
     let invites = 0;
@@ -199,7 +213,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       setProgress(p => p + 1);
     }
 
-    setResult({ invites, attempted: rowsToSync.length, saved, doctors, calendarNote: firstCalendarError, saveNote, counts });
+    setResult({ invites, attempted: source === "google" ? rowsToSync.length : 0, saved: pub.saved, doctors: pub.doctors, calendarNote: firstCalendarError, saveNote: "", counts: pub.counts });
     setStep("done");
   };
 
@@ -212,18 +226,28 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   const sendCount = validatedRows.filter(sendable).length;
   const doctorCount = new Set(validatedRows.filter(sendable).map(r => r.matchedEmail)).size;
 
-  // ROTA-03: ask the server what sending would change (new / changed / moved / removed) before sending.
-  const previewKey = step === "review" ? `${replaceRange}|${validatedRows.filter(sendable).map(r => (r.clean as RotaShift)?.startIso + (r.clean as RotaShift)?.doctorEmail).join(",")}` : "";
+  // ROTA-10: ask the server's read-only preview what sending would change. Sending is only allowed for the
+  // exact rows + options that were previewed (the key), and carries the preview's revision (ROTA-15).
+  const wantReplace = replaceRange && !!rangeFrom && !!rangeTo;
+  const previewKey = step === "review"
+    ? `${wantReplace ? `${rangeFrom}..${rangeTo}` : "add"}|${validatedRows.filter(sendable).map(r => `${(r.clean as RotaShift)?.doctorEmail}@${(r.clean as RotaShift)?.startIso}-${(r.clean as RotaShift)?.endIso}:${(r.clean as RotaShift)?.shiftType}`).join(",")}`
+    : "";
   useEffect(() => {
     if (!previewKey || sendCount === 0) { setPreview(null); return; }
+    if (replaceRange && !wantReplace) { setPreview(null); return; } // waiting for both dates
     let stop = false;
     setPreview(null);
-    publishRota(validatedRows.filter(sendable).map(r => r.clean as RotaShift), { replace: replaceRange, dryRun: true })
-      .then(p => { if (!stop) setPreview({ counts: p.counts, range: p.range }); })
-      .catch(e => { if (!stop) setPreview({ error: e?.message || "Could not check the changes." }); });
+    setConfirmReplace(false);
+    const key = previewKey;
+    previewRota(validatedRows.filter(sendable).map(r => r.clean as RotaShift), { replace: wantReplace, range: wantReplace ? { from: rangeFrom, to: rangeTo } : null })
+      .then(p => { if (!stop) setPreview({ ...p, key }); })
+      .catch(e => { if (!stop) setPreview({ key, error: e?.message || "Could not check the changes." }); });
     return () => { stop = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewKey]);
+  }, [previewKey, replaceRange, previewNonce]);
+  const okPreview = preview && !("error" in preview) && preview.key === previewKey ? preview : null;
+  const removing = okPreview ? okPreview.counts.cancelled + okPreview.counts.moved : 0;
+  const canSend = sendCount > 0 && !!okPreview && (!okPreview.replace || removing === 0 || confirmReplace);
   const fmtDay = (d: string) => new Date(`${d}T00:00:00+05:30`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 
   return (
@@ -418,23 +442,51 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                   : <>{sendCount} shift{sendCount === 1 ? "" : "s"} for {doctorCount} doctor{doctorCount === 1 ? "" : "s"} will get an ErMate notice and a reminder {ROTA_PING_LEAD_MIN} minutes before each shift.</>}
               </p>
               <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5" data-testid="rota-change-preview">
-                {preview?.counts ? (
+                {okPreview ? (
                   <p className="text-xs text-slate-700 dark:text-slate-200">
-                    <span className="font-bold">What changes{preview.range ? ` (${fmtDay(preview.range.from)} – ${fmtDay(preview.range.to)})` : ""}:</span>{" "}
-                    {preview.counts.new} new · {preview.counts.changed} changed · {preview.counts.moved} moved · {preview.counts.cancelled} removed · {preview.counts.unchanged} unchanged
+                    <span className="font-bold">What changes{okPreview.range ? ` (${fmtDay(okPreview.range.from)} – ${fmtDay(okPreview.range.to)})` : ""}:</span>{" "}
+                    {okPreview.counts.new} new · {okPreview.counts.changed} changed · {okPreview.counts.moved} moved · {okPreview.counts.cancelled} removed · {okPreview.counts.unchanged} unchanged
                   </p>
-                ) : preview?.error ? (
+                ) : preview && "error" in preview ? (
                   <p className="text-xs text-rose-600">{preview.error}</p>
+                ) : replaceRange && !wantReplace ? (
+                  <p className="text-xs text-amber-600">Choose the first and last date to replace.</p>
                 ) : (
                   <p className="text-xs text-slate-400">Checking what changes…</p>
                 )}
                 <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                  <input type="checkbox" checked={replaceRange} onChange={e => setReplaceRange(e.target.checked)} className="mt-0.5" />
+                  <input type="checkbox" checked={replaceRange} disabled={skipped > 0} onChange={e => {
+                    setReplaceRange(e.target.checked);
+                    if (e.target.checked && !rangeFrom && okPreview?.fileRange) { setRangeFrom(okPreview.fileRange.from); setRangeTo(okPreview.fileRange.to); }
+                  }} className="mt-0.5" />
                   <span>
-                    Replace the rota for these dates. Duties on these dates that are not in this file are cancelled and their
-                    reminders stop. Duties on other dates are not touched.
+                    Replace the rota for chosen dates. Duties on those dates that are not in this file are cancelled and their
+                    reminders stop. Leave unticked to only add and update duties.
+                    {skipped > 0 && <span className="block text-amber-600">Not available: {skipped} row{skipped === 1 ? "" : "s"} could not be matched. Fix them first, or their duties would be wrongly cancelled.</span>}
                   </span>
                 </label>
+                {replaceRange && skipped === 0 && (
+                  <div className="flex items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300" data-testid="rota-replace-range">
+                    <span>From</span>
+                    <input type="date" value={rangeFrom} onChange={e => setRangeFrom(e.target.value)} className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent" />
+                    <span>to</span>
+                    <input type="date" value={rangeTo} onChange={e => setRangeTo(e.target.value)} className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent" />
+                  </div>
+                )}
+                {okPreview?.replace && removing > 0 && (
+                  <div className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/20 border border-rose-200 dark:border-rose-800 space-y-1" data-testid="rota-cancel-list">
+                    <p className="text-[11px] font-bold text-rose-700 dark:text-rose-300">These {removing} dut{removing === 1 ? "y" : "ies"} will be cancelled:</p>
+                    <ul className="max-h-28 overflow-y-auto text-[11px] text-rose-700 dark:text-rose-300 space-y-0.5">
+                      {okPreview.toCancel.map((c, i) => (
+                        <li key={i}>{teamMembers.find(m => m.email.toLowerCase() === c.doctorEmail)?.name || c.doctorEmail} · {c.shiftType || "Duty"} · {new Date(c.startIso).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" })}{c.moved ? " (moved)" : ""}</li>
+                      ))}
+                    </ul>
+                    <label className="flex items-center gap-2 text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                      <input type="checkbox" checked={confirmReplace} onChange={e => setConfirmReplace(e.target.checked)} />
+                      Yes, cancel these duties
+                    </label>
+                  </div>
+                )}
               </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
@@ -445,7 +497,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                 </button>
                 <button
                   onClick={handleConfirmSync}
-                  disabled={sendCount === 0}
+                  disabled={!canSend}
                   className="px-4 py-2 text-sm font-bold bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl transition-colors"
                 >
                   Send to {doctorCount} doctor{doctorCount === 1 ? "" : "s"}
@@ -476,20 +528,22 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
 
           {step === "done" && result && (
             <div className="space-y-4">
-              <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800 flex items-start gap-3">
-                <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className={`p-4 rounded-xl border flex items-start gap-3 ${result.saveNote ? "bg-rose-50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800" : "bg-emerald-50 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-800"}`}>
+                {result.saveNote
+                  ? <AlertCircle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  : <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />}
                 <div className="text-sm text-emerald-800 dark:text-emerald-200">
                   {result.saved > 0 ? (
                     <p className="font-bold">Rota sent to {result.doctors} doctor{result.doctors === 1 ? "" : "s"} in ErMate.</p>
                   ) : (
-                    <p className="font-bold">No ErMate reminders were saved.</p>
+                    <p className="font-bold">{result.saveNote ? "The rota was not sent." : "No duties needed saving."}</p>
                   )}
                   {result.counts && (
                     <p className="mt-1">
                       {result.counts.new} new · {result.counts.changed} changed · {result.counts.moved} moved · {result.counts.cancelled} removed · {result.counts.unchanged} unchanged
                     </p>
                   )}
-                  {source === "google" && <p className="mt-1">Google Calendar invites: {result.invites} of {result.attempted} sent.</p>}
+                  {source === "google" && !result.saveNote && <p className="mt-1">Google Calendar invites: {result.invites} of {result.attempted} sent.</p>}
                 </div>
               </div>
               {result.calendarNote && (
@@ -500,8 +554,8 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
               )}
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {source === "google"
-                  ? "If you change the rota later, send it again. In ErMate, moved and removed duties are cancelled and their reminders stop. Google Calendar sends a new invite for each changed shift, so delete the old Calendar events yourself."
-                  : "If you change the rota later, upload it again. Moved and removed duties are cancelled and their reminders stop — doctors do not get duplicates."}
+                  ? "If you change the rota later, send it again — ErMate updates it without duplicates. To remove duties, tick Replace and choose the dates. Google Calendar sends a new invite for each changed shift, so delete the old Calendar events yourself."
+                  : "If you change the rota later, upload it again — ErMate updates it without duplicates. To remove duties, tick Replace and choose the dates."}
               </p>
               <button onClick={finish} className="w-full px-4 py-2.5 text-sm font-bold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800">
                 Done

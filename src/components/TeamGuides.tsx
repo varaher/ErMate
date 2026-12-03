@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { HelpCircle } from "lucide-react";
 import { auth } from "../firebase";
+import { getMyShiftsState, refreshMyShifts, subscribeMyShifts, MyShiftsState } from "../services/rotashifts";
 
 /**
  * "How Teams works" and "How Rota works" guide cards (Rota stabilization Part 1, 3 Dec 2026). NEW FILE.
@@ -87,8 +88,8 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
         ["Shift timings", "Open Edit shift timings. Keep the default template or set your hospital's own hours. Night shifts that end the next morning are marked automatically."],
         ["Prepare", "Upload the monthly rota — Excel, CSV, PDF, photo or Google Sheets."],
         ["Review", "Check each doctor, date and time. ErMate shows what will be new, changed, moved or removed."],
-        ["Send", "Send to your team. Duties for these dates that are not in the new file are cancelled, so old reminders stop."],
-        ["Change later", "Send the corrected rota again for those dates — ErMate updates it, no duplicates."],
+        ["Send", "Send to your team. ErMate adds new duties and updates changed ones — nothing else is removed."],
+        ["Change later", "To redo a period, tick Replace and choose the dates. Duties on those dates that are not in the new file are cancelled, so old reminders stop."],
         ["Reminders", "Doctors are reminded 30 minutes before each duty while ErMate is open. Google Calendar invites are optional."],
       ]
     : [
@@ -99,21 +100,38 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
   return <GuideCard title="How Rota works" steps={steps} onHide={hide} testId="how-rota-works" />;
 }
 
-/** The signed-in doctor's own upcoming duties from the sent rota (current team only — checked on the server). */
+/**
+ * The signed-in doctor's own upcoming duties (current team only — checked on the server).
+ * ROTA-13: reads the SAME shared copy the reminders use, refreshes when the screen opens, when the app comes
+ * back to the front, and every 5 minutes; resets when the account changes.
+ */
 export function MyUpcomingDuties() {
-  const [state, setState] = useState<{ loading: boolean; error: string; shifts: { id: string; shiftType: string; startIso: string; endIso: string }[] }>({ loading: true, error: "", shifts: [] });
+  const uid = auth.currentUser?.uid || "";
+  const [st, setSt] = useState<MyShiftsState>(() => getMyShiftsState(uid));
   React.useEffect(() => {
-    let stop = false;
-    import("../services/rotashifts").then(({ fetchMyShifts }) => fetchMyShifts())
-      .then((r) => { if (!stop) setState({ loading: false, error: "", shifts: r.shifts.filter(s => Date.parse(s.endIso) > Date.now()).slice(0, 10) }); })
-      .catch(() => { if (!stop) setState({ loading: false, error: "Could not load your duties. Check your connection.", shifts: [] }); });
-    return () => { stop = true; };
-  }, []);
+    setSt(getMyShiftsState(uid));
+    const off = subscribeMyShifts((next) => { if (next.uid === uid || !next.uid) setSt(getMyShiftsState(uid)); });
+    const load = () => { if (uid) refreshMyShifts(uid).catch(() => {}); };
+    load();
+    const onVis = () => { if (document.visibilityState === "visible") load(); };
+    document.addEventListener("visibilitychange", onVis);
+    const t = setInterval(load, 5 * 60 * 1000);
+    return () => { off(); document.removeEventListener("visibilitychange", onVis); clearInterval(t); };
+  }, [uid]);
+  const state = {
+    loading: !st.loadedAt && !st.error,
+    error: st.error && !st.loadedAt ? "Could not load your duties. Check your connection." : "",
+    shifts: st.shifts.filter((s) => Date.parse(s.endIso) > Date.now()).slice(0, 10),
+  };
   const fmt = (iso: string) => new Date(iso).toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
   const time = (iso: string) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
   return (
     <div className={`${card} p-4 space-y-2`} data-testid="my-upcoming-duties">
-      <h2 className="text-sm font-bold text-slate-900 dark:text-white">My upcoming duties</h2>
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-sm font-bold text-slate-900 dark:text-white">My upcoming duties</h2>
+        <button type="button" onClick={() => uid && refreshMyShifts(uid).catch(() => {})} disabled={st.loading} className="text-[11px] font-semibold text-blue-600 disabled:opacity-50">{st.loading ? "Refreshing…" : "Refresh"}</button>
+      </div>
+      {st.error && st.loadedAt ? <p className="text-[11px] text-amber-600">Could not refresh — showing the last loaded list.</p> : null}
       {state.loading ? <p className="text-xs text-slate-400">Loading…</p>
         : state.error ? <p className="text-xs text-rose-600">{state.error}</p>
         : state.shifts.length === 0 ? <p className="text-xs text-slate-500">No duties sent to you yet.</p>

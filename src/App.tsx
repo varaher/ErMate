@@ -6146,9 +6146,9 @@ const handleCancelJoinRequest = async () => {
       if (baseShifts && current.exists()) {
         const stored = (current.data() as any)?.shifts;
         // Compare values, not object key order (Firestore does not keep key order).
-        const sig = (list: any[]) => list.map((x: any) => [x?.id, x?.name, x?.time, x?.color, x?.start, x?.end].map((v) => String(v ?? "")).join("|")).join("~");
+        const sig = (list: any[]) => list.map((x: any) => [x?.id, x?.name, x?.time, x?.color, x?.start, x?.end, x?.overnight === true, x?.offDuty === true].map((v) => String(v ?? "")).join("|")).join("~");
         if (Array.isArray(stored) && sig(stored) !== sig(baseShifts)) {
-          throw new Error("Someone else changed the shift timings just now. Their version is now shown — check it and save again.");
+          throw new Error("Someone else changed the shift timings while you were editing. Nothing was saved.");
         }
       }
       tx.set(

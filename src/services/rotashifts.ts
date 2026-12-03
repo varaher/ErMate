@@ -1,44 +1,73 @@
 import { authenticatedFetch } from "./authenticatedFetch";
 import type { RotaShift } from "../lib/rotasync";
+import { invalidateMyShifts, refreshMyShiftsWith } from "../lib/myShiftsStore";
 
-export interface MyShift {
-  id: string;
-  shiftType: string;
-  startIso: string;
-  endIso: string;
-  teamName: string;
-  publishedAt: string;
-}
+import type { MyShift } from "../lib/myShiftsStore";
+export type { MyShift };
 
 export interface RotaPublishCounts { new: number; changed: number; unchanged: number; moved: number; cancelled: number }
+export interface RotaRange { from: string; to: string }
 export interface RotaPublishResult {
   saved: number; skipped: number; doctors: number;
-  counts?: RotaPublishCounts; range?: { from: string; to: string } | null; dryRun?: boolean;
+  counts?: RotaPublishCounts; range?: RotaRange | null;
+}
+export interface RotaPreview {
+  revision: string; replace: boolean; range: RotaRange | null; fileRange: RotaRange | null;
+  counts: RotaPublishCounts; toCancel: { doctorEmail: string; startIso: string; shiftType: string; moved: boolean }[];
+  skipped: number; doctors: number;
+}
+export interface RotaSendOpts { replace?: boolean; range?: RotaRange | null }
+
+function sendBody(shifts: RotaShift[], opts: RotaSendOpts, extra: Record<string, unknown> = {}) {
+  const replace = opts.replace === true && !!opts.range; // ROTA-11: never replace by default
+  return JSON.stringify({ shifts, replace, range: replace ? opts.range : undefined, ...extra });
 }
 
 /**
- * Team Admin / HOD / Rota Manager: save the checked shifts on the server so each doctor's ErMate can remind them.
- * ROTA-03: `replace` (default true) cancels this team's duties on the same dates that are not in this rota,
- * so moved or removed duties stop reminding. `dryRun` only returns what would change.
+ * ROTA-10: check what a send would change. Uses its own route that never writes. An older server without
+ * the route answers 404 — we stop rather than fall back to the saving route.
  */
-export async function publishRota(shifts: RotaShift[], opts: { replace?: boolean; dryRun?: boolean } = {}): Promise<RotaPublishResult> {
-  const res = await authenticatedFetch("/api/team/rota/publish", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ shifts, replace: opts.replace !== false, dryRun: opts.dryRun === true }),
+export async function previewRota(shifts: RotaShift[], opts: RotaSendOpts = {}): Promise<RotaPreview> {
+  const res = await authenticatedFetch("/api/team/rota/preview", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: sendBody(shifts, opts),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data?.error || "Could not save the rota in ErMate.");
+  if (res.status === 404) throw new Error("ErMate needs an update before rotas can be checked. Please refresh the app.");
+  if (!res.ok || data?.preview !== true || !data?.revision) throw new Error(data?.error || "Could not check the rota.");
   return {
-    saved: data.saved || 0, skipped: data.skipped || 0, doctors: data.doctors || 0,
-    counts: data.counts, range: data.range ?? null, dryRun: data.dryRun === true,
+    revision: String(data.revision), replace: data.replace === true, range: data.range ?? null, fileRange: data.fileRange ?? null,
+    counts: data.counts, toCancel: Array.isArray(data.toCancel) ? data.toCancel : [], skipped: data.skipped || 0, doctors: data.doctors || 0,
   };
 }
 
-/** The signed-in doctor's own upcoming shifts. */
+/**
+ * Team Admin / HOD / Rota Manager: save the checked shifts so each doctor's ErMate can remind them.
+ * Must carry the revision from the preview (ROTA-15); the server refuses with 409 if the rota changed since.
+ * Adds / updates only unless `replace` with an explicit date range was chosen (ROTA-11).
+ */
+export async function publishRota(shifts: RotaShift[], opts: RotaSendOpts & { expectedRevision: string }): Promise<RotaPublishResult> {
+  const res = await authenticatedFetch("/api/team/rota/publish", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: sendBody(shifts, opts, { expectedRevision: opts.expectedRevision }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err: any = new Error(data?.error || "Could not save the rota in ErMate.");
+    err.code = data?.code || (res.status === 409 ? "ROTA_CHANGED" : undefined);
+    throw err;
+  }
+  invalidateMyShifts();
+  return { saved: data.saved || 0, skipped: data.skipped || 0, doctors: data.doctors || 0, counts: data.counts, range: data.range ?? null };
+}
+
+/** The signed-in doctor's own upcoming shifts (raw call — use the shared store below in the app). */
 export async function fetchMyShifts(): Promise<{ shifts: MyShift[]; latestPublishedAt: string }> {
   const res = await authenticatedFetch("/api/team/rota/my-shifts");
   if (!res.ok) throw new Error("Could not load shifts.");
   const data = await res.json();
   return { shifts: Array.isArray(data.shifts) ? data.shifts : [], latestPublishedAt: data.latestPublishedAt || "" };
 }
+
+// ROTA-13: one shared copy of "my duties" for the reminders and the "My upcoming duties" card.
+export { getMyShiftsState, subscribeMyShifts, resetMyShifts, invalidateMyShifts, type MyShiftsState } from "../lib/myShiftsStore";
+export function refreshMyShifts(uid: string) { return refreshMyShiftsWith(uid, fetchMyShifts); }
