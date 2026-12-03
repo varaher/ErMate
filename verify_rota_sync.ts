@@ -65,8 +65,11 @@ t("publish route exists", team.includes('router.post("/rota/publish"'));
 t("my-shifts route exists", team.includes('router.get("/rota/my-shifts"'));
 t("publish limited to admin or rota manager", /rota\/publish[\s\S]{0,900}isTeamAdmin\(caller\) \|\| caller\.isRotaManager/.test(team));
 t("publish checks the team roster", /rota\/publish[\s\S]{0,2500}roster\.has\(shift\.doctorEmail\)/.test(team));
-t("deterministic ids (no duplicates)", team.includes('createHash("sha256").update(`${teamId}|${shift.doctorEmail}|${shift.startIso}`)'));
-t("my-shifts reads own email only", /rota\/my-shifts[\s\S]{0,600}where\("doctorEmail", "==", email\)/.test(team));
+// Rota Part 1 (3 Dec 2026): the duty id moved into server/services/rotaPublish.ts — same formula, still deterministic.
+const rotaPublishSrc = readFileSync("server/services/rotaPublish.ts", "utf8");
+t("deterministic ids (no duplicates)", rotaPublishSrc.includes('createHash("sha256").update(`${teamId}|${doctorEmail}|${startIso}`)') && /rota\/publish[\s\S]{0,4000}planRotaPublish\(teamId, valid, existing, replace\)/.test(team));
+t("my-shifts reads own email only", /rota\/my-shifts[\s\S]{0,1500}where\("doctorEmail", "==", email\)/.test(team));
+t("my-shifts limited to the doctor's current team (ROTA-04)", /rota\/my-shifts[\s\S]{0,2000}String\(s\.teamId \|\| ""\) === myTeamId/.test(team));
 t("firestore.rules untouched by rota", !read("firestore.rules").includes("rota_shifts"));
 const app = read("src/App.tsx");
 t("App uses alerts hook", app.includes("useRotaShiftAlerts(!!auth.currentUser && !!profile, triggerNotification)"));

@@ -6033,72 +6033,82 @@ const handleCancelJoinRequest = async () => {
   }
 };
  const handleUpdateHospitalShifts = async (
-  newShifts: any[]
+  newShifts: any[],
+  baseShifts?: any[]
 ) => {
   try {
     if (!auth.currentUser) {
       throw new Error("Not authenticated");
     }
-
+ 
     const uid = auth.currentUser.uid;
-
+ 
     // Hospital authority comes only from canonical membership.
     const memberRef = doc(
       db,
       "team_members",
       uid
     );
-
+ 
     const memberSnap =
       await getDoc(memberRef);
-
+ 
     if (!memberSnap.exists()) {
       throw new Error(
         "No verified hospital membership found."
       );
     }
-
+ 
     const membership =
       memberSnap.data() as any;
-
+ 
     const membershipStatus =
       String(membership.status || "");
-
+ 
     const isActive =
       isActiveMembershipStatus(membershipStatus);
-
+ 
     const isVerified =
       membership.membershipVerified === true;
-
+ 
     if (!isActive || !isVerified) {
       throw new Error(
         "Your hospital membership is not active and verified."
       );
     }
-
+ 
     const normalizedRole =
       String(membership.role || "")
         .trim()
         .toLowerCase();
-
+ 
     const isHospitalHod = [
       "hod",
       "hod / department lead",
       "hod / shift lead"
     ].includes(normalizedRole);
-
+ 
     const isPlatformAdmin =
       (auth.currentUser.email || "")
         .trim()
         .toLowerCase() ===
       "varahgrp@gmail.com";
-
-    if (!isHospitalHod && !isPlatformAdmin) {
+ 
+    // ROTA-01 (3 Dec 2026): same people as firestore.rules isRotaManagerFor() — HOD, Team Admin
+    // (any designation) or Rota Manager — not HOD only.
+    const isShiftEditor =
+      isHospitalHod ||
+      membership.isTeamAdmin === true ||
+      membership.teamRole === "admin" ||
+      membership.isRotaManager === true ||
+      membership.rotaManager === true;
+ 
+    if (!isShiftEditor && !isPlatformAdmin) {
       throw new Error(
-        "Only the authorized HOD can configure department shift times."
+        "Only the Team Admin, HOD or a Rota Manager can change shift timings."
       );
     }
-
+ 
     const trustedHospitalId =
       typeof membership.hospitalId === "string" &&
       membership.hospitalId.trim()
@@ -6108,13 +6118,13 @@ const handleCancelJoinRequest = async () => {
               ? membership.hospital.trim()
               : ""
           );
-
+ 
     if (!trustedHospitalId) {
       throw new Error(
         "No trusted hospital identifier is available."
       );
     }
-
+ 
     const hospitalLabel =
       (
         typeof membership.hospitalName === "string" &&
@@ -6127,26 +6137,35 @@ const handleCancelJoinRequest = async () => {
               ? membership.hospital.trim()
               : trustedHospitalId
           );
-
-    await setDoc(
-      doc(
-        db,
-        "hospital_shifts",
-        trustedHospitalId
-      ),
-      sanitizeForFirestore({
-        id: trustedHospitalId,
-        hospitalId: trustedHospitalId,
-        hospital: hospitalLabel,
-        shifts: newShifts,
-        updatedAt: new Date().toISOString(),
-        updatedByUid: uid,
-        updatedByEmail:
-          auth.currentUser.email || ""
-      }),
-      { merge: true }
-    );
-
+ 
+    // ROTA-08: one transaction — if another admin saved in the meantime, refuse instead of overwriting.
+    const shiftsRef = doc(db, "hospital_shifts", trustedHospitalId);
+    const userEmailForShifts = auth.currentUser.email || "";
+    await runTransaction(db, async (tx) => {
+      const current = await tx.get(shiftsRef);
+      if (baseShifts && current.exists()) {
+        const stored = (current.data() as any)?.shifts;
+        // Compare values, not object key order (Firestore does not keep key order).
+        const sig = (list: any[]) => list.map((x: any) => [x?.id, x?.name, x?.time, x?.color, x?.start, x?.end].map((v) => String(v ?? "")).join("|")).join("~");
+        if (Array.isArray(stored) && sig(stored) !== sig(baseShifts)) {
+          throw new Error("Someone else changed the shift timings just now. Their version is now shown — check it and save again.");
+        }
+      }
+      tx.set(
+        shiftsRef,
+        sanitizeForFirestore({
+          id: trustedHospitalId,
+          hospitalId: trustedHospitalId,
+          hospital: hospitalLabel,
+          shifts: newShifts,
+          updatedAt: new Date().toISOString(),
+          updatedByUid: uid,
+          updatedByEmail: userEmailForShifts
+        }),
+        { merge: true }
+      );
+    });
+ 
     triggerNotification(
       "Roster Configured",
       "Shift rota times updated successfully.",
@@ -6157,13 +6176,15 @@ const handleCancelJoinRequest = async () => {
       "Error updating hospital shifts:",
       err
     );
-
+ 
     triggerNotification(
       "Shift Update Failed",
       err?.message ||
         "Failed to update shift times.",
       "warning"
     );
+    // ROTA-08: tell the editor it failed, so it never shows "saved".
+    throw err instanceof Error ? err : new Error("Failed to update shift times.");
   }
 };
 

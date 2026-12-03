@@ -1,9 +1,9 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X, FileSpreadsheet, Loader2, CalendarCheck, AlertCircle, CheckCircle2, Copy, Upload } from "lucide-react";
 import { authenticateGoogleWorkspace, getRecentSpreadsheets, getSpreadsheetData, WorkspaceError } from "../../services/googleWorkspace";
 import { createGoogleCalendarEvent } from "../../services/googleCalendar";
 import { authenticatedFetch } from "../../services/authenticatedFetch";
-import { publishRota } from "../../services/rotashifts";
+import { publishRota, RotaPublishCounts } from "../../services/rotashifts";
 import { normalizeShift, ROTA_PING_LEAD_MIN, SAMPLE_ROTA_TSV, RotaShift } from "../../lib/rotasync";
 import { classifyRotaFile, rotaFileProblem, xlsxToRows, csvToRows, rowsToRotaText } from "../../lib/rotaupload";
 
@@ -34,7 +34,10 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   const [validatedRows, setValidatedRows] = useState<Row[]>([]);
   const [confirmedToken, setConfirmedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
-  const [result, setResult] = useState<{ invites: number; attempted: number; saved: number; doctors: number; calendarNote: string; saveNote: string } | null>(null);
+  const [result, setResult] = useState<{ invites: number; attempted: number; saved: number; doctors: number; calendarNote: string; saveNote: string; counts?: RotaPublishCounts } | null>(null);
+  // ROTA-03: what sending will change (checked on the server before sending), and whether to replace.
+  const [replaceRange, setReplaceRange] = useState(true);
+  const [preview, setPreview] = useState<{ counts?: RotaPublishCounts; range?: { from: string; to: string } | null; error?: string } | null>(null);
 
   const connect = async () => {
     setSource("google");
@@ -164,6 +167,20 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
     setTotal(rowsToSync.length);
     setProgress(0);
 
+    // ROTA-03 / Rota audit: save ErMate's own rota FIRST; Google Calendar is an optional extra after it.
+    let saved = 0;
+    let doctors = 0;
+    let saveNote = "";
+    let counts: RotaPublishCounts | undefined;
+    try {
+      const pub = await publishRota(rowsToSync.map(r => r.clean as RotaShift), { replace: replaceRange });
+      saved = pub.saved;
+      doctors = pub.doctors;
+      counts = pub.counts;
+    } catch (e: any) {
+      saveNote = e?.message || "Could not save the rota in ErMate.";
+    }
+
     let invites = 0;
     let firstCalendarError = "";
     for (const row of rowsToSync) {
@@ -182,19 +199,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       setProgress(p => p + 1);
     }
 
-    // The ErMate notice and 30-minute ping do not depend on Google Calendar working.
-    let saved = 0;
-    let doctors = 0;
-    let saveNote = "";
-    try {
-      const pub = await publishRota(rowsToSync.map(r => r.clean as RotaShift));
-      saved = pub.saved;
-      doctors = pub.doctors;
-    } catch (e: any) {
-      saveNote = e?.message || "Could not save the rota in ErMate.";
-    }
-
-    setResult({ invites, attempted: rowsToSync.length, saved, doctors, calendarNote: firstCalendarError, saveNote });
+    setResult({ invites, attempted: rowsToSync.length, saved, doctors, calendarNote: firstCalendarError, saveNote, counts });
     setStep("done");
   };
 
@@ -206,6 +211,20 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   const skipped = validatedRows.filter(r => !sendable(r)).length;
   const sendCount = validatedRows.filter(sendable).length;
   const doctorCount = new Set(validatedRows.filter(sendable).map(r => r.matchedEmail)).size;
+
+  // ROTA-03: ask the server what sending would change (new / changed / moved / removed) before sending.
+  const previewKey = step === "review" ? `${replaceRange}|${validatedRows.filter(sendable).map(r => (r.clean as RotaShift)?.startIso + (r.clean as RotaShift)?.doctorEmail).join(",")}` : "";
+  useEffect(() => {
+    if (!previewKey || sendCount === 0) { setPreview(null); return; }
+    let stop = false;
+    setPreview(null);
+    publishRota(validatedRows.filter(sendable).map(r => r.clean as RotaShift), { replace: replaceRange, dryRun: true })
+      .then(p => { if (!stop) setPreview({ counts: p.counts, range: p.range }); })
+      .catch(e => { if (!stop) setPreview({ error: e?.message || "Could not check the changes." }); });
+    return () => { stop = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [previewKey]);
+  const fmtDay = (d: string) => new Date(`${d}T00:00:00+05:30`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6">
@@ -398,6 +417,25 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                   ? <>{sendCount} shift{sendCount === 1 ? "" : "s"} for {doctorCount} doctor{doctorCount === 1 ? "" : "s"} will get a Google Calendar email and an ErMate reminder {ROTA_PING_LEAD_MIN} minutes before each shift.</>
                   : <>{sendCount} shift{sendCount === 1 ? "" : "s"} for {doctorCount} doctor{doctorCount === 1 ? "" : "s"} will get an ErMate notice and a reminder {ROTA_PING_LEAD_MIN} minutes before each shift.</>}
               </p>
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 space-y-1.5" data-testid="rota-change-preview">
+                {preview?.counts ? (
+                  <p className="text-xs text-slate-700 dark:text-slate-200">
+                    <span className="font-bold">What changes{preview.range ? ` (${fmtDay(preview.range.from)} – ${fmtDay(preview.range.to)})` : ""}:</span>{" "}
+                    {preview.counts.new} new · {preview.counts.changed} changed · {preview.counts.moved} moved · {preview.counts.cancelled} removed · {preview.counts.unchanged} unchanged
+                  </p>
+                ) : preview?.error ? (
+                  <p className="text-xs text-rose-600">{preview.error}</p>
+                ) : (
+                  <p className="text-xs text-slate-400">Checking what changes…</p>
+                )}
+                <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" checked={replaceRange} onChange={e => setReplaceRange(e.target.checked)} className="mt-0.5" />
+                  <span>
+                    Replace the rota for these dates. Duties on these dates that are not in this file are cancelled and their
+                    reminders stop. Duties on other dates are not touched.
+                  </span>
+                </label>
+              </div>
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   onClick={onClose}
@@ -446,6 +484,11 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                   ) : (
                     <p className="font-bold">No ErMate reminders were saved.</p>
                   )}
+                  {result.counts && (
+                    <p className="mt-1">
+                      {result.counts.new} new · {result.counts.changed} changed · {result.counts.moved} moved · {result.counts.cancelled} removed · {result.counts.unchanged} unchanged
+                    </p>
+                  )}
                   {source === "google" && <p className="mt-1">Google Calendar invites: {result.invites} of {result.attempted} sent.</p>}
                 </div>
               </div>
@@ -457,8 +500,8 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
               )}
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {source === "google"
-                  ? "If you change the rota later, send it again. ErMate updates the shifts. Google Calendar sends a new invite for each shift, so delete the old events first."
-                  : "If you change the rota later, upload it again. ErMate updates the shifts, so doctors do not get duplicates."}
+                  ? "If you change the rota later, send it again. In ErMate, moved and removed duties are cancelled and their reminders stop. Google Calendar sends a new invite for each changed shift, so delete the old Calendar events yourself."
+                  : "If you change the rota later, upload it again. Moved and removed duties are cancelled and their reminders stop — doctors do not get duplicates."}
               </p>
               <button onClick={finish} className="w-full px-4 py-2.5 text-sm font-bold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800">
                 Done

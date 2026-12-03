@@ -1,40 +1,3542 @@
+import { Router } from "express";
+import { FieldValue } from "firebase-admin/firestore";
+import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChecks.ts";
+import { findExistingHospitalTeam, identityFromUser, hospitalKey, hospitalLockDocIds, conflictingLockEntries } from "../services/hospitalTeamMatch.ts";
+import { randomBytes, createHash } from "crypto";
+import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/firebase-admin.ts";
+import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
+import { normalizeShift, ROTA_MAX_SHIFTS_PER_PUBLISH } from "../../src/lib/rotasync.ts";
+import { planRotaPublish } from "../services/rotaPublish.ts";
+
+export function hashInviteToken(token: string): string {
+  return createHash("sha256").update(token.trim()).digest("hex");
+}
+
+async function getDocWithRestFallback(collectionPath: string, docId: string, authHeader?: string): Promise<{ exists: boolean; data?: any }> {
+  try {
+    const snap = await db.collection(collectionPath).doc(docId).get();
+    return { exists: snap.exists, data: snap.data() };
+  } catch (err: any) {
+    if (authHeader) {
+      try {
+        const restUrl = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/${collectionPath}/${encodeURIComponent(docId)}`;
+        const res = await fetch(restUrl, { headers: { Authorization: authHeader } });
+        if (res.status === 404) return { exists: false };
+        if (res.ok) {
+          const docJson: any = await res.json();
+          const data: Record<string, any> = {};
+          if (docJson.fields) {
+            for (const [key, valObj] of Object.entries<any>(docJson.fields)) {
+              if (valObj.stringValue !== undefined) data[key] = valObj.stringValue;
+              else if (valObj.booleanValue !== undefined) data[key] = valObj.booleanValue;
+              else if (valObj.integerValue !== undefined) data[key] = Number(valObj.integerValue);
+              else if (valObj.doubleValue !== undefined) data[key] = Number(valObj.doubleValue);
+              else if (valObj.nullValue !== undefined) data[key] = null;
+              else data[key] = valObj;
+            }
+          }
+          return { exists: true, data };
+        }
+      } catch (restErr: any) {
+        console.warn(`REST fallback read failed for ${collectionPath}/${docId}:`, restErr.message);
+      }
+    }
+    throw err;
+  }
+}
+
+const router = Router();
 /**
- * The one list of team roles (Teams audit M5, 20 Nov 2026).
- * Used by every role dropdown on the Team page (approve, add clinician, change designation).
- * Every entry, lower-cased, must also be in INVITE_ALLOWED_ROLES in server/routes/team.routes.ts
- * (verify_teams_batch_b.ts checks this), otherwise the server rejects it as "Invalid clinical role".
- *
- * HOD (Neeraj, 20 Nov 2026): the team's own lead/admin can make a member HOD — no platform
- * approval needed. On the server, HOD also makes that member a Team Admin.
+ * ErMate Teams launch (Nov 2026): a team created in the app, and members its lead approves, work at once.
+ * The institution badge is separate: verificationStatus stays "unverified" until a platform admin verifies it.
+ * Set to false to go back to "unverified until a platform admin verifies".
  */
-export const TEAM_ROLE_OPTIONS: string[] = [
-  "HOD",
-  "Emergency Physician",
-  "Consultant",
-  "Senior Consultant",
-  "Senior Resident",
-  "Resident",
-  "EM Resident",
-  "EM Intern",
-  "Medical Officer",
-  "Fellow",
-  "Staff Nurse",
-  "Clinical Pharmacist",
-  "Scribe Specialist",
-];
+const AUTO_VERIFY_SELF_SERVE_TEAMS = true;
 
-/** Display label for a stored role (the server may store it lower-cased, e.g. "senior consultant"). */
-export function teamRoleLabel(role: unknown): string {
-  const raw = String(role || "").trim();
-  if (!raw) return "";
-  const match = TEAM_ROLE_OPTIONS.find((r) => r.toLowerCase() === raw.toLowerCase().replace(/_/g, " "));
-  if (match) return match;
-  if (/^hod\b/i.test(raw)) return "HOD";
-  return raw.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const PLATFORM_ADMIN_EMAIL = "varahgrp@gmail.com";
+
+const EXACT_ADMIN_ROLES = new Set([
+  "hod",
+  "hod / department lead",
+  "hod / shift lead"
+]);
+
+const INVITE_ALLOWED_ROLES = new Set([
+  "resident",
+  "consultant",
+  "senior consultant",
+  "em resident",
+  "em intern",
+  "em_physician",
+  "emergency physician",
+  "nurse",
+  "doctor",
+  "fellow",
+  "medical_officer",
+  "medical officer",
+  "scribe specialist",
+  // Teams audit M5: roles offered by the Team page dropdowns (src/lib/teamRoles.ts) that were missing.
+  "senior resident",
+  "staff nurse",
+  "clinical pharmacist",
+  "hod",
+  "hod / department lead",
+  "hod / shift lead",
+  "emt",
+  "other",
+  // Step 1 Team fix (2 Dec 2026): designations offered at signup, so a join request keeps them
+  // instead of being silently turned into "resident".
+  "postgraduate resident",
+  "nursing in-charge",
+  "paramedic",
+  "other healthcare staff"
+]);
+
+function isExactHospitalAdminRole(role?: string): boolean {
+  if (!role) return false;
+  return EXACT_ADMIN_ROLES.has(role.trim().toLowerCase());
 }
 
-/** Dropdown options for a member: the shared list, plus their current role if it is something else (e.g. HOD). */
-export function teamRoleOptionsFor(currentRole: unknown): string[] {
-  const label = teamRoleLabel(currentRole);
-  return label && !TEAM_ROLE_OPTIONS.includes(label) ? [label, ...TEAM_ROLE_OPTIONS] : TEAM_ROLE_OPTIONS;
+/**
+ * One active-status check for every team action. Saved data holds several spellings
+ * ("active", "Active", "Active (Joined)", "active (joined)"...). Comparing to a single spelling
+ * left "Active (Joined)" members unable to leave, be removed or change role, and let them
+ * create or join a second team, overwriting the membership they already had.
+ */
+function isActiveStatus(status: unknown): boolean {
+  const s = String(status || "").trim().toLowerCase();
+  return s === "active" || s === "active (joined)";
 }
+
+function isVerifiedHod(member: any): boolean {
+  if (!member) return false;
+  return (
+    isActiveStatus(member.status) &&
+    member.membershipVerified === true &&
+    isExactHospitalAdminRole(member.role) &&
+    !!member.hospitalId
+  );
+}
+
+function isTeamAdmin(member: any): boolean {
+  if (!member) return false;
+  const status = String(member.status || "").trim().toLowerCase();
+  if (status !== "active" && status !== "active (joined)") return false;
+  if (member.isTeamAdmin === true || member.teamRole === "admin" || member.isAdmin === true) {
+    return true;
+  }
+  // Backward compatibility: existing active verified HODs are also team admins
+  if (member.membershipVerified === true && isExactHospitalAdminRole(member.role)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Step 2 Team fix (2 Dec 2026) — one rule for taking Team Admin away.
+ * isTeamAdmin() above accepts four signals (isTeamAdmin, teamRole "admin", legacy isAdmin,
+ * verified HOD designation). Taking admin away must clear all the flags, and an HOD keeps admin
+ * because HOD means Team Admin (Neeraj, 20 Nov 2026) — the designation must change first.
+ */
+const ADMIN_FLAGS_OFF = { isTeamAdmin: false, teamRole: "member", isAdmin: false };
+const ADMIN_FLAGS_ON = { isTeamAdmin: true, teamRole: "admin" };
+const HOD_KEEPS_ADMIN_MSG =
+  "An HOD is always a Team Admin. Change their designation from HOD first, then remove admin.";
+
+/** Throws unless at least one OTHER active Team Admin exists in the team. Call inside a transaction, before any write. */
+async function assertAnotherAdminInTx(tx: any, teamId: string, excludeUid: string): Promise<void> {
+  if (!teamId) throw new Error("Team not found for this member.");
+  const byHospitalId = await tx.get(db.collection("team_members").where("hospitalId", "==", teamId));
+  const byTeamId = await tx.get(db.collection("team_members").where("teamId", "==", teamId));
+  const seen = new Set<string>();
+  let others = 0;
+  for (const d of [...byHospitalId.docs, ...byTeamId.docs]) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
+    if (d.id !== excludeUid && isTeamAdmin(d.data())) others++;
+  }
+  if (others === 0) {
+    throw new Error("Cannot remove the only Team Admin. Appoint another Team Admin first.");
+  }
+}
+
+/**
+ * PAY-TEAM-10 (2 Dec 2026): a doctor's OWN ₹300 seat must survive leaving / removal. Seats bought before
+ * users.selfSeatUntil existed live only on team_members (teamPlanSource "self"). Returns the users patch
+ * that keeps the later of the two dates (idempotent), or null. Call with data read in the same transaction.
+ */
+function keepOwnSeatPatch(member: any, user: any): { selfSeatUntil: string } | null {
+  if (member?.teamPlanSource !== "self") return null;
+  const seat = Date.parse(String(member?.teamPlanUntil || ""));
+  if (!Number.isFinite(seat) || seat <= Date.now()) return null;
+  const onUser = Date.parse(String(user?.selfSeatUntil || ""));
+  if (Number.isFinite(onUser) && onUser >= seat) return null;
+  return { selfSeatUntil: new Date(seat).toISOString() };
+}
+
+function isPlatformAdminReq(req: AuthRequest): boolean {
+  const email = (req.user?.email || "").trim().toLowerCase();
+  return email === PLATFORM_ADMIN_EMAIL;
+}
+
+function nowIso(): string {
+  return new Date().toISOString();
+}
+
+// ── GET /invite-preview/:token ───────────────────────────────────────────────
+router.get("/invite-preview/:token", async (req, res) => {
+  try {
+    const { token } = req.params;
+    if (!token) return res.status(400).json({ error: "Token is required." });
+
+    const cleanToken = String(token).trim();
+    const tokenHash = hashInviteToken(cleanToken);
+    let inviteDoc = await db.collection("teamInvites").doc(tokenHash).get();
+    if (!inviteDoc.exists) {
+      inviteDoc = await db.collection("teamInvites").doc(cleanToken).get();
+    }
+    if (!inviteDoc.exists) {
+      return res.status(404).json({ error: "Invite not found or expired." });
+    }
+
+    const data = inviteDoc.data()!;
+    if (data.revoked) {
+      return res.status(400).json({ error: "Invite has been revoked." });
+    }
+    if (data.expiresAt && new Date(data.expiresAt) <= new Date()) {
+      return res.status(400).json({ error: "Invite has expired." });
+    }
+    if (typeof data.maxUses === "number" && (data.usedCount || 0) >= data.maxUses) {
+      return res.status(400).json({ error: "Invite usage limit exceeded." });
+    }
+
+    return res.json({
+      valid: true,
+      teamId: data.teamId || data.hospitalId || "",
+      teamName: data.teamName || data.hospitalName || "",
+      hospitalName: data.hospitalName || "",
+      department: data.department || "Emergency Medicine",
+      role: data.role || "resident",
+      expiresAt: data.expiresAt
+    });
+  } catch (error: any) {
+    console.error("Error previewing invite:", error);
+    return res.status(400).json({ error: error.message || "Failed to load invite preview." });
+  }
+});
+
+// All subsequent routes require authentication
+router.use(requireAuth);
+
+router.post("/create-invite", async (req: AuthRequest, res) => {
+  try {
+    const { invitedEmail, role, maxUses, expiresHours, hospitalId, hospitalName } = req.body || {};
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    let callerHospitalId = "";
+    let callerHospitalName = "";
+    let callerTeamName = "";
+    let callerDepartment = "Emergency Medicine";
+
+    if (!isAdmin) {
+      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins can create invites." });
+      }
+      const caller = callerSnap.data!;
+      if (!isTeamAdmin(caller)) {
+        return res.status(403).json({ error: "Only Team Admins can create invites." });
+      }
+      callerHospitalId = caller.hospitalId;
+      callerHospitalName = caller.hospitalName || caller.hospital || "";
+      callerTeamName = caller.teamName || callerHospitalName;
+      callerDepartment = caller.department || "Emergency Medicine";
+    } else {
+      const requestedHospitalId = String(hospitalId || "").trim();
+      const requestedHospitalName = String(hospitalName || "").trim();
+
+      if (!requestedHospitalId || !requestedHospitalName) {
+        return res.status(400).json({
+          error: "Platform admin invites require both hospitalId and hospitalName."
+        });
+      }
+
+      callerHospitalId = requestedHospitalId;
+      callerHospitalName = requestedHospitalName;
+      callerTeamName = requestedHospitalName;
+    }
+
+    let targetRole = "resident";
+    if (role) {
+      const normRole = String(role).trim().toLowerCase();
+      if (!INVITE_ALLOWED_ROLES.has(normRole)) {
+        return res.status(400).json({
+          error: `Role "${role}" is not permitted for invitation.`
+        });
+      }
+      targetRole = normRole;
+    }
+
+    const token = `inv_${randomBytes(16).toString("hex")}`;
+    const tokenHash = hashInviteToken(token);
+    // Requirement A.5 & G.4: Invitation link valid for exactly six hours (6 hours)
+    const hours = 6;
+    const expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
+    const uses = typeof maxUses === "number" && maxUses > 0 ? maxUses : null;
+
+    // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
+    const inviteDoc: any = {
+      id: tokenHash,
+      tokenHash,
+      teamId: callerHospitalId,
+      hospitalId: callerHospitalId,
+      hospitalName: callerHospitalName,
+      teamName: callerTeamName,
+      department: callerDepartment,
+      role: targetRole,
+      invitedEmail: invitedEmail ? String(invitedEmail).trim().toLowerCase() : null,
+      maxUses: uses,
+      usedCount: 0,
+      revoked: false,
+      isReusable: true,
+      expiresAt,
+      createdAt: nowIso(),
+      createdByUid: uid,
+      createdByPlatformAdmin: isAdmin
+    };
+
+    try {
+      const inviteRef = db.collection("teamInvites").doc(tokenHash);
+      const auditRef = db.collection("teamAuditLog").doc();
+      const teamRef = db.collection("teams").doc(callerHospitalId);
+
+      const batch = db.batch();
+      batch.set(inviteRef, inviteDoc);
+      batch.set(teamRef, {
+        activeInviteTokenHash: tokenHash,
+        activeInviteExpiresAt: expiresAt,
+        updatedAt: nowIso()
+      }, { merge: true });
+
+      // Security requirement: Never place raw invitation tokens in audit logs!
+      batch.set(auditRef, {
+        id: auditRef.id,
+        eventType: "TEAM_INVITE_CREATED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        actorType: isAdmin ? "platform_admin" : "team_admin",
+        hospitalId: callerHospitalId,
+        hospitalName: callerHospitalName,
+        targetEmail: invitedEmail ? String(invitedEmail).trim().toLowerCase() : null,
+        targetRole: targetRole,
+        expiresAt: expiresAt,
+        createdAt: nowIso()
+      });
+      await batch.commit();
+    } catch (batchError: any) {
+      console.warn("Batch commit fallback:", batchError.message);
+      // Fallback: write doc directly
+      await db.collection("teamInvites").doc(tokenHash).set(inviteDoc);
+    }
+
+    return res.json({
+      success: true,
+      token,
+      expiresAt,
+      role: targetRole,
+      hospitalName: callerHospitalName,
+      teamName: callerTeamName
+    });
+  } catch (error: any) {
+    console.error("Error creating invite:", error);
+    return res.status(400).json({ error: error.message || "Failed to create invite." });
+  }
+});
+
+// ── POST /revoke-invite ─────────────────────────────────────────────────────
+router.post("/revoke-invite", async (req: AuthRequest, res) => {
+  try {
+    const { token } = req.body || {};
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    if (!token) {
+      return res.status(400).json({ error: "Token is required." });
+    }
+
+    const rawToken = String(token).trim();
+    const tokenHash = hashInviteToken(rawToken);
+    let inviteRef = db.collection("teamInvites").doc(tokenHash);
+    let inviteSnap = await inviteRef.get();
+    if (!inviteSnap.exists) {
+      inviteRef = db.collection("teamInvites").doc(rawToken);
+      inviteSnap = await inviteRef.get();
+    }
+    if (!inviteSnap.exists) {
+      return res.status(404).json({ error: "Invitation not found." });
+    }
+
+    const invite = inviteSnap.data()!;
+    if (!isAdmin) {
+      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins can revoke invites." });
+      }
+      const caller = callerSnap.data!;
+      const callerTeamId = caller.teamId || caller.hospitalId;
+      if (!isTeamAdmin(caller) || callerTeamId !== invite.hospitalId) {
+        return res.status(403).json({ error: "You are not authorized to revoke invites for this team." });
+      }
+    }
+
+    await inviteRef.update({
+      revoked: true,
+      revokedAt: nowIso(),
+      revokedByUid: uid
+    });
+
+    if (invite.hospitalId) {
+      const teamRef = db.collection("teams").doc(invite.hospitalId);
+      await teamRef.set({
+        activeInviteToken: null,
+        activeInviteTokenHash: null,
+        activeInviteExpiresAt: null,
+        updatedAt: nowIso()
+      }, { merge: true }).catch(() => {});
+    }
+
+    const auditRef = db.collection("teamAuditLog").doc();
+    await auditRef.set({
+      id: auditRef.id,
+      eventType: "TEAM_INVITE_REVOKED",
+      actorUid: uid,
+      actorEmail: (req.user?.email || "").trim().toLowerCase(),
+      hospitalId: invite.hospitalId,
+      createdAt: nowIso()
+    }).catch(() => {});
+
+    return res.json({ success: true, message: "Invitation link revoked successfully." });
+  } catch (error: any) {
+    console.error("Error revoking invite:", error);
+    return res.status(400).json({ error: error.message || "Failed to revoke invitation." });
+  }
+});
+
+// ── POST /regenerate-invite ─────────────────────────────────────────────────
+router.post("/regenerate-invite", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const { hospitalId, role } = req.body || {};
+
+    let callerHospitalId = "";
+    let callerHospitalName = "";
+    let callerTeamName = "";
+    let callerDepartment = "Emergency Medicine";
+
+    if (!isAdmin) {
+      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
+      }
+      const caller = callerSnap.data!;
+      if (!isTeamAdmin(caller)) {
+        return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
+      }
+      callerHospitalId = caller.teamId || caller.hospitalId;
+      callerHospitalName = caller.hospitalName || caller.hospital || "";
+      callerTeamName = caller.teamName || callerHospitalName;
+      callerDepartment = caller.department || "Emergency Medicine";
+    } else {
+      callerHospitalId = String(hospitalId || "").trim();
+      if (!callerHospitalId) {
+        return res.status(400).json({ error: "hospitalId is required." });
+      }
+      const teamSnap = await db.collection("teams").doc(callerHospitalId).get();
+      if (teamSnap.exists) {
+        const tData = teamSnap.data()!;
+        callerHospitalName = tData.hospitalName || callerHospitalId;
+        callerTeamName = tData.teamName || callerHospitalName;
+        callerDepartment = tData.department || "Emergency Medicine";
+      } else {
+        callerHospitalName = callerHospitalId;
+        callerTeamName = callerHospitalId;
+      }
+    }
+
+    if (!callerHospitalId) {
+      return res.status(400).json({ error: "Could not resolve team ID for invitation regeneration." });
+    }
+
+    // 1. Revoke existing active invite for this team
+    const teamRef = db.collection("teams").doc(callerHospitalId);
+    const teamSnap = await teamRef.get();
+    if (teamSnap.exists) {
+      const oldHash = teamSnap.data()?.activeInviteTokenHash;
+      const oldToken = teamSnap.data()?.activeInviteToken;
+      if (oldHash) {
+        await db.collection("teamInvites").doc(oldHash).update({
+          revoked: true,
+          revokedAt: nowIso(),
+          revokedByUid: uid
+        }).catch(() => {});
+      }
+      if (oldToken) {
+        await db.collection("teamInvites").doc(oldToken).update({
+          revoked: true,
+          revokedAt: nowIso(),
+          revokedByUid: uid
+        }).catch(() => {});
+      }
+    }
+
+    // 2. Generate new secure 6-hour token (Requirement A.5 & G.4)
+    const token = `inv_${randomBytes(16).toString("hex")}`;
+    const tokenHash = hashInviteToken(token);
+    const hours = 6;
+    const expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
+    const now = nowIso();
+
+    // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
+    const inviteDoc: any = {
+      id: tokenHash,
+      tokenHash,
+      teamId: callerHospitalId,
+      hospitalId: callerHospitalId,
+      hospitalName: callerHospitalName,
+      teamName: callerTeamName,
+      department: callerDepartment,
+      role: role || "resident",
+      maxUses: null,
+      usedCount: 0,
+      revoked: false,
+      isReusable: true,
+      expiresAt,
+      createdAt: now,
+      createdByUid: uid,
+      createdByPlatformAdmin: isAdmin
+    };
+
+    const inviteRef = db.collection("teamInvites").doc(tokenHash);
+    const auditRef = db.collection("teamAuditLog").doc();
+
+    const batch = db.batch();
+    batch.set(inviteRef, inviteDoc);
+    batch.set(teamRef, {
+      activeInviteTokenHash: tokenHash,
+      activeInviteExpiresAt: expiresAt,
+      updatedAt: now
+    }, { merge: true });
+
+    // Security: Never place raw token in audit log
+    batch.set(auditRef, {
+      id: auditRef.id,
+      eventType: "TEAM_INVITE_REGENERATED",
+      actorUid: uid,
+      actorEmail: (req.user?.email || "").trim().toLowerCase(),
+      actorType: isAdmin ? "platform_admin" : "team_admin",
+      hospitalId: callerHospitalId,
+      expiresAt,
+      createdAt: now
+    });
+
+    await batch.commit();
+
+    return res.json({
+      success: true,
+      token,
+      expiresAt,
+      hospitalName: callerHospitalName,
+      teamName: callerTeamName,
+      message: "New invitation link generated successfully."
+    });
+  } catch (error: any) {
+    console.error("Error regenerating invite:", error);
+    return res.status(400).json({ error: error.message || "Failed to regenerate invitation." });
+  }
+});
+
+// ── POST /accept-invite ─────────────────────────────────────────────────────
+// TEAM-04 (2 Dec 2026): ONE invitation check for both /accept-invite and /request-join with a token
+// (expiry, revocation, email restriction, verified email, max uses, creator authority, use counted
+// in a transaction). Admin approval is still always required.
+router.post("/accept-invite", (req: AuthRequest, res) => handleAcceptInvite(req, res));
+
+async function handleAcceptInvite(req: AuthRequest, res: any) {
+  try {
+    const { token } = req.body || {};
+    const uid = req.user!.uid;
+    const userEmail = (req.user!.email || "").trim().toLowerCase();
+
+    if (!token) return res.status(400).json({ error: "Invite token is required." });
+
+    const rawToken = String(token).trim();
+    const tokenHash = hashInviteToken(rawToken);
+    let inviteRef = db.collection("teamInvites").doc(tokenHash);
+    let inviteSnap = await inviteRef.get();
+    if (!inviteSnap.exists) {
+      inviteRef = db.collection("teamInvites").doc(rawToken);
+      inviteSnap = await inviteRef.get();
+    }
+
+    if (!inviteSnap.exists) {
+      return res.status(400).json({ error: "Invalid invite token." });
+    }
+
+    const invite = inviteSnap.data()!;
+
+    if (invite.revoked) {
+      return res.status(400).json({ error: "This invite has been revoked." });
+    }
+    if (invite.expiresAt && new Date(invite.expiresAt) <= new Date()) {
+      return res.status(400).json({ error: "This invite has expired." });
+    }
+    if (typeof invite.maxUses === "number" && (invite.usedCount || 0) >= invite.maxUses) {
+      return res.status(400).json({ error: "This invite has exceeded its maximum allowed uses." });
+    }
+
+   if (invite.invitedEmail) {
+  const targetEmail =
+    String(invite.invitedEmail)
+      .trim()
+      .toLowerCase();
+
+  /*
+   * Email-restricted hospital invitations require
+   * proof that the authenticated Firebase email
+   * has actually been verified.
+   *
+   * This does NOT block normal ErMate login for
+   * legacy/unverified independent users.
+   */
+  if (req.user!.email_verified !== true) {
+    return res.status(403).json({
+      error:
+        "Please verify your email address before accepting this department invitation."
+    });
+  }
+
+  if (targetEmail !== userEmail) {
+    return res.status(400).json({
+      error:
+        "This invite is restricted to a different email address."
+    });
+  }
+}
+
+    // Provenance verification
+    if (invite.createdByPlatformAdmin === true) {
+      if (!invite.createdByUid) {
+        return res.status(400).json({ error: "Platform admin invite missing creator UID." });
+      }
+      try {
+        const creatorAuth = await adminAuth.getUser(invite.createdByUid);
+        const creatorEmail = (creatorAuth.email || "").trim().toLowerCase();
+        if (creatorAuth.uid !== invite.createdByUid || creatorEmail !== PLATFORM_ADMIN_EMAIL) {
+          return res.status(400).json({ error: "Invite creator is not the configured platform admin." });
+        }
+      } catch (authErr: any) {
+        return res.status(400).json({ error: "Invite creator is not the configured platform admin." });
+      }
+    } else {
+      if (!invite.createdByUid) {
+        return res.status(400).json({ error: "Invite creator UID is missing." });
+      }
+      const creatorSnap = await db.collection("team_members").doc(invite.createdByUid).get();
+      if (!creatorSnap.exists) {
+        return res.status(400).json({ error: "Invite creator membership not found." });
+      }
+      const creator = creatorSnap.data()!;
+      const creatorStatus = String(creator.status || "").trim().toLowerCase();
+      if (creatorStatus !== "active" && creatorStatus !== "active (joined)") {
+        return res.status(400).json({ error: "Invite creator is not active." });
+      }
+      if (!isTeamAdmin(creator)) {
+        return res.status(400).json({ error: "Invite creator does not have Team Admin role." });
+      }
+      const creatorTeamId = creator.teamId || creator.hospitalId;
+      if (!creatorTeamId || creatorTeamId !== invite.hospitalId) {
+        return res.status(400).json({ error: "Invite creator does not belong to the invited team." });
+      }
+    }
+
+    await db.runTransaction(async (tx) => {
+      const invTx = await tx.get(inviteRef);
+      if (!invTx.exists) throw new Error("Invite does not exist.");
+      const currentInv = invTx.data()!;
+      if (currentInv.revoked) throw new Error("Invite was revoked.");
+      if (currentInv.expiresAt && new Date(currentInv.expiresAt) <= new Date()) throw new Error("Invite expired.");
+      if (typeof currentInv.maxUses === "number" && (currentInv.usedCount || 0) >= currentInv.maxUses) {
+        throw new Error("Invite usage limit reached.");
+      }
+
+      if (currentInv.invitedEmail) {
+        const currentTargetEmail = String(currentInv.invitedEmail).trim().toLowerCase();
+        if (req.user!.email_verified !== true) {
+          throw new Error("Please verify your email address before accepting this department invitation.");
+        }
+        if (currentTargetEmail !== userEmail) {
+          throw new Error("This invite is restricted to a different email address.");
+        }
+      }
+
+      // Designation: an email-restricted invite keeps the role the admin chose. A general team link
+      // keeps the doctor's own designation as a request; the admin still picks the role on approval.
+      const inviteRole = String(currentInv.role || "resident").trim().toLowerCase();
+      const askedRole = String(req.body?.role || "").trim().toLowerCase();
+      const normalizedInviteRole =
+        !currentInv.invitedEmail && askedRole && INVITE_ALLOWED_ROLES.has(askedRole) ? askedRole : inviteRole;
+
+      const memberRef = db.collection("team_members").doc(uid);
+      const existingMemberSnap = await tx.get(memberRef);
+
+      if (existingMemberSnap.exists) {
+        const existingMember = existingMemberSnap.data()!;
+        if (isActiveStatus(existingMember.status)) {
+          throw new Error("You already have an active hospital membership. Leave your current team before requesting to join another team.");
+        }
+        if (existingMember.status === "pending_approval") {
+          return;
+        }
+
+        const historyRef = memberRef.collection("history").doc();
+        tx.set(historyRef, {
+          ...existingMember,
+          archivedAt: nowIso(),
+          archivedReason: "replaced_by_invite"
+        });
+      }
+
+      tx.update(inviteRef, {
+        usedCount: (currentInv.usedCount || 0) + 1,
+        lastUsedAt: nowIso(),
+        updatedAt: nowIso()
+      });
+
+      // Opening/accepting link sets status to pending_approval. Admin approval required!
+      tx.set(memberRef, {
+        id: uid,
+        uid: uid,
+        email: userEmail,
+        name: req.user!.name || userEmail.split("@")[0],
+        teamId: currentInv.teamId || currentInv.hospitalId,
+        hospitalId: currentInv.hospitalId,
+        hospitalName: currentInv.hospitalName || "",
+        hospital: currentInv.hospitalName || "",
+        teamName: currentInv.teamName || currentInv.hospitalName || "",
+        department: currentInv.department || "Emergency Medicine",
+        role: normalizedInviteRole,
+        isTeamAdmin: false,
+        teamRole: "member",
+        status: "pending_approval",
+        requestProvenance: "authenticated_join_request",
+        membershipVerified: false,
+        requestedAt: nowIso(),
+        updatedAt: nowIso(),
+        inviteTokenHash: hashInviteToken(String(token).trim()),
+        invitedByUid: currentInv.createdByUid || null
+      });
+
+      // Never elevate subscription automatically upon accepting invitation
+      const acceptanceAuditRef = db.collection("teamAuditLog").doc();
+      tx.set(acceptanceAuditRef, {
+        id: acceptanceAuditRef.id,
+        eventType: "TEAM_JOIN_REQUESTED",
+        actorUid: uid,
+        actorEmail: userEmail,
+        actorType: "applicant",
+        hospitalId: currentInv.hospitalId,
+        hospitalName: currentInv.hospitalName || "",
+        targetUid: uid,
+        targetEmail: userEmail,
+        targetRole: normalizedInviteRole,
+        invitedByUid: currentInv.createdByUid || null,
+        membershipVerified: false,
+        createdAt: nowIso()
+      });
+    });
+
+    return res.json({
+      success: true,
+      message: "Join request submitted. Waiting for Admin approval.",
+      status: "pending_approval"
+    });
+  } catch (error: any) {
+    console.error("Error accepting invite:", error);
+    return res.status(400).json({ error: error.message || "Failed to submit join request." });
+  }
+}
+
+// ── POST /request-join ───────────────────────────────────────────────────────
+router.post("/request-join", async (req: AuthRequest, res) => {
+  try {
+    const { hospitalId, hospitalName, role, token } = req.body || {};
+    const uid = req.user!.uid;
+    const email = (req.user!.email || "").trim().toLowerCase();
+
+    // TEAM-04: a pasted invitation link goes through the full invitation check.
+    if (token) {
+      return handleAcceptInvite(req, res);
+    }
+
+    let requestedHospitalId = String(hospitalId || "").trim();
+    let requestedHospitalName = String(hospitalName || "").trim();
+    let requestedTeamName = requestedHospitalName;
+    let requestedDepartment = "Emergency Medicine";
+
+    if (token) {
+      const cleanToken = String(token).trim();
+      const tokenHash = hashInviteToken(cleanToken);
+      let inviteSnap = await db.collection("teamInvites").doc(tokenHash).get();
+      if (!inviteSnap.exists) {
+        inviteSnap = await db.collection("teamInvites").doc(cleanToken).get();
+      }
+      if (!inviteSnap.exists) {
+        return res.status(400).json({ error: "Invalid or expired invitation token." });
+      }
+      const invite = inviteSnap.data()!;
+      if (invite.revoked) return res.status(400).json({ error: "Invitation was revoked." });
+      if (invite.expiresAt && new Date(invite.expiresAt) <= new Date()) {
+        return res.status(400).json({ error: "Invitation has expired." });
+      }
+      requestedHospitalId = invite.hospitalId;
+      requestedHospitalName = invite.hospitalName || "";
+      requestedTeamName = invite.teamName || invite.hospitalName || "";
+      requestedDepartment = invite.department || "Emergency Medicine";
+    } else if (requestedHospitalId) {
+      // Request to join a team found for the doctor's hospital (no link). The team must exist;
+      // its own names are used, never the ones sent by the app. The team's admin still approves.
+      const teamSnap = await db.collection("teams").doc(requestedHospitalId).get();
+      if (!teamSnap.exists) {
+        return res.status(404).json({ error: "That team was not found." });
+      }
+      const team = teamSnap.data()!;
+      requestedHospitalName = String(team.hospitalName || "");
+      requestedTeamName = String(team.teamName || team.hospitalName || "");
+      requestedDepartment = String(team.department || "Emergency Medicine");
+    }
+
+    if (!requestedHospitalId) {
+      return res.status(400).json({
+        error: "Hospital ID or invitation token is required."
+      });
+    }
+
+    const memberRef = db.collection("team_members").doc(uid);
+
+    let safeRole = "resident";
+    if (role) {
+      const normRole = String(role).trim().toLowerCase();
+      if (INVITE_ALLOWED_ROLES.has(normRole)) {
+        safeRole = normRole;
+      }
+    }
+
+    await db.runTransaction(async (tx) => {
+      const currentSnap = await tx.get(memberRef);
+
+      if (currentSnap.exists) {
+        const current = currentSnap.data()!;
+
+        if (isActiveStatus(current.status)) {
+          throw new Error(
+            "You already have an active verified hospital membership. Leave your current team first."
+          );
+        }
+
+        if (current.status === "pending_approval") {
+          return;
+        }
+
+        const historyRef = memberRef.collection("history").doc();
+        tx.set(historyRef, {
+          ...current,
+          archivedAt: nowIso(),
+          archivedReason: "replaced_by_join_request"
+        });
+      }
+
+      tx.set(memberRef, {
+        id: uid,
+        uid: uid,
+        email,
+        name: req.user!.name || email.split("@")[0],
+        teamId: requestedHospitalId,
+        hospitalId: requestedHospitalId,
+        hospitalName: requestedHospitalName,
+        hospital: requestedHospitalName,
+        teamName: requestedTeamName,
+        department: requestedDepartment,
+        role: safeRole,
+        isTeamAdmin: false,
+        teamRole: "member",
+        status: "pending_approval",
+        requestProvenance: "authenticated_join_request",
+        membershipVerified: false,
+        requestedAt: nowIso(),
+        updatedAt: nowIso()
+      });
+  /*
+ * Security audit:
+ * Record the authenticated clinician's department
+ * join request in the SAME transaction.
+ */
+const joinAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  joinAuditRef,
+  {
+    id: joinAuditRef.id,
+
+    eventType:
+      "TEAM_JOIN_REQUESTED",
+
+    actorUid:
+      uid,
+
+    actorEmail:
+      email,
+
+    actorType:
+      "applicant",
+
+    hospitalId:
+      requestedHospitalId,
+
+    hospitalName:
+      requestedHospitalName,
+
+    targetUid:
+      uid,
+
+    targetEmail:
+      email,
+
+    targetRole:
+      safeRole,
+
+    requestProvenance:
+      "authenticated_join_request",
+
+    membershipVerified:
+      false,
+
+    previousMembershipArchived:
+      currentSnap.exists,
+
+    createdAt:
+      nowIso()
+  }
+);
+});
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error requesting to join:", error);
+    return res.status(400).json({ error: error.message || "Failed to submit join request." });
+  }
+});
+// ── POST /cancel-request ────────────────────────────────────────────────────
+router.post("/cancel-request", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const memberRef = db.collection("team_members").doc(uid);
+
+    await db.runTransaction(async (tx) => {
+      const memberSnap = await tx.get(memberRef);
+
+      if (!memberSnap.exists) {
+        throw new Error("No pending join request found.");
+      }
+
+      const member = memberSnap.data()!;
+
+      if (
+        member.status !== "pending_approval" ||
+        member.requestProvenance !== "authenticated_join_request" ||
+        member.membershipVerified === true
+      ) {
+        throw new Error(
+          "No pending join request is available to cancel."
+        );
+      }
+
+      if (
+        member.uid !== uid ||
+        memberSnap.id !== uid
+      ) {
+        throw new Error(
+          "Membership identity does not match the authenticated user."
+        );
+      }
+
+      tx.update(memberRef, {
+        status: "cancelled",
+        cancelledAt: nowIso(),
+        cancelledByUid: uid,
+        updatedAt: nowIso()
+      });
+      /*
+ * Security audit:
+ * Record cancellation of the clinician's pending
+ * department join request in the SAME transaction.
+ */
+const cancelAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  cancelAuditRef,
+  {
+    id: cancelAuditRef.id,
+
+    eventType:
+      "TEAM_JOIN_REQUEST_CANCELLED",
+
+    actorUid:
+      uid,
+
+    actorEmail:
+      (req.user?.email || member.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      "applicant",
+
+    hospitalId:
+      member.hospitalId || "",
+
+    hospitalName:
+      member.hospitalName ||
+      member.hospital ||
+      "",
+
+    targetUid:
+      uid,
+
+    targetEmail:
+      (member.email || req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    targetRole:
+      member.role || "",
+
+    previousStatus:
+      "pending_approval",
+
+    newStatus:
+      "cancelled",
+
+    requestProvenance:
+      member.requestProvenance ||
+      "authenticated_join_request",
+
+    membershipVerified:
+      false,
+
+    createdAt:
+      nowIso()
+  }
+);
+    });
+
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error cancelling join request:", error);
+
+    return res.status(400).json({
+      error:
+        error.message ||
+        "Failed to cancel join request."
+    });
+  }
+});
+// ── POST /approve-member ────────────────────────────────────────────────────
+router.post("/approve-member", async (req: AuthRequest, res) => {
+  try {
+    const {
+      memberId,
+      hospitalId,
+      hospitalName
+    } = req.body || {};
+
+    const callerUid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    if (!memberId) {
+      return res.status(400).json({
+        error: "memberId is required."
+      });
+    }
+
+    if (callerUid === String(memberId)) {
+      return res.status(400).json({
+        error: "Applicants cannot approve their own request."
+      });
+    }
+
+    // Platform admin must explicitly choose the hospital.
+    // Never trust the applicant's requested hospital as platform authority.
+    const requestedHospitalId =
+      isAdmin ? String(hospitalId || "").trim() : "";
+
+    const requestedHospitalName =
+      isAdmin ? String(hospitalName || "").trim() : "";
+
+    if (
+      isAdmin &&
+      (!requestedHospitalId || !requestedHospitalName)
+    ) {
+      return res.status(400).json({
+        error:
+          "Platform admin approval requires both hospitalId and hospitalName."
+      });
+    }
+
+    const targetRef =
+      db.collection("team_members").doc(String(memberId));
+
+    // Initial validation before Firebase Auth lookup.
+    const targetSnap = await targetRef.get();
+
+    if (!targetSnap.exists) {
+      return res.status(404).json({
+        error: "Member not found."
+      });
+    }
+
+    const target = targetSnap.data()!;
+
+    if (target.status !== "pending_approval") {
+      return res.status(400).json({
+        error: "Member is not pending approval."
+      });
+    }
+
+    if (
+      target.requestProvenance !==
+      "authenticated_join_request"
+    ) {
+      return res.status(400).json({
+        error: "Invalid request provenance."
+      });
+    }
+
+    if (target.membershipVerified === true) {
+      return res.status(400).json({
+        error: "Member is already verified."
+      });
+    }
+
+    if (
+      String(memberId) !== target.uid ||
+      targetRef.id !== target.uid
+    ) {
+      return res.status(400).json({
+        error:
+          "Target document ID does not match target.uid."
+      });
+    }
+
+    // Verify applicant identity against Firebase Auth.
+    let authUser: any;
+
+    try {
+      authUser = await adminAuth.getUser(target.uid);
+    } catch (e: any) {
+      return res.status(400).json({
+        error:
+          `Applicant does not exist in Firebase Auth: ${e.message}`
+      });
+    }
+
+    if (
+      !authUser ||
+      authUser.uid !== target.uid
+    ) {
+      return res.status(400).json({
+        error:
+          "Target UID does not match Firebase Auth UID."
+      });
+    }
+
+    const authEmail =
+      (authUser.email || "")
+        .trim()
+        .toLowerCase();
+
+    const targetEmail =
+      (target.email || "")
+        .trim()
+        .toLowerCase();
+
+    if (
+      !authEmail ||
+      authEmail !== targetEmail
+    ) {
+      return res.status(400).json({
+        error:
+          "Target email does not match Firebase Auth email."
+      });
+    }
+
+    /*
+     * Final authorization and activation happen transactionally.
+     *
+     * This prevents a join request, caller role, hospital,
+     * membership state, or verification state from changing
+     * between the earlier checks and activation.
+     */
+    await db.runTransaction(async (tx) => {
+      const latestTargetSnap =
+        await tx.get(targetRef);
+
+      if (!latestTargetSnap.exists) {
+        throw new Error(
+          "Member request no longer exists."
+        );
+      }
+
+      const latestTarget =
+        latestTargetSnap.data()!;
+
+      if (
+        latestTarget.status !== "pending_approval" ||
+        latestTarget.requestProvenance !==
+          "authenticated_join_request" ||
+        latestTarget.membershipVerified === true
+      ) {
+        throw new Error(
+          "Member request is no longer eligible for approval."
+        );
+      }
+
+      if (
+        latestTarget.uid !== String(memberId) ||
+        latestTargetSnap.id !== String(memberId)
+      ) {
+        throw new Error(
+          "Target membership identity is invalid."
+        );
+      }
+
+      const latestTargetEmail =
+        String(latestTarget.email || "")
+          .trim()
+          .toLowerCase();
+
+      if (
+        !latestTargetEmail ||
+        latestTargetEmail !== authEmail
+      ) {
+        throw new Error(
+          "Target email no longer matches Firebase Auth email."
+        );
+      }
+
+      let finalHospitalId = "";
+      let finalHospitalName = "";
+      let finalHospital = "";
+      let finalLegacyHospitalNames: string[] = [];
+
+      if (isAdmin) {
+        /*
+         * Platform admin authority comes from the explicit
+         * hospital selected by the platform admin.
+         *
+         * Do NOT use the applicant's hospitalId/hospitalName.
+         */
+        finalHospitalId =
+          requestedHospitalId;
+
+        finalHospitalName =
+          requestedHospitalName;
+
+        finalHospital =
+          requestedHospitalName;
+
+        finalLegacyHospitalNames = [];
+      } else {
+        /*
+         * Normal approval requires the caller's canonical
+         * team_members/{uid} document to still be an active,
+         * verified HOD at transaction time.
+         */
+        const callerRef =
+          db.collection("team_members").doc(callerUid);
+
+        const callerSnap =
+          await tx.get(callerRef);
+
+        if (!callerSnap.exists) {
+          throw new Error(
+            "Only Team Admins can approve members."
+          );
+        }
+
+        const caller =
+          callerSnap.data()!;
+
+        if (!isTeamAdmin(caller)) {
+          throw new Error(
+            "Only Team Admins can approve members."
+          );
+        }
+
+        const callerTeamId = caller.teamId || caller.hospitalId;
+        const targetTeamId = latestTarget.teamId || latestTarget.hospitalId;
+        if (
+          !callerTeamId ||
+          callerTeamId !== targetTeamId
+        ) {
+          throw new Error(
+            "Target member is not in your team."
+          );
+        }
+
+        finalHospitalId =
+          callerTeamId;
+
+        finalHospitalName =
+          caller.hospitalName ||
+          caller.hospital ||
+          "";
+
+        finalHospital =
+          caller.hospital ||
+          caller.hospitalName ||
+          "";
+
+        finalLegacyHospitalNames =
+          Array.isArray(caller.legacyHospitalNames)
+            ? caller.legacyHospitalNames
+            : [];
+      }
+
+      // TEAM-13 (2 Dec 2026): validate the approved designation and never fall back to Resident.
+      // HOD means Team Admin, so an approved HOD gets consistent admin flags.
+      const approvedRole = String(req.body.role || latestTarget.role || "").trim().slice(0, 100);
+      if (!approvedRole) {
+        throw new Error("Choose a designation before approving.");
+      }
+      const requestedRole = String(latestTarget.role || "").trim();
+      if (!INVITE_ALLOWED_ROLES.has(approvedRole.toLowerCase()) && approvedRole !== requestedRole) {
+        throw new Error(`"${approvedRole}" is not a designation ErMate supports. Choose one from the list.`);
+      }
+      const isAppointedAdmin =
+        req.body.isTeamAdmin === true || req.body.teamRole === "admin" || isExactHospitalAdminRole(approvedRole);
+
+      // Check if the team is institutionally verified
+      let isInstVerified = false;
+      const teamSnap = await tx.get(db.collection("teams").doc(finalHospitalId));
+      if (teamSnap.exists && teamSnap.data()?.verificationStatus === "verified") {
+        isInstVerified = true;
+      }
+
+      // ₹300 team plan (2 Dec 2026): a member approved while the admin's team plan is paid is
+      // covered straight away; the seat is counted from the team's next monthly payment.
+      const teamPlanSnap = await tx.get(db.collection("team_plans").doc(finalHospitalId));
+      const teamPaidUntil = teamPlanSnap.exists ? String(teamPlanSnap.data()?.paidUntil || "") : "";
+      const teamPlanLive = !!teamPaidUntil && Date.parse(teamPaidUntil) > Date.now();
+
+      const userRef =
+        db.collection("users").doc(latestTarget.uid);
+
+      tx.update(targetRef, {
+        status: "active",
+       membershipVerified: isInstVerified || AUTO_VERIFY_SELF_SERVE_TEAMS,
+        verificationStatus: isInstVerified ? "verified" : "unverified",
+        role: approvedRole,
+        isTeamAdmin: isAppointedAdmin,
+        teamRole: isAppointedAdmin ? "admin" : "member",
+        teamId: finalHospitalId,
+        hospitalId: finalHospitalId,
+        hospitalName: finalHospitalName,
+        hospital: finalHospital,
+        legacyHospitalNames:
+          finalLegacyHospitalNames,
+
+        approvedAt: nowIso(),
+        approvedByUid: callerUid,
+        ...(teamPlanLive ? { teamPlanUntil: teamPaidUntil, teamPlanSource: "team" } : {}),
+        updatedAt: nowIso()
+      });
+
+      tx.set(
+        userRef,
+        {
+          hospital: finalHospital,
+          hospitalId: finalHospitalId,
+          hospitalName: finalHospitalName,
+          teamId: finalHospitalId,
+          role: approvedRole,
+          isTeamAdmin: isAppointedAdmin,
+          teamRole: isAppointedAdmin ? "admin" : "member",
+          updatedAt: nowIso()
+        },
+        { merge: true }
+      );
+      /*
+ * Security audit:
+ * Record successful department membership approval
+ * in the SAME transaction as membership activation.
+ */
+const approvalAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  approvalAuditRef,
+  {
+    id: approvalAuditRef.id,
+
+    eventType:
+      "TEAM_MEMBER_APPROVED",
+
+    actorUid:
+      callerUid,
+
+    actorEmail:
+      (req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      isAdmin
+        ? "platform_admin"
+        : "hospital_hod",
+
+    hospitalId:
+      finalHospitalId,
+
+    hospitalName:
+      finalHospitalName,
+
+    targetUid:
+      latestTarget.uid,
+
+    targetEmail:
+      String(latestTarget.email || "")
+        .trim()
+        .toLowerCase(),
+
+    targetRole:
+      latestTarget.role || "",
+
+    previousStatus:
+      "pending_approval",
+
+    newStatus:
+      "active",
+
+    requestProvenance:
+      latestTarget.requestProvenance ||
+      "authenticated_join_request",
+
+    membershipVerified:
+      true,
+
+    approvedByUid:
+      callerUid,
+
+    createdAt:
+      nowIso()
+  }
+);
+    });
+
+    return res.json({
+      success: true
+    });
+  } catch (error: any) {
+    console.error(
+      "Error approving member:",
+      error
+    );
+
+    const message =
+      error.message ||
+      "Failed to approve member.";
+
+    const status =
+      message.includes(
+        "Only active verified HODs"
+      ) ||
+      message.includes(
+        "not in your hospital"
+      ) ||
+      message.includes("Only Team Admins") ||
+      message.includes("not in your team")
+        ? 403
+        : message.includes(
+            "no longer exists"
+          )
+          ? 404
+          : 400;
+
+    return res.status(status).json({
+      error: message
+    });
+  }
+});
+// ── POST /update-role ───────────────────────────────────────────────────────
+router.post("/update-role", async (req: AuthRequest, res) => {
+  try {
+    const { memberId, role } = req.body || {};
+    const callerUid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    if (!memberId) {
+      return res.status(400).json({
+        error: "memberId is required."
+      });
+    }
+
+    if (!role) {
+      return res.status(400).json({
+        error: "role is required."
+      });
+    }
+
+    if (String(memberId) === callerUid) {
+      return res.status(400).json({
+        error: "You cannot change your own role."
+      });
+    }
+
+    const normalizedRole =
+      String(role).trim().toLowerCase();
+
+    if (!INVITE_ALLOWED_ROLES.has(normalizedRole)) {
+      return res.status(400).json({
+        error: "Invalid clinical role."
+      });
+    }
+
+    const targetRef =
+      db.collection("team_members").doc(String(memberId));
+
+    const userRef =
+      db.collection("users").doc(String(memberId));
+
+    const logRef =
+      db.collection("roleChangeLog").doc();
+
+    await db.runTransaction(async (tx) => {
+      const targetSnap = await tx.get(targetRef);
+
+      if (!targetSnap.exists) {
+        throw new Error("Target member not found.");
+      }
+
+      const target = targetSnap.data()!;
+
+      if (
+        target.uid !== String(memberId) ||
+        targetSnap.id !== String(memberId)
+      ) {
+        throw new Error(
+          "Target membership identity is invalid."
+        );
+      }
+
+      if (!isActiveStatus(target.status)) {
+        throw new Error(
+          "Only active members can have their role changed."
+        );
+      }
+
+      let caller: any = null;
+
+      if (!isAdmin) {
+        const callerRef =
+          db.collection("team_members").doc(callerUid);
+
+        const callerSnap = await tx.get(callerRef);
+
+        if (!callerSnap.exists) {
+          throw new Error(
+            "Only Team Admins can change roles."
+          );
+        }
+
+        caller = callerSnap.data()!;
+
+        if (!isTeamAdmin(caller)) {
+          throw new Error(
+            "Only Team Admins can change roles."
+          );
+        }
+
+        const callerTeamId = caller.teamId || caller.hospitalId;
+        const targetTeamId = target.teamId || target.hospitalId;
+        if (
+          !callerTeamId ||
+          callerTeamId !== targetTeamId
+        ) {
+          throw new Error(
+            "Target member is not in your team."
+          );
+        }
+      }
+
+      const previousRole =
+        String(target.role || "").trim().toLowerCase();
+
+      // A Team Admin may make a member HOD (Neeraj, 20 Nov 2026). HOD means team admin.
+      const makesHod = isExactHospitalAdminRole(normalizedRole);
+      // Changing the role away from HOD can also take away admin power (when it came only from the role).
+      // makesHod now stores isTeamAdmin: true on the member, so the flag alone can no longer tell "admin because
+      // HOD" from "admin by choice". Moving a member off HOD, without an explicit isTeamAdmin in the request,
+      // therefore removes the admin power it gave (the last-admin guard below still protects the only admin).
+      const leavesHod =
+        !!normalizedRole && !makesHod && isExactHospitalAdminRole(previousRole) && req.body.isTeamAdmin === undefined;
+      // TEAM-06: an HOD cannot be made a non-admin while staying HOD.
+      if (req.body.isTeamAdmin === false && makesHod) {
+        throw new Error(HOD_KEEPS_ADMIN_MSG);
+      }
+      const losesAdmin =
+        isTeamAdmin(target) && (req.body.isTeamAdmin === false || leavesHod);
+
+      // TEAM-07: last-admin check and the write happen in this same transaction.
+      if (losesAdmin) {
+        await assertAnotherAdminInTx(tx, memberTeamId(target), targetRef.id);
+      }
+
+      const updates: any = {
+        updatedAt: nowIso()
+      };
+
+      if (normalizedRole) {
+        updates.role = normalizedRole;
+      }
+
+      // TEAM-06: taking admin away clears every admin flag, including the legacy isAdmin.
+      if (req.body.isTeamAdmin === true) {
+        Object.assign(updates, ADMIN_FLAGS_ON);
+      } else if (req.body.isTeamAdmin === false) {
+        Object.assign(updates, ADMIN_FLAGS_OFF);
+      } else if (makesHod) {
+        Object.assign(updates, ADMIN_FLAGS_ON);
+      } else if (leavesHod) {
+        Object.assign(updates, ADMIN_FLAGS_OFF);
+      }
+
+      // Never report success while the member's real authority differs from what was asked.
+      const adminAfter = isTeamAdmin({ ...target, ...updates });
+      if (losesAdmin && adminAfter) {
+        throw new Error("Admin could not be removed from this member. Please contact support.");
+      }
+
+      tx.update(targetRef, updates);
+      if (updates.isTeamAdmin !== undefined) {
+        tx.set(userRef, { isTeamAdmin: updates.isTeamAdmin, teamRole: updates.teamRole }, { merge: true });
+      }
+
+      if (normalizedRole) {
+        tx.set(
+          userRef,
+          {
+            role: normalizedRole
+          },
+          { merge: true }
+        );
+      }
+
+      tx.set(logRef, {
+        targetUid: String(memberId),
+        targetEmail: target.email || "",
+        hospitalId: target.hospitalId || "",
+        previousRole,
+        newRole: normalizedRole,
+        changedByUid: callerUid,
+        changedByPlatformAdmin: isAdmin,
+        changedAt: nowIso()
+      });
+      /*
+ * Uniform security audit:
+ * Preserve the dedicated roleChangeLog above,
+ * and also record the role change in teamAuditLog.
+ */
+const roleAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  roleAuditRef,
+  {
+    id: roleAuditRef.id,
+
+    eventType:
+      "TEAM_MEMBER_ROLE_CHANGED",
+
+    actorUid:
+      callerUid,
+
+    actorEmail:
+      (req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      isAdmin
+        ? "platform_admin"
+        : "hospital_hod",
+
+    hospitalId:
+      target.hospitalId || "",
+
+    hospitalName:
+      target.hospitalName ||
+      target.hospital ||
+      "",
+
+    targetUid:
+      String(memberId),
+
+    targetEmail:
+      String(target.email || "")
+        .trim()
+        .toLowerCase(),
+
+    previousRole:
+      previousRole,
+
+    newRole:
+      normalizedRole,
+
+    membershipVerified:
+      target.membershipVerified === true,
+
+    status:
+      target.status || "",
+
+    changedByUid:
+      callerUid,
+
+    createdAt:
+      nowIso()
+  }
+);
+    });
+
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error updating member role:", error);
+
+    const message =
+      error.message || "Failed to update member role.";
+
+    const status =
+      message.includes("Only active verified HODs") ||
+      message.includes("not in your hospital") ||
+      message.includes("Only Team Admins") ||
+      message.includes("not in your team") ||
+      message.includes("platform administrator")
+        ? 403
+        : 400;
+
+    return res.status(status).json({
+      error: message
+    });
+  }
+});
+// ── POST /decline-member ────────────────────────────────────────────────────
+router.post("/decline-member", async (req: AuthRequest, res) => {
+  try {
+    const { memberId } = req.body || {};
+    const callerUid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    if (!memberId) return res.status(400).json({ error: "memberId is required." });
+
+    const targetRef = db.collection("team_members").doc(String(memberId));
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      return res.status(404).json({ error: "Member not found." });
+    }
+
+    const target = targetSnap.data()!;
+    if (target.status !== "pending_approval") {
+  return res.status(400).json({
+    error: "Only pending join requests can be declined."
+  });
+}
+
+if (
+  target.requestProvenance !==
+  "authenticated_join_request"
+) {
+  return res.status(400).json({
+    error: "Invalid join request provenance."
+  });
+}
+
+if (target.membershipVerified === true) {
+  return res.status(400).json({
+    error: "Verified active memberships cannot be declined."
+  });
+}
+
+if (
+  String(memberId) !== target.uid ||
+  targetRef.id !== target.uid
+) {
+  return res.status(400).json({
+    error: "Target document ID does not match target.uid."
+  });
+}
+
+    if (!isAdmin) {
+      const callerSnap = await db.collection("team_members").doc(callerUid).get();
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins can decline members." });
+      }
+      const caller = callerSnap.data()!;
+      if (!isTeamAdmin(caller)) {
+        return res.status(403).json({ error: "Only Team Admins can decline members." });
+      }
+      const callerTeamId = caller.teamId || caller.hospitalId;
+      const targetTeamId = target.teamId || target.hospitalId;
+      if (!callerTeamId || callerTeamId !== targetTeamId) {
+        return res.status(403).json({ error: "Target member is not in your team." });
+      }
+    }
+
+   await db.runTransaction(async (tx) => {
+  const latestSnap = await tx.get(targetRef);
+
+  if (!latestSnap.exists) {
+    throw new Error("Member request no longer exists.");
+  }
+
+  const latest = latestSnap.data()!;
+if (
+  latest.status !== "pending_approval" ||
+  latest.requestProvenance !== "authenticated_join_request" ||
+  latest.membershipVerified === true
+) {
+    throw new Error(
+      "Member request is no longer pending approval."
+    );
+  }
+
+  tx.update(targetRef, {
+    status: "rejected",
+    declinedAt: nowIso(),
+    declinedByUid: callerUid,
+    updatedAt: nowIso()
+  });
+  /*
+ * Security audit:
+ * Record rejection of a pending department join
+ * request in the SAME transaction.
+ */
+const declineAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  declineAuditRef,
+  {
+    id: declineAuditRef.id,
+
+    eventType:
+      "TEAM_MEMBER_DECLINED",
+
+    actorUid:
+      callerUid,
+
+    actorEmail:
+      (req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      isAdmin
+        ? "platform_admin"
+        : "hospital_hod",
+
+    hospitalId:
+      latest.hospitalId || "",
+
+    hospitalName:
+      latest.hospitalName ||
+      latest.hospital ||
+      "",
+
+    targetUid:
+      latest.uid,
+
+    targetEmail:
+      String(latest.email || "")
+        .trim()
+        .toLowerCase(),
+
+    targetRole:
+      latest.role || "",
+
+    previousStatus:
+      "pending_approval",
+
+    newStatus:
+      "rejected",
+
+    requestProvenance:
+      latest.requestProvenance ||
+      "authenticated_join_request",
+
+    membershipVerified:
+      false,
+
+    declinedByUid:
+      callerUid,
+
+    createdAt:
+      nowIso()
+  }
+);
+});
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error declining member:", error);
+    return res.status(400).json({ error: error.message || "Failed to decline member." });
+  }
+});
+
+// ── POST /remove-member ─────────────────────────────────────────────────────
+// ── Role-change requests (Neeraj, 20 Nov 2026: the team's own admins approve them) ───
+// A member asks for a new designation (including HOD). Admins of THAT team see and decide.
+// Before this, requests were addressed to "the HOD" but Firestore rules let only the requester
+// read them, so nobody could ever approve one.
+
+async function loadActiveMember(uid: string): Promise<any | null> {
+  const snap = await db.collection("team_members").doc(uid).get();
+  if (!snap.exists) return null;
+  const m = snap.data()!;
+  return isActiveStatus(m.status) ? { ...m, id: snap.id } : null;
+}
+
+const memberTeamId = (m: any) => String(m?.teamId || m?.hospitalId || "").trim();
+
+// GET /role-requests → { mine, toReview, canReview }
+router.get("/role-requests", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const me = await loadActiveMember(uid);
+    const mineSnap = await db.collection("roleChangeRequests").where("requestedBy", "==", uid).get();
+    const mine = mineSnap.docs
+      .map(d => ({ id: d.id, ...(d.data() as any) }))
+      .filter(r => r.status === "pending")
+      .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0] || null;
+
+    const canReview = !!me && isTeamAdmin(me);
+    let toReview: any[] = [];
+    if (canReview) {
+      const teamId = memberTeamId(me);
+      const snap = await db.collection("roleChangeRequests").where("teamId", "==", teamId).get();
+      toReview = snap.docs
+        .map(d => ({ id: d.id, ...(d.data() as any) }))
+        .filter(r => r.status === "pending" && r.requestedBy !== uid)
+        .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")));
+    }
+    // TEAM-02: the approved team designation, so the role-change card shows the right "Current".
+    return res.json({ success: true, mine, toReview, canReview, inTeam: !!me, myRole: me ? String(me.role || "") : "" });
+  } catch (error: any) {
+    console.error("[Team] role-requests list failed:", error?.message || error);
+    return res.status(500).json({ error: "Could not load role requests." });
+  }
+});
+
+// POST /role-requests/create { requestedRole, reason }
+router.post("/role-requests/create", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const email = (req.user!.email || "").trim().toLowerCase();
+    const requestedRoleRaw = String(req.body?.requestedRole || "").trim();
+    const reason = String(req.body?.reason || "").trim().slice(0, 1000);
+    const requestedRole = requestedRoleRaw.toLowerCase();
+    if (!INVITE_ALLOWED_ROLES.has(requestedRole)) {
+      return res.status(400).json({ error: "Please choose a valid role." });
+    }
+    if (reason.length < 10) {
+      return res.status(400).json({ error: "Please give a reason of at least 10 characters." });
+    }
+    const me = await loadActiveMember(uid);
+    if (!me) {
+      return res.status(400).json({ error: "Join or create a team first. Your team's admin approves role changes." });
+    }
+    if (String(me.role || "").trim().toLowerCase() === requestedRole) {
+      return res.status(400).json({ error: "That is already your role." });
+    }
+
+    // One pending request per doctor: an older pending one is replaced.
+    const oldSnap = await db.collection("roleChangeRequests").where("requestedBy", "==", uid).get();
+    const batch = db.batch();
+    const now = nowIso();
+    oldSnap.docs.filter(d => (d.data() as any).status === "pending").forEach(d =>
+      batch.update(d.ref, { status: "cancelled", reviewedBy: "Replaced by a newer request", reviewedAt: now, updatedAt: now })
+    );
+    const ref = db.collection("roleChangeRequests").doc();
+    batch.set(ref, {
+      requestedBy: uid,
+      requestedByName: me.name || req.user!.name || email,
+      requestedByEmail: email,
+      currentRole: me.role || "",
+      requestedRole: requestedRoleRaw,
+      reason,
+      status: "pending",
+      teamId: memberTeamId(me),
+      hospital: me.hospitalName || me.hospital || "",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await batch.commit();
+    return res.json({ success: true, id: ref.id });
+  } catch (error: any) {
+    console.error("[Team] role-request create failed:", error?.message || error);
+    return res.status(500).json({ error: "Could not send the request." });
+  }
+});
+
+// POST /role-requests/cancel { requestId } — the requester withdraws their own pending request.
+router.post("/role-requests/cancel", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const ref = db.collection("roleChangeRequests").doc(String(req.body?.requestId || ""));
+    const snap = await ref.get();
+    if (!snap.exists || (snap.data() as any).requestedBy !== uid) {
+      return res.status(404).json({ error: "Request not found." });
+    }
+    if ((snap.data() as any).status !== "pending") {
+      return res.status(400).json({ error: "This request is no longer pending." });
+    }
+    await ref.update({ status: "cancelled", reviewedBy: "Cancelled by requester", reviewedAt: nowIso(), updatedAt: nowIso() });
+    return res.json({ success: true });
+  } catch (error: any) {
+    return res.status(500).json({ error: "Could not cancel the request." });
+  }
+});
+
+// POST /role-requests/decide { requestId, decision: "approve" | "reject" } — Team Admins of that team.
+router.post("/role-requests/decide", async (req: AuthRequest, res) => {
+  try {
+    const callerUid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const decision = String(req.body?.decision || "");
+    if (decision !== "approve" && decision !== "reject") {
+      return res.status(400).json({ error: "decision must be approve or reject." });
+    }
+    const reqRef = db.collection("roleChangeRequests").doc(String(req.body?.requestId || ""));
+    const callerRef = db.collection("team_members").doc(callerUid);
+    let result: { newRole?: string } = {};
+
+    await db.runTransaction(async (tx) => {
+      const reqSnap = await tx.get(reqRef);
+      if (!reqSnap.exists) throw new Error("Request not found.");
+      const r = reqSnap.data() as any;
+      if (r.status !== "pending") throw new Error("This request is no longer pending.");
+      if (r.requestedBy === callerUid) throw new Error("You cannot decide your own request.");
+
+      const targetRef = db.collection("team_members").doc(String(r.requestedBy));
+      const targetSnap = await tx.get(targetRef);
+      const target = targetSnap.exists ? targetSnap.data()! : null;
+
+      if (!isAdmin) {
+        const callerSnap = await tx.get(callerRef);
+        const caller = callerSnap.exists ? callerSnap.data()! : null;
+        if (!caller || !isTeamAdmin(caller)) throw new Error("Only Team Admins can decide role requests.");
+        if (memberTeamId(caller) !== String(r.teamId || "")) throw new Error("This request is not in your team.");
+      }
+
+      const now = nowIso();
+      if (decision === "reject") {
+        tx.update(reqRef, { status: "rejected", reviewedBy: req.user!.email || callerUid, reviewedByUid: callerUid, reviewedAt: now, updatedAt: now });
+        return;
+      }
+
+      // Approve: the doctor must still be an active member of the same team.
+      if (!target || !isActiveStatus(target.status) || memberTeamId(target) !== String(r.teamId || "")) {
+        throw new Error("This doctor is no longer an active member of the team.");
+      }
+      const newRole = String(r.requestedRole || "").trim().toLowerCase();
+      if (!INVITE_ALLOWED_ROLES.has(newRole)) throw new Error("Invalid clinical role.");
+      const makesHod = isExactHospitalAdminRole(newRole);
+      // TEAM-08 (2 Dec 2026): same rule as /update-role. Moving off HOD removes the admin power HOD
+      // gave, protected by the last-admin check inside this transaction.
+      const leavesHod = !makesHod && isExactHospitalAdminRole(String(target.role || ""));
+      if (leavesHod && isTeamAdmin(target)) {
+        await assertAnotherAdminInTx(tx, memberTeamId(target), targetRef.id);
+      }
+      const updates: any = { role: newRole, updatedAt: now };
+      if (makesHod) Object.assign(updates, ADMIN_FLAGS_ON);
+      else if (leavesHod) Object.assign(updates, ADMIN_FLAGS_OFF);
+      tx.update(targetRef, updates);
+      const userMirror: any = { role: newRole };
+      if (updates.isTeamAdmin !== undefined) { userMirror.isTeamAdmin = updates.isTeamAdmin; userMirror.teamRole = updates.teamRole; }
+      tx.set(db.collection("users").doc(String(r.requestedBy)), userMirror, { merge: true });
+      tx.update(reqRef, { status: "approved", reviewedBy: req.user!.email || callerUid, reviewedByUid: callerUid, reviewedAt: now, updatedAt: now });
+      const logRef = db.collection("roleChangeLog").doc();
+      tx.set(logRef, {
+        targetUid: String(r.requestedBy), targetEmail: target.email || "", hospitalId: target.hospitalId || "",
+        previousRole: String(target.role || "").trim().toLowerCase(), newRole,
+        changedByUid: callerUid, changedByPlatformAdmin: isAdmin, viaRoleRequest: reqRef.id, changedAt: now,
+      });
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
+        id: auditRef.id, eventType: "TEAM_MEMBER_ROLE_CHANGED", actorUid: callerUid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(), actorType: isAdmin ? "platform_admin" : "team_admin",
+        hospitalId: target.hospitalId || "", targetUid: String(r.requestedBy), targetEmail: target.email || "",
+        previousRole: String(target.role || "").trim().toLowerCase(), newRole, viaRoleRequest: reqRef.id, createdAt: now,
+      });
+      result = { newRole };
+    });
+
+    return res.json({ success: true, ...result });
+  } catch (error: any) {
+    const message = error?.message || "Could not decide the request.";
+    const status = /Only Team Admins|not in your team|your own request/.test(message) ? 403
+      : /not found/.test(message) ? 404 : 400;
+    return res.status(status).json({ error: message });
+  }
+});
+
+router.post("/remove-member", async (req: AuthRequest, res) => {
+  try {
+    const { memberId } = req.body || {};
+
+    const callerUid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+
+    if (!memberId) {
+      return res.status(400).json({
+        error: "memberId is required."
+      });
+    }
+
+    const targetUid = String(memberId).trim();
+
+    if (!targetUid) {
+      return res.status(400).json({
+        error: "Invalid memberId."
+      });
+    }
+
+    if (targetUid === callerUid) {
+      return res.status(400).json({
+        error:
+          "Use Leave Team to remove yourself."
+      });
+    }
+
+    const targetRef =
+      db.collection("team_members").doc(targetUid);
+
+    const userRef =
+      db.collection("users").doc(targetUid);
+
+    await db.runTransaction(async (tx) => {
+      /*
+       * Canonical runtime membership only:
+       * team_members/{firebaseAuthUid}
+       *
+       * Legacy mem-* documents are never trusted
+       * for authorization or member removal.
+       */
+      const targetSnap =
+        await tx.get(targetRef);
+
+      if (!targetSnap.exists) {
+        throw new Error(
+          "Member not found."
+        );
+      }
+
+      const target =
+        targetSnap.data()!;
+
+      if (
+        target.uid !== targetUid ||
+        targetSnap.id !== targetUid
+      ) {
+        throw new Error(
+          "Target membership identity is invalid."
+        );
+      }
+
+      /*
+       * /remove-member is for an existing active team member.
+       * Pending join requests must use /decline-member instead.
+       */
+      if (!isActiveStatus(target.status)) {
+        throw new Error(
+          "Only active members can be removed."
+        );
+      }
+
+      if (!isAdmin) {
+        const callerRef =
+          db.collection("team_members").doc(callerUid);
+
+        const callerSnap =
+          await tx.get(callerRef);
+
+        if (!callerSnap.exists) {
+          throw new Error(
+            "Only Team Admins can remove members."
+          );
+        }
+
+        const caller =
+          callerSnap.data()!;
+
+        if (!isTeamAdmin(caller)) {
+          throw new Error(
+            "Only Team Admins can remove members."
+          );
+        }
+
+        const callerTeamId = caller.teamId || caller.hospitalId;
+        const targetTeamId = target.teamId || target.hospitalId;
+        if (
+          !callerTeamId ||
+          callerTeamId !== targetTeamId
+        ) {
+          throw new Error(
+            "Target member is not in your team."
+          );
+        }
+      }
+
+      /*
+       * Never leave a team without an active Team Admin.
+       */
+      if (isTeamAdmin(target)) {
+        const targetTeamId = target.teamId || target.hospitalId;
+        const adminsSnap =
+          await tx.get(
+            db
+              .collection("team_members")
+              .where(
+                "hospitalId",
+                "==",
+                targetTeamId
+              )
+          );
+
+        const otherAdmins =
+          adminsSnap.docs.filter(
+            (docSnap) =>
+              docSnap.id !== targetUid &&
+              isActiveStatus(docSnap.data().status) &&
+              isTeamAdmin(docSnap.data())
+          );
+
+        if (otherAdmins.length === 0) {
+          throw new Error(
+            "Cannot remove the only Team Admin of this team. Appoint another Team Admin first."
+          );
+        }
+      }
+
+      // PAY-TEAM-10: keep the doctor's own paid seat (read before any write).
+      const removedUserSnap = await tx.get(userRef);
+      const removedSeatPatch = keepOwnSeatPatch(target, removedUserSnap.exists ? removedUserSnap.data() : null);
+
+      tx.update(targetRef, {
+        status: "inactive",
+        removedAt: nowIso(),
+        removedByUid: callerUid,
+        updatedAt: nowIso(),
+        reason: "removed_from_team"
+      });
+
+      /*
+       * Clear the team mirror on users/{uid}. Authority remains team_members/{uid}.
+       * NEVER touch subscriptionTier here: the doctor's own paid plan (Individual Pro) is not
+       * part of the team and must survive leaving or removal.
+       * users.hospital (their workplace name) is kept so the mandatory profile stays complete.
+       */
+      tx.set(
+        userRef,
+        {
+          hospitalId: "",
+          teamId: "",
+          isTeamAdmin: false,
+          teamRole: "",
+          isRotaManager: false,
+          rotaManager: false,
+          ...(removedSeatPatch || {}),
+          updatedAt: nowIso()
+        },
+        { merge: true }
+      );
+      /*
+ * Security audit:
+ * Record removal of an active verified clinician
+ * from the department in the SAME transaction.
+ */
+const removalAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  removalAuditRef,
+  {
+    id: removalAuditRef.id,
+
+    eventType:
+      "TEAM_MEMBER_REMOVED",
+
+    actorUid:
+      callerUid,
+
+    actorEmail:
+      (req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      isAdmin
+        ? "platform_admin"
+        : "hospital_hod",
+
+    hospitalId:
+      target.hospitalId || "",
+
+    hospitalName:
+      target.hospitalName ||
+      target.hospital ||
+      "",
+
+    targetUid:
+      targetUid,
+
+    targetEmail:
+      String(target.email || "")
+        .trim()
+        .toLowerCase(),
+
+    targetRole:
+      target.role || "",
+
+    previousStatus:
+      "active",
+
+    newStatus:
+      "inactive",
+
+    membershipVerifiedAtRemoval:
+      target.membershipVerified === true,
+
+    reason:
+      "removed_from_team",
+
+    removedByUid:
+      callerUid,
+
+    createdAt:
+      nowIso()
+  }
+);
+    });
+
+    return res.json({
+      success: true
+    });
+  } catch (error: any) {
+    console.error(
+      "Error removing member:",
+      error
+    );
+
+    const message =
+      error.message ||
+      "Failed to remove member.";
+
+    const status =
+      message.includes(
+        "Only active verified HODs"
+      ) ||
+      message.includes(
+        "not in your hospital"
+      ) ||
+      message.includes("Only Team Admins") ||
+      message.includes("not in your team")
+        ? 403
+        : message.includes(
+            "Member not found"
+          )
+          ? 404
+          : 400;
+
+    return res.status(status).json({
+      error: message
+    });
+  }
+});
+
+// ── POST /leave ─────────────────────────────────────────────────────────────
+router.post("/leave", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+   
+
+    await db.runTransaction(async (tx) => {
+     const memRef = db.collection("team_members").doc(uid);
+const memSnap = await tx.get(memRef);
+     
+
+      if (!memSnap.exists) throw new Error("No active membership to leave.");
+      const me = memSnap.data()!;
+      if (!isActiveStatus(me.status)) {
+        throw new Error("No active membership to leave.");
+      }
+      if (isTeamAdmin(me)) {
+        const teamId = me.teamId || me.hospitalId;
+        const membersSnap = await tx.get(
+          db.collection("team_members").where("hospitalId", "==", teamId)
+        );
+        const activeMembers = membersSnap.docs.filter((d) => isActiveStatus(d.data().status));
+        const otherAdmins = activeMembers.filter((d) => d.id !== uid && isTeamAdmin(d.data()));
+        if (activeMembers.length > 1 && otherAdmins.length === 0) {
+          throw new Error("Cannot leave team: You are the sole active Team Admin. Please appoint another Team Admin first.");
+        }
+      }
+
+      const userRef = db.collection("users").doc(uid);
+      // PAY-TEAM-10: keep the doctor's own paid seat (read before any write).
+      const leavingUserSnap = await tx.get(userRef);
+      const leavingSeatPatch = keepOwnSeatPatch(me, leavingUserSnap.exists ? leavingUserSnap.data() : null);
+tx.update(memRef, {
+  status: "inactive",
+  leftAt: nowIso(),
+  updatedAt: nowIso(),
+  reason: "voluntary"
+});
+     // Clear only the team mirror. NEVER touch subscriptionTier (the doctor's own paid plan),
+     // and keep users.hospital (their workplace name) so the mandatory profile stays complete.
+     tx.set(
+  userRef,
+  {
+    hospitalId: "",
+    teamId: "",
+    isTeamAdmin: false,
+    teamRole: "",
+    isRotaManager: false,
+    rotaManager: false,
+    ...(leavingSeatPatch || {}),
+    updatedAt: nowIso()
+  },
+  { merge: true }
+);
+/*
+ * Security audit:
+ * Record voluntary departure from the department
+ * in the SAME transaction.
+ */
+const leaveAuditRef =
+  db.collection("teamAuditLog").doc();
+
+tx.set(
+  leaveAuditRef,
+  {
+    id: leaveAuditRef.id,
+
+    eventType:
+      "TEAM_MEMBER_LEFT",
+
+    actorUid:
+      uid,
+
+    actorEmail:
+      (req.user?.email || me.email || "")
+        .trim()
+        .toLowerCase(),
+
+    actorType:
+      "member",
+
+    hospitalId:
+      me.hospitalId || "",
+
+    hospitalName:
+      me.hospitalName ||
+      me.hospital ||
+      "",
+
+    targetUid:
+      uid,
+
+    targetEmail:
+      String(me.email || req.user?.email || "")
+        .trim()
+        .toLowerCase(),
+
+    targetRole:
+      me.role || "",
+
+    previousStatus:
+      "active",
+
+    newStatus:
+      "inactive",
+
+    membershipVerifiedAtLeave:
+      me.membershipVerified === true,
+
+    reason:
+      "voluntary",
+
+    createdAt:
+      nowIso()
+  }
+);
+});
+
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error leaving team:", error);
+    return res.status(400).json({ error: error.message || "Failed to leave team." });
+  }
+});
+
+// ── POST /approve-hod-claim ────────────────────────────────────────────────
+router.post("/approve-hod-claim", async (req: AuthRequest, res) => {
+  try {
+    if (!isPlatformAdminReq(req)) {
+      return res.status(403).json({
+        error: "Forbidden. Only the platform administrator (varahgrp@gmail.com) can approve HOD claims."
+      });
+    }
+
+    const { claimId, hospitalId: explicitHospitalId, hospitalName: explicitHospitalName } = req.body || {};
+    if (!claimId) {
+      return res.status(400).json({ error: "claimId is required." });
+    }
+
+    const claimRef = db.collection("hodClaimRequests").doc(String(claimId));
+    const claimSnap = await claimRef.get();
+    if (!claimSnap.exists) {
+      return res.status(404).json({ error: "HOD claim request not found." });
+    }
+
+    const claim = claimSnap.data()!;
+    if (claim.status !== "pending") {
+      return res.status(400).json({ error: "Claim is not pending approval." });
+    }
+
+    const claimantUid = String(claim.claimedByUid || "").trim();
+    if (!claimantUid) {
+      return res.status(400).json({ error: "Claim does not have a valid claimant UID." });
+    }
+
+    // Verify claimant identity in Firebase Auth
+    let claimantRecord;
+    try {
+      claimantRecord = await adminAuth.getUser(claimantUid);
+    } catch {
+      return res.status(400).json({ error: "Claimant Firebase user record not found." });
+    }
+
+    // Teams audit C3 (20 Nov 2026): an HOD is made HOD of the team they are actually in.
+    // The old path built a hospital id from the claim's hospital NAME, which never matches an
+    // in-app team id ("team_…"), so approved HODs landed in an empty team with broken access.
+    // Teams are created and run by their own lead; the platform only confirms the title.
+    const claimantMemberSnap = await db.collection("team_members").doc(claimantUid).get();
+    const claimantMember = claimantMemberSnap.exists ? claimantMemberSnap.data()! : null;
+    const claimantTeamId = claimantMember && isActiveStatus(claimantMember.status)
+      ? String(claimantMember.teamId || claimantMember.hospitalId || "").trim()
+      : "";
+    if (!claimantTeamId) {
+      return res.status(400).json({
+        code: "HOD_CLAIMANT_NOT_IN_TEAM",
+        error: "This doctor is not in a team yet. Ask them to create their hospital's team (they become its lead) or join it. Then approve again, or their team admin can make them HOD."
+      });
+    }
+    void resolveHodHospital; void explicitHospitalId; void explicitHospitalName; // name-based ids are no longer used
+    const resolvedHospitalId = claimantTeamId;
+    const rawHospitalName = String(claimantMember!.hospitalName || claimantMember!.hospital || claim.hospitalName || "").trim();
+
+    // Duplicate HOD / moving a doctor out of another team needs an explicit second confirmation.
+    const warnings = await hodApprovalWarnings(db, claimantUid, resolvedHospitalId, rawHospitalName);
+    if (warnings.length > 0 && req.body?.confirmWarnings !== true) {
+      return res.status(409).json({
+        code: "HOD_APPROVAL_NEEDS_CONFIRMATION",
+        error: `Check before approving: ${warnings.join(" ")}`,
+        warnings,
+      });
+    }
+
+    const now = nowIso();
+    const adminUid = req.user!.uid;
+    const adminEmail = req.user!.email || PLATFORM_ADMIN_EMAIL;
+
+    const batch = db.batch();
+
+    // 1. Establish canonical team_members/{claimedByUid}
+    const memberRef = db.collection("team_members").doc(claimantUid);
+    batch.set(
+      memberRef,
+      {
+        id: claimantUid,
+        uid: claimantUid,
+        name: claim.claimedByName || claimantRecord.displayName || "Dr. HOD",
+        email: (claim.claimedByEmail || claimantRecord.email || "").trim().toLowerCase(),
+        role: "HOD / Department Lead",
+        status: "active",
+        membershipVerified: true,
+        teamId: resolvedHospitalId,
+        hospitalId: resolvedHospitalId,
+        hospital: rawHospitalName,
+        hospitalName: rawHospitalName,
+        isTeamAdmin: true,
+        teamRole: "admin",
+        assignedBy: adminEmail,
+        approvedBy: adminUid,
+        approvedAt: now,
+        updatedAt: now,
+        requestProvenance: "platform_admin_approved_hod_claim",
+        shift: "Active"
+      },
+      { merge: true }
+    );
+
+    // 2. Update users/{claimedByUid} profile mirror
+    const userRef = db.collection("users").doc(claimantUid);
+    batch.set(
+      userRef,
+      {
+        role: "HOD / Department Lead",
+        hospitalId: resolvedHospitalId,
+        teamId: resolvedHospitalId,
+        isTeamAdmin: true,
+        teamRole: "admin",
+        updatedAt: now
+      },
+      { merge: true }
+    );
+
+    // 3. Update hodClaimRequests/{claimId} -> approved
+    batch.update(claimRef, {
+      status: "approved",
+      reviewedAt: now,
+      reviewedBy: adminUid,
+      reviewedByEmail: adminEmail,
+      resolvedHospitalId,
+      resolvedHospitalName: rawHospitalName
+    });
+
+    // 4. Add teamAuditLog entry
+    const auditRef = db.collection("teamAuditLog").doc();
+    batch.set(auditRef, {
+      action: "approve_hod_claim",
+      actorUid: adminUid,
+      actorEmail: adminEmail,
+      actorRole: "platform_admin",
+      targetUid: claimantUid,
+      targetEmail: (claim.claimedByEmail || claimantRecord.email || "").trim().toLowerCase(),
+      claimId,
+      hospitalId: resolvedHospitalId,
+      hospitalName: rawHospitalName,
+      assignedRole: "HOD / Department Lead",
+      warningsAcknowledged: warnings,
+      timestamp: now
+    });
+
+    await batch.commit();
+
+    return res.json({
+      success: true,
+      message: `Approved ${claim.claimedByName} as HOD of ${rawHospitalName}.`,
+      hospitalId: resolvedHospitalId,
+      hospitalName: rawHospitalName
+    });
+  } catch (err: any) {
+    console.error("Error approving HOD claim:", err);
+    return res.status(500).json({
+      error: err.message || "Failed to approve HOD claim."
+    });
+  }
+});
+
+// ── GET /my-team ────────────────────────────────────────────────────────────
+router.get("/my-team", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const memberSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+
+    if (!memberSnap.exists) {
+      return res.json({ hasTeam: false });
+    }
+
+    const member = memberSnap.data!;
+    const status = String(member.status || "").trim().toLowerCase();
+
+    if (status === "pending_approval") {
+      return res.json({
+        hasTeam: false,
+        pendingRequest: {
+          teamId: member.teamId || member.hospitalId,
+          hospitalName: member.hospitalName || member.hospital,
+          teamName: member.teamName || member.hospitalName || member.hospital,
+          department: member.department || "Emergency Medicine",
+          status: "pending_approval",
+          requestedAt: member.requestedAt || member.createdAt
+        }
+      });
+    }
+
+    if (status !== "active" && status !== "active (joined)") {
+      return res.json({ hasTeam: false });
+    }
+
+    const teamId = member.teamId || member.hospitalId || member.hospital;
+    if (!teamId) {
+      return res.json({ hasTeam: false });
+    }
+
+    // Load team document
+    let teamData: any = null;
+    const teamSnap = await getDocWithRestFallback("teams", teamId, req.headers.authorization);
+    if (teamSnap.exists) {
+      teamData = teamSnap.data!;
+    } else {
+      teamData = {
+        id: teamId,
+        teamName: member.teamName || member.hospitalName || member.hospital || "Emergency Team",
+        hospitalName: member.hospitalName || member.hospital || "Hospital",
+        department: member.department || "Emergency Medicine",
+        erPhysicalBedCapacity: 30,
+        // TEAM-11: an active membership never means the institution is verified.
+        verificationStatus: "unverified",
+        isInstitutionallyVerified: false
+      };
+    }
+
+    const callerIsAdmin = isTeamAdmin(member) || isPlatformAdminReq(req);
+
+    // Fetch team members
+    // TEAM-12 (2 Dec 2026): only the canonical team id. The old fallback to the hospital NAME on a
+    // query error could show another same-name hospital's roster; an error now stays an error.
+    const membersSnap = await db.collection("team_members")
+      .where("hospitalId", "==", teamId)
+      .get();
+
+    const members: any[] = [];
+    const pendingRequests: any[] = [];
+
+    membersSnap.docs.forEach((docSnap) => {
+      const data = docSnap.data();
+      const mStatus = String(data.status || "").trim().toLowerCase();
+      const item = {
+        id: docSnap.id,
+        uid: data.uid || docSnap.id,
+        name: data.name || (data.email ? data.email.split("@")[0] : "Clinician"),
+        email: data.email || "",
+        role: data.role || "Resident",
+        status: data.status || "active",
+        isTeamAdmin: isTeamAdmin(data),
+        teamRole: isTeamAdmin(data) ? "admin" : "member",
+        // TEAM-11: member rows carry the team's institutional status, never membershipVerified.
+        verificationStatus: teamData.verificationStatus || "unverified",
+        shift: data.shift || "Active",
+        joinedAt: data.joinedAt || data.createdAt
+      };
+
+      if (mStatus === "active" || mStatus === "active (joined)") {
+        members.push(item);
+      } else if (mStatus === "pending_approval" && callerIsAdmin) {
+        pendingRequests.push(item);
+      }
+    });
+
+    return res.json({
+      hasTeam: true,
+      team: {
+        id: teamId,
+        teamName: teamData.teamName || member.teamName || member.hospitalName || teamId,
+        hospitalName: teamData.hospitalName || member.hospitalName || member.hospital || teamId,
+        department: teamData.department || member.department || "Emergency Medicine",
+        erPhysicalBedCapacity: teamData.erPhysicalBedCapacity || 30,
+        // TEAM-11: the institution badge comes only from the team record, never from membershipVerified.
+        verificationStatus: teamData.verificationStatus || "unverified",
+        isInstitutionallyVerified: teamData.isInstitutionallyVerified === true,
+        activeInviteToken: callerIsAdmin ? (teamData.activeInviteToken || null) : null,
+        activeInviteExpiresAt: callerIsAdmin ? (teamData.activeInviteExpiresAt || null) : null
+      },
+      members,
+      pendingRequests: callerIsAdmin ? pendingRequests : [],
+      isTeamAdmin: callerIsAdmin,
+      myRole: member.role || "",
+      verificationStatus: teamData.verificationStatus || "unverified"
+    });
+  } catch (error: any) {
+    console.error("Error loading my team:", error);
+    return res.status(500).json({ error: error.message || "Failed to load team data." });
+  }
+});
+
+// ── POST /update-team ───────────────────────────────────────────────────────
+router.post("/update-team", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const { teamId, teamName, hospitalName, department, erPhysicalBedCapacity } = req.body || {};
+
+    if (!teamId) {
+      return res.status(400).json({ error: "teamId is required." });
+    }
+
+    if (!isAdmin) {
+      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins can update team settings." });
+      }
+      const caller = callerSnap.data!;
+      if (!isTeamAdmin(caller)) {
+        return res.status(403).json({ error: "Only Team Admins can update team settings." });
+      }
+      const callerTeamId = caller.teamId || caller.hospitalId;
+      if (callerTeamId !== teamId) {
+        return res.status(403).json({ error: "You are not an admin of this team." });
+      }
+    }
+
+    const updates: any = { updatedAt: nowIso() };
+    if (teamName && String(teamName).trim().length >= 2) {
+      updates.teamName = String(teamName).trim();
+    }
+    if (hospitalName && String(hospitalName).trim().length >= 2) {
+      updates.hospitalName = String(hospitalName).trim();
+    }
+    if (department && String(department).trim().length >= 2) {
+      updates.department = String(department).trim();
+    }
+    const parsedCap = typeof erPhysicalBedCapacity === "number" && erPhysicalBedCapacity > 0 && erPhysicalBedCapacity <= 1000
+      ? erPhysicalBedCapacity
+      : parseInt(erPhysicalBedCapacity, 10);
+    if (Number.isInteger(parsedCap) && parsedCap > 0 && parsedCap <= 1000) {
+      updates.erPhysicalBedCapacity = parsedCap;
+    }
+
+    const teamRef = db.collection("teams").doc(teamId);
+    await teamRef.set(updates, { merge: true });
+
+    if (updates.erPhysicalBedCapacity || updates.teamName || updates.hospitalName) {
+      const shiftRef = db.collection("hospital_shifts").doc(teamId);
+      const shiftUpdates: any = { updatedAt: nowIso() };
+      if (updates.erPhysicalBedCapacity) shiftUpdates.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
+      if (updates.teamName) shiftUpdates.teamName = updates.teamName;
+      if (updates.hospitalName) shiftUpdates.hospital = updates.hospitalName;
+      await shiftRef.set(shiftUpdates, { merge: true }).catch(() => {});
+    }
+
+    const auditRef = db.collection("teamAuditLog").doc();
+    await auditRef.set({
+      id: auditRef.id,
+      eventType: "TEAM_UPDATED",
+      actorUid: uid,
+      actorEmail: (req.user?.email || "").trim().toLowerCase(),
+      teamId,
+      updates,
+      createdAt: nowIso()
+    }).catch(() => {});
+
+    return res.json({ success: true, message: "Team settings updated successfully.", team: updates });
+  } catch (error: any) {
+    console.error("Error updating team:", error);
+    return res.status(400).json({ error: error.message || "Failed to update team settings." });
+  }
+});
+
+// ── POST /set-team-admin ────────────────────────────────────────────────────
+router.post("/set-team-admin", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const { memberId, isTeamAdmin: targetIsAdmin } = req.body || {};
+
+    if (!memberId) {
+      return res.status(400).json({ error: "memberId is required." });
+    }
+
+    const willBeAdmin = Boolean(targetIsAdmin);
+    const targetRef = db.collection("team_members").doc(String(memberId));
+    const callerRef = db.collection("team_members").doc(uid);
+    const userRef = db.collection("users").doc(String(memberId));
+    const auditRef = db.collection("teamAuditLog").doc();
+
+    // TEAM-06 / TEAM-07 (2 Dec 2026): checks and writes in ONE transaction, all admin flags
+    // cleared on revoke, HOD keeps admin, and success is returned only when it is really true.
+    await db.runTransaction(async (tx) => {
+      const targetSnap = await tx.get(targetRef);
+      if (!targetSnap.exists) throw new Error("Member not found.");
+      const target = targetSnap.data()!;
+      const teamId = memberTeamId(target);
+
+      if (!isAdmin) {
+        const callerSnap = await tx.get(callerRef);
+        const caller = callerSnap.exists ? callerSnap.data()! : null;
+        if (!caller || !isTeamAdmin(caller)) {
+          throw new Error("Only Team Admins can appoint admins.");
+        }
+        if (!teamId || memberTeamId(caller) !== teamId) {
+          throw new Error("Target member is not in your team.");
+        }
+      }
+
+      if (willBeAdmin && !isActiveStatus(target.status)) {
+        throw new Error("Only active members can be made Team Admin.");
+      }
+
+      if (!willBeAdmin) {
+        if (target.membershipVerified === true && isExactHospitalAdminRole(target.role)) {
+          throw new Error(HOD_KEEPS_ADMIN_MSG);
+        }
+        if (isTeamAdmin(target)) {
+          await assertAnotherAdminInTx(tx, teamId, targetRef.id);
+        }
+      }
+
+      const updates: any = { ...(willBeAdmin ? ADMIN_FLAGS_ON : ADMIN_FLAGS_OFF), updatedAt: nowIso() };
+      const adminAfter = isTeamAdmin({ ...target, ...updates });
+      if (willBeAdmin !== adminAfter) {
+        throw new Error("Team Admin status could not be changed for this member.");
+      }
+
+      tx.update(targetRef, updates);
+      tx.set(userRef, {
+        isTeamAdmin: updates.isTeamAdmin,
+        teamRole: updates.teamRole,
+        updatedAt: updates.updatedAt
+      }, { merge: true });
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: willBeAdmin ? "TEAM_ADMIN_APPOINTED" : "TEAM_ADMIN_REVOKED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        targetUid: String(memberId),
+        targetEmail: target.email || "",
+        teamId,
+        createdAt: updates.updatedAt
+      });
+    });
+
+    return res.json({
+      success: true,
+      message: willBeAdmin ? "Member appointed as Team Admin." : "Team Admin status revoked.",
+      isTeamAdmin: willBeAdmin
+    });
+  } catch (error: any) {
+    console.error("Error setting team admin:", error);
+    const message = error?.message || "Failed to update admin role.";
+    const status = /Only Team Admins|not in your team/.test(message) ? 403
+      : /not found/i.test(message) ? 404 : 400;
+    return res.status(status).json({ error: message });
+  }
+});
+
+// (Removed "/appoint-admin": it re-sent the request to itself in a loop and nothing called it.
+//  Use POST /set-team-admin with { memberId, isTeamAdmin: true }.)
+
+// ── POST /set-rota-manager (Appoint or Revoke Rota Manager — Team Admin / HOD / Platform Admin) ──
+router.post("/set-rota-manager", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const { memberId, isRotaManager } = req.body || {};
+
+    if (!memberId) {
+      return res.status(400).json({ error: "memberId is required." });
+    }
+
+    const targetRef = db.collection("team_members").doc(String(memberId));
+    const targetSnap = await targetRef.get();
+    if (!targetSnap.exists) {
+      return res.status(404).json({ error: "Team member not found." });
+    }
+    const target = targetSnap.data()!;
+
+    if (!isAdmin) {
+      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+      if (!callerSnap.exists) {
+        return res.status(403).json({ error: "Only Team Admins or HODs can assign Rota Manager permissions." });
+      }
+      const caller = callerSnap.data!;
+      if (!isTeamAdmin(caller)) {
+        return res.status(403).json({ error: "Only Team Admins or HODs can assign Rota Manager permissions." });
+      }
+      // A Team Admin may only change rota permissions inside their own team.
+      const callerTeamId = caller.teamId || caller.hospitalId;
+      const targetTeamId = target.teamId || target.hospitalId;
+      if (!callerTeamId || callerTeamId !== targetTeamId) {
+        return res.status(403).json({ error: "Target member is not in your team." });
+      }
+    }
+
+    if (isRotaManager === true && !isActiveStatus(target.status)) {
+      return res.status(400).json({ error: "Only active members can be made Rota Manager." });
+    }
+
+    const willBeRotaManager = isRotaManager === true;
+    await targetRef.update({
+      isRotaManager: willBeRotaManager,
+      rotaManager: willBeRotaManager,
+      updatedAt: nowIso()
+    });
+
+    const userRef = db.collection("users").doc(String(memberId));
+    await userRef.set({
+      isRotaManager: willBeRotaManager,
+      rotaManager: willBeRotaManager,
+      updatedAt: nowIso()
+    }, { merge: true }).catch(() => {});
+
+    const auditRef = db.collection("teamAuditLog").doc();
+    await auditRef.set({
+      id: auditRef.id,
+      eventType: willBeRotaManager ? "ROTA_MANAGER_APPOINTED" : "ROTA_MANAGER_REVOKED",
+      actorUid: uid,
+      actorEmail: (req.user?.email || "").trim().toLowerCase(),
+      targetUid: String(memberId),
+      createdAt: nowIso()
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: willBeRotaManager ? "Member appointed as Rota Manager." : "Rota Manager permission revoked.",
+      isRotaManager: willBeRotaManager
+    });
+  } catch (error: any) {
+    console.error("Error setting rota manager:", error);
+    return res.status(400).json({ error: error.message || "Failed to update rota manager role." });
+  }
+});
+
+// ── POST /verify-team (Institutional Verification — Platform Admin only) ─────
+router.post("/verify-team", async (req: AuthRequest, res) => {
+  try {
+    if (!isPlatformAdminReq(req)) {
+      return res.status(403).json({ error: "Only the platform administrator (varahgrp@gmail.com) can perform institutional verification." });
+    }
+
+    const { teamId, verify } = req.body || {};
+    if (!teamId) {
+      return res.status(400).json({ error: "teamId is required." });
+    }
+
+    const isVerified = verify !== false;
+    const now = nowIso();
+
+    const teamRef = db.collection("teams").doc(String(teamId));
+    await teamRef.set({
+      verificationStatus: isVerified ? "verified" : "unverified",
+      isInstitutionallyVerified: isVerified,
+      verifiedAt: isVerified ? now : null,
+      verifiedBy: isVerified ? req.user!.uid : null,
+      updatedAt: now
+    }, { merge: true });
+
+    // Update active members in the team.
+    // The badge only changes how the team is labelled. It must never switch a member's access off:
+    // membershipVerified is what lets a member see the team's cases, so removing the badge leaves it alone.
+    const membersSnap = await db.collection("team_members").where("hospitalId", "==", String(teamId)).get();
+    const batch = db.batch();
+    membersSnap.docs.forEach((docSnap) => {
+      const data = docSnap.data();
+      if (ACTIVE_STATUS_SPELLINGS.includes(String(data.status || "").trim()) || ["active", "active (joined)"].includes(String(data.status || "").trim().toLowerCase())) {
+        batch.update(docSnap.ref, {
+          verificationStatus: isVerified ? "verified" : "unverified",
+          ...(isVerified ? { membershipVerified: true } : {}),
+          updatedAt: now
+        });
+      }
+    });
+    await batch.commit();
+
+    const auditRef = db.collection("teamAuditLog").doc();
+    await auditRef.set({
+      id: auditRef.id,
+      eventType: isVerified ? "TEAM_INSTITUTIONALLY_VERIFIED" : "TEAM_VERIFICATION_REVOKED",
+      actorUid: req.user!.uid,
+      actorEmail: PLATFORM_ADMIN_EMAIL,
+      teamId: String(teamId),
+      createdAt: now
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      message: isVerified ? "Team has been institutionally verified." : "Team institutional verification revoked.",
+      verificationStatus: isVerified ? "verified" : "unverified"
+    });
+  } catch (error: any) {
+    console.error("Error verifying team:", error);
+    return res.status(400).json({ error: error.message || "Failed to verify team." });
+  }
+});
+
+// ── POST /create-team (WhatsApp-Style Team Creation) ────────────────────────
+const handleCreateTeam = async (req: AuthRequest, res: any) => {
+  try {
+    const uid = req.user!.uid;
+    const userEmail = (req.user!.email || "").trim().toLowerCase();
+    const { teamName, hospitalName, workplaceName, department, erPhysicalBedCapacity, professionalRole } = req.body || {};
+
+    const rawHospitalName = String(hospitalName || workplaceName || "").trim();
+    if (!rawHospitalName || rawHospitalName.length < 2) {
+      return res.status(400).json({ error: "A valid hospital or workplace name (at least 2 characters) is required." });
+    }
+
+    const cleanTeamName = String(teamName || "").trim() || `${rawHospitalName} ER Team`;
+    const cleanDepartment = String(department || "").trim() || "Emergency Medicine";
+
+    let parsedBedCapacity = 30;
+    if (erPhysicalBedCapacity !== undefined && erPhysicalBedCapacity !== null && String(erPhysicalBedCapacity).trim() !== "") {
+      const cap = Number(erPhysicalBedCapacity);
+      if (!Number.isInteger(cap) || cap < 1 || cap > 1000) {
+        return res.status(400).json({ error: "ER Physical Bed Capacity must be a strict integer between 1 and 1000." });
+      }
+      parsedBedCapacity = cap;
+    }
+
+    // Secure unique team identifier generated on trusted backend
+    const prefix = rawHospitalName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 16) || "team";
+    const uniqueTeamId = `team_${prefix}_${Date.now()}_${randomBytes(4).toString("hex")}`;
+
+    const memberRef = db.collection("team_members").doc(uid);
+    const userRef = db.collection("users").doc(uid);
+    const teamRef = db.collection("teams").doc(uniqueTeamId);
+    const shiftRef = db.collection("hospital_shifts").doc(uniqueTeamId);
+
+    const existingUserSnap = await userRef.get().catch(() => null);
+    const creatorUser = existingUserSnap && existingUserSnap.exists ? existingUserSnap.data()! : {};
+
+    // Resolve creator's professional designation (NEVER automatically forced to HOD or Resident).
+    // TEAM-01 (2 Dec 2026): users.role is a legacy field that signup always saves as "EM Resident";
+    // the designation the doctor actually chose lives in users.displayRole. Order: what the app
+    // sent, then displayRole, then the legacy role.
+    let creatorClinicalRole = "Emergency Physician";
+    const sentRole = typeof professionalRole === "string" ? professionalRole.trim().slice(0, 100) : "";
+    const profileRole = typeof creatorUser.displayRole === "string" ? creatorUser.displayRole.trim().slice(0, 100) : "";
+    const legacyRole = typeof creatorUser.role === "string" ? creatorUser.role.trim().slice(0, 100) : "";
+    if (sentRole && !(sentRole.toLowerCase() === "em resident" && profileRole && profileRole.toLowerCase() !== "em resident")) {
+      creatorClinicalRole = sentRole;
+    } else if (profileRole) {
+      creatorClinicalRole = profileRole;
+    } else if (legacyRole) {
+      creatorClinicalRole = legacyRole;
+    }
+
+    // One team per hospital (Neeraj, 20 Nov 2026): if this hospital already has a live team,
+    // the doctor requests to join it instead of creating a second one.
+    const myHospital = identityFromUser(creatorUser, rawHospitalName);
+    if (!isPlatformAdminReq(req)) {
+      const existingTeam = await findExistingHospitalTeam(db, myHospital);
+      if (existingTeam) {
+        return res.status(409).json({
+          code: "HOSPITAL_TEAM_EXISTS",
+          error: `${existingTeam.hospitalName || rawHospitalName} already has a team (${existingTeam.teamName}). Request to join it instead.`,
+          existingTeam,
+        });
+      }
+    }
+
+    // TEAM-05: reserve the hospital inside the same transaction that creates the team.
+    // Platform admins may create a team for any hospital (support/migration), so they skip the lock;
+    // their team is still recorded in the lock docs so doctors cannot create a second one later.
+    const platformAdminCreate = isPlatformAdminReq(req);
+    const lockRefs = hospitalLockDocIds(myHospital).map((k) => db.collection("hospital_team_locks").doc(k));
+    const lockEntry = {
+      nameKey: myHospital.nameKey || "",
+      district: myHospital.district ? String(myHospital.district) : "",
+      directoryId: myHospital.directoryId ? String(myHospital.directoryId) : "",
+      hospitalName: rawHospitalName,
+      createdByUid: uid,
+      createdAt: nowIso(),
+    };
+
+    await db.runTransaction(async (tx) => {
+      const deadTeamIds = new Set<string>();
+      for (const lockRef of lockRefs) {
+        const lockSnap = await tx.get(lockRef);
+        if (!lockSnap.exists) continue;
+        for (const entry of conflictingLockEntries(myHospital, lockSnap.data())) {
+          const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", entry.teamId));
+          const live = holders.docs.some((d: any) => isActiveStatus(d.data()?.status));
+          if (!live) { deadTeamIds.add(entry.teamId); continue; }
+          if (platformAdminCreate) continue;
+          const err: any = new Error(`${rawHospitalName} already has a team. Request to join it instead.`);
+          err.code = "HOSPITAL_TEAM_EXISTS";
+          err.teamId = entry.teamId;
+          throw err;
+        }
+      }
+
+      const existingSnap = await tx.get(memberRef);
+      if (existingSnap.exists) {
+        const existing = existingSnap.data()!;
+        // Requirement G.7: Protect team creation against overwriting existing memberships
+        if (isActiveStatus(existing.status)) {
+          throw new Error("You already have an active hospital team membership. Leave your current team before creating a new workspace.");
+        }
+        if (existing.status === "pending_approval") {
+          throw new Error("You currently have a pending join request for another team. Cancel that request before creating a new workspace.");
+        }
+      }
+
+      const now = nowIso();
+
+      // 1. Canonical team/workspace record (unverified by default)
+      tx.set(teamRef, {
+        id: uniqueTeamId,
+        teamName: cleanTeamName,
+        hospitalName: rawHospitalName,
+        // Hospital identity for the one-team-per-hospital check (server/services/hospitalTeamMatch.ts)
+        hospitalNameKey: myHospital.nameKey || hospitalKey(rawHospitalName),
+        hospitalDirectoryId: myHospital.directoryId || null,
+        district: myHospital.district || null,
+        department: cleanDepartment,
+        erPhysicalBedCapacity: parsedBedCapacity,
+        createdByUid: uid,
+        createdByEmail: userEmail,
+        createdAt: now,
+        updatedAt: now,
+        verificationStatus: "unverified",
+        isInstitutionallyVerified: false,
+        activeInviteToken: null,
+        activeInviteExpiresAt: null
+      });
+
+      // 2. Creator becomes first Team Admin while preserving their professional role!
+      tx.set(memberRef, {
+        id: uid,
+        uid: uid,
+        email: userEmail,
+        name: req.user!.name || userEmail.split("@")[0],
+        teamId: uniqueTeamId,
+        hospitalId: uniqueTeamId,
+        hospitalName: rawHospitalName,
+        hospital: rawHospitalName,
+        teamName: cleanTeamName,
+        department: cleanDepartment,
+        role: creatorClinicalRole,
+        isTeamAdmin: true,
+        teamRole: "admin",
+        status: "active",
+        verificationStatus: "unverified",
+        membershipVerified: AUTO_VERIFY_SELF_SERVE_TEAMS,
+        joinedAt: now, 
+        createdAt: now,
+        updatedAt: now,
+        requestProvenance: "create_team",
+        shift: "Active"
+      });
+
+      // 3. User document update (do not elevate to hospital team premium!)
+      // TEAM-01: mirror the creator's designation into users.role so screens that still read the
+      // legacy field show the right designation. Authority never comes from users.role.
+      tx.set(userRef, {
+        role: creatorClinicalRole,
+        hospital: rawHospitalName,
+        hospitalId: uniqueTeamId,
+        hospitalName: rawHospitalName,
+        teamId: uniqueTeamId,
+        teamName: cleanTeamName,
+        department: cleanDepartment,
+        erPhysicalBedCapacity: parsedBedCapacity,
+        isTeamAdmin: true,
+        teamRole: "admin",
+        updatedAt: now
+      }, { merge: true });
+
+      // 4. Initial bed capacity in hospital_shifts
+      tx.set(shiftRef, {
+        id: uniqueTeamId,
+        hospitalId: uniqueTeamId,
+        hospital: rawHospitalName,
+        teamName: cleanTeamName,
+        erPhysicalBedCapacity: parsedBedCapacity,
+        updatedAt: now,
+        updatedByUid: uid,
+        updatedByEmail: userEmail
+      }, { merge: true });
+
+      // 4b. TEAM-05: hospital reservation — add this team, drop reserved teams that have no active members.
+      for (const lockRef of lockRefs) {
+        const teamsPatch: any = { [uniqueTeamId]: lockEntry };
+        deadTeamIds.forEach((id) => { teamsPatch[id] = FieldValue.delete(); });
+        tx.set(lockRef, { teams: teamsPatch, updatedAt: now }, { merge: true });
+      }
+
+      // 5. Audit log
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: "TEAM_CREATED",
+        actorUid: uid,
+        actorEmail: userEmail,
+        actorRole: creatorClinicalRole,
+        isTeamAdmin: true,
+        teamId: uniqueTeamId,
+        hospitalId: uniqueTeamId,
+        hospitalName: rawHospitalName,
+        teamName: cleanTeamName,
+        createdAt: now
+      });
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Your team has been created.",
+      teamId: uniqueTeamId,
+      hospitalId: uniqueTeamId,
+      hospitalName: rawHospitalName,
+      teamName: cleanTeamName,
+      department: cleanDepartment,
+      role: creatorClinicalRole,
+      isTeamAdmin: true,
+      verificationStatus: "unverified"
+    });
+  } catch (error: any) {
+    if (error?.code === "HOSPITAL_TEAM_EXISTS") {
+      return res.status(409).json({
+        code: "HOSPITAL_TEAM_EXISTS",
+        error: error.message,
+        existingTeam: { teamId: error.teamId }
+      });
+    }
+    return res.status(400).json({ error: error.message || "Failed to create team workspace." });
+  }
+};
+// ── POST /activate-waiting-teams ─────────────────────────────────────
+// Platform admin only. Teams created before the Teams launch were saved as "waiting" (membershipVerified: false),
+// so their members never loaded. This turns them on. It never touches the institution badge (verificationStatus).
+// Without { confirm: true } it only counts and changes nothing.
+/** Every spelling of an active member's status found in saved data. */
+const ACTIVE_STATUS_SPELLINGS = ["active", "Active", "ACTIVE", "active (joined)", "Active (Joined)", "Active (joined)", "ACTIVE (JOINED)"];
+/** The only spellings firestore.rules accept as an active member (checkActiveMember and friends). */
+const RULES_ACTIVE_STATUSES = ["active", "Active (Joined)"];
+
+router.post("/activate-waiting-teams", async (req: AuthRequest, res) => {
+  try {
+    if (!isPlatformAdminReq(req)) {
+      return res.status(403).json({ error: "Only the platform administrator (varahgrp@gmail.com) can activate waiting teams." });
+    }
+    // Active members whose access flag is false OR missing. (A Firestore "== false" query skips members
+    // that have no flag at all, and the rules treat a missing flag as false, so those were left locked.)
+    // Status is saved in several spellings ("active (joined)", "Active (Joined)", "Active"...), so match them all.
+    const snap = await db.collection("team_members").where("status", "in", ACTIVE_STATUS_SPELLINGS).get();
+    const waiting = snap.docs.filter((d) => d.data().membershipVerified !== true || !RULES_ACTIVE_STATUSES.includes(String(d.data().status)));
+    const teams = new Set(waiting.map((d) => String(d.data().hospitalId || d.data().teamId || d.data().hospital || "")));
+    if (req.body?.confirm !== true) {
+      return res.json({ dryRun: true, waitingMembers: waiting.length, waitingTeams: teams.size });
+    }
+    const now = nowIso();
+    for (let i = 0; i < waiting.length; i += 400) {
+      const batch = db.batch();
+      waiting.slice(i, i + 400).forEach((d) => {
+        const status = String(d.data().status);
+        batch.update(d.ref, {
+          membershipVerified: true,
+          // The Firestore rules accept only these two spellings; anything else would stay locked even when switched on.
+          ...(RULES_ACTIVE_STATUSES.includes(status) ? {} : { status: "active" }),
+          updatedAt: now,
+        });
+      });
+      await batch.commit();
+    }
+    return res.json({ dryRun: false, activatedMembers: waiting.length, activatedTeams: teams.size });
+  } catch (error: any) {
+    console.error("Error activating waiting teams:", error);
+    return res.status(500).json({ error: error.message || "Failed to activate waiting teams." });
+  }
+});
+// ── Rota shifts: publish (admin or rota manager) and my-shifts (any member) ──
+// Shifts are stored by the server (admin SDK), so firestore.rules are not touched.
+// Doctors read only their own shifts through GET /rota/my-shifts.
+router.post("/rota/publish", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
+    if (!callerSnap.exists) {
+      return res.status(403).json({ error: "Join or create a team before sending a rota." });
+    }
+    const caller = callerSnap.data!;
+    const callerActive = ["active", "active (joined)"].includes(String(caller.status || "").trim().toLowerCase());
+    if (!callerActive || !(isTeamAdmin(caller) || caller.isRotaManager === true || caller.rotaManager === true)) {
+      return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can send the rota." });
+    }
+    const teamId = String(caller.teamId || caller.hospitalId || "").trim();
+    if (!teamId) {
+      return res.status(400).json({ error: "Your team could not be found." });
+    }
+ 
+    const incoming = Array.isArray(req.body?.shifts) ? req.body.shifts : [];
+    if (incoming.length === 0) {
+      return res.status(400).json({ error: "No shifts to send." });
+    }
+    if (incoming.length > ROTA_MAX_SHIFTS_PER_PUBLISH) {
+      return res.status(400).json({ error: `Send at most ${ROTA_MAX_SHIFTS_PER_PUBLISH} shifts at a time.` });
+    }
+ 
+    // Only real, active members of THIS team can receive a shift. An AI-parsed email is never trusted on its own.
+    const membersSnap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
+    const roster = new Map<string, string>(); // email -> uid
+    membersSnap.docs.forEach((d) => {
+      const m = d.data();
+      if (["active", "active (joined)"].includes(String(m.status || "").trim().toLowerCase()) && m.email) {
+        roster.set(String(m.email).trim().toLowerCase(), d.id);
+      }
+    });
+
+    const valid: any[] = [];
+    let skipped = 0;
+    for (const raw of incoming) {
+      const shift = normalizeShift(raw);
+      if (!shift || !roster.has(shift.doctorEmail)) { skipped++; continue; }
+      valid.push(shift);
+    }
+    if (valid.length === 0) {
+      return res.status(400).json({ error: "None of these shifts belong to doctors in your team.", skipped });
+    }
+
+    // ROTA-03: replace the duties on the dates this rota covers (default) — changed and removed duties are
+    // cancelled so their reminders stop. replace:false only adds/updates (nothing is cancelled).
+    const replace = req.body?.replace !== false;
+    const dryRun = req.body?.dryRun === true;
+    const existingSnap = await db.collection("rota_shifts").where("teamId", "==", teamId).get();
+    const existing = existingSnap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+    const plan = planRotaPublish(teamId, valid, existing, replace);
+
+    if (dryRun) {
+      return res.json({ success: true, dryRun: true, range: plan.range, counts: plan.counts, skipped, doctors: new Set(valid.map((v) => v.doctorEmail)).size });
+    }
+
+    const publishedAt = nowIso();
+    const teamName = String(caller.teamName || caller.hospitalName || caller.hospital || "Your team").slice(0, 120);
+    const ops: Array<(b: any) => void> = [];
+    for (const u of plan.upserts) {
+      if (!u.isNew && !u.isChanged) continue; // unchanged: nothing to write, no "rota updated" notice
+      const ref = db.collection("rota_shifts").doc(u.id);
+      ops.push((b) => b.set(ref, {
+        id: u.id,
+        teamId,
+        teamName,
+        doctorEmail: u.shift.doctorEmail,
+        doctorUid: roster.get(u.shift.doctorEmail) || "",
+        shiftType: u.shift.shiftType,
+        startIso: u.shift.startIso,
+        endIso: u.shift.endIso,
+        status: "active",
+        publishedBy: uid,
+        publishedAt,
+      }));
+    }
+    for (const c of plan.cancels) {
+      const ref = db.collection("rota_shifts").doc(c.id);
+      ops.push((b) => b.set(ref, {
+        status: "cancelled",
+        cancelledAt: publishedAt,
+        cancelledBy: uid,
+        cancelReason: c.moved ? "moved" : "removed_from_rota",
+        publishedAt, // so the doctor's ErMate sees a change and tells them
+      }, { merge: true }));
+    }
+    for (let k = 0; k < ops.length; k += 400) {
+      const batch = db.batch();
+      ops.slice(k, k + 400).forEach((op) => op(batch));
+      await batch.commit();
+    }
+
+    db.collection("teamAuditLog").doc().set({
+      eventType: "ROTA_PUBLISHED",
+      actorUid: uid,
+      actorEmail: (req.user?.email || "").trim().toLowerCase(),
+      teamId,
+      saved: plan.counts.new + plan.counts.changed + plan.counts.moved,
+      unchanged: plan.counts.unchanged,
+      cancelled: plan.counts.cancelled + plan.counts.moved,
+      range: plan.range,
+      replace,
+      skipped,
+      createdAt: publishedAt,
+    }).catch(() => {});
+
+    return res.json({
+      success: true,
+      saved: plan.upserts.length,
+      skipped,
+      doctors: new Set(valid.map((v) => v.doctorEmail)).size,
+      counts: plan.counts,
+      range: plan.range,
+    });
+  } catch (error: any) {
+    console.error("Error publishing rota:", error);
+    return res.status(500).json({ error: "Could not save the rota. Please try again." });
+  }
+});
+
+router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const email = String(req.user?.email || "").trim().toLowerCase();
+    // ROTA-04 (3 Dec 2026): only duties of the team the doctor is in NOW (active, verified membership).
+    // A doctor who left a team no longer gets that team's reminders.
+    const meSnap = await db.collection("team_members").doc(uid).get();
+    const me = meSnap.exists ? meSnap.data() || {} : null;
+    const myTeamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+    if (!email || !myTeamId) return res.json({ shifts: [], latestPublishedAt: "" });
+    const snap = await db.collection("rota_shifts").where("doctorEmail", "==", email).get();
+    const cutoff = Date.now() - 60 * 60 * 1000; // keep shifts that ended in the last hour or are still to come
+    const mine = snap.docs.map((d) => d.data()).filter((s) => String(s.teamId || "") === myTeamId);
+    const shifts = mine
+      .filter((s) => s.status !== "cancelled")
+      .filter((s) => Date.parse(String(s.endIso)) >= cutoff)
+      .sort((a, b) => Date.parse(String(a.startIso)) - Date.parse(String(b.startIso)))
+      .slice(0, 60)
+      .map((s) => ({
+        id: String(s.id),
+        shiftType: String(s.shiftType || "Shift"),
+        startIso: String(s.startIso),
+        endIso: String(s.endIso),
+        teamName: String(s.teamName || ""),
+        publishedAt: String(s.publishedAt || ""),
+      }));
+    // A cancelled or moved upcoming duty also counts as a rota change (so the doctor is told).
+    const latestPublishedAt = mine
+      .filter((s) => Date.parse(String(s.endIso)) >= cutoff)
+      .reduce((m, s) => (String(s.publishedAt || "") > m ? String(s.publishedAt || "") : m), "");
+    return res.json({ shifts, latestPublishedAt, teamId: myTeamId });
+  } catch (error: any) {
+    console.error("Error loading my shifts:", error);
+    return res.status(500).json({ error: "Could not load your shifts." });
+  }
+});
+ 
+router.post("/create-team", handleCreateTeam);
+
+// ── GET /hospital-team ───────────────────────────────────────────────────────
+// Does the doctor's hospital (from their profile) already have a team? Used by the
+// "Work as a team" screens to offer "Request to join" instead of "Create team".
+// Returns only the team's name, hospital and active member count — no member details.
+router.get("/hospital-team", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const userSnap = await db.collection("users").doc(uid).get();
+    const user = userSnap.exists ? userSnap.data()! : {};
+    const memberSnap = await db.collection("team_members").doc(uid).get();
+    const member = memberSnap.exists ? memberSnap.data()! : null;
+    const existingTeam = await findExistingHospitalTeam(db, identityFromUser(user));
+    return res.json({
+      success: true,
+      existingTeam,
+      alreadyMember: !!(member && existingTeam && (member.teamId || member.hospitalId) === existingTeam.teamId && isActiveStatus(member.status)),
+      pendingForThisTeam: !!(member && existingTeam && (member.teamId || member.hospitalId) === existingTeam.teamId && member.status === "pending_approval"),
+    });
+  } catch (error: any) {
+    console.error("[Team] hospital-team lookup failed:", error?.message || error);
+    return res.status(500).json({ error: "Could not check for your hospital's team." });
+  }
+});
+router.post("/create-workspace", handleCreateTeam);
+
+export default router;

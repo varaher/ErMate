@@ -1,6 +1,8 @@
 import TeamHomeView from "./TeamHomeView";
 import TeamStartCard from "./TeamStartCard"; // ← NEW
 import TeamPlanCard from "./TeamPlanCard";
+import ShiftTimingsEditor from "./ShiftTimingsEditor";
+import { HowTeamsWorks, HowRotaWorks, MyUpcomingDuties } from "./TeamGuides";
 import { WorkspaceRotaSyncModal } from "./shared/WorkspaceRotaSyncModal";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { TEAM_ROLE_OPTIONS, teamRoleLabel, teamRoleOptionsFor } from "../lib/teamRoles";
@@ -58,7 +60,8 @@ export interface TeamRosterBoardProps {
   onUpdateRole?: (id: string, role: string) => Promise<void> | void;
   hospitalSubscriptionActive?: boolean;
   shifts?: any[];
-  onUpdateShifts?: (newShifts: any[]) => Promise<void> | void;
+  /** Must reject when the save did not happen (ROTA-08). `baseShifts` = what the editor started from. */
+  onUpdateShifts?: (newShifts: any[], baseShifts?: any[]) => Promise<void> | void;
   hospitalName?: string;
   onHospitalChange?: (name: string) => void;
   onSaveConfig?: (teamName: string, department: string, teamColor: "emerald" | "blue" | "indigo" | "violet") => void;
@@ -113,24 +116,13 @@ export default function TeamRosterBoard({
 
   // Active dynamic shifts
   const activeShifts = shifts && shifts.length > 0 ? shifts : ROTA_SHIFTS;
-  const [editedShifts, setEditedShifts] = useState<any[]>([]);
-
-  useEffect(() => {
-    setEditedShifts(JSON.parse(JSON.stringify(activeShifts)));
-  }, [shifts, activeShifts]);
 
   // Modal and state controllers
   const [showShiftManagerModal, setShowShiftManagerModal] = useState(false);
-  const [isAddingNewShift, setIsAddingNewShift] = useState(false);
   const [showWorkspaceSync, setShowWorkspaceSync] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
   const [showQR, setShowQR] = useState(false);
 
-  // Add shift state
-  const [addShiftName, setAddShiftName] = useState("");
-  const [addShiftTime, setAddShiftTime] = useState("");
-  const [addShiftColor, setAddShiftColor] = useState(SHIFT_COLOR_OPTIONS[0].color);
-  const [shiftActionMsg, setShiftActionMsg] = useState("");
 
   // Filters
   const [searchQuery, setSearchQuery] = useState("");
@@ -266,6 +258,15 @@ export default function TeamRosterBoard({
       isUserTeamAdmin
     )
   );
+
+  // ROTA-01: the same people the server and Firestore rules allow (Team Admin, HOD, Rota Manager).
+  const canEditShifts = isRotaManager || isUserTeamAdmin;
+  const saveShiftTimings = async (next: any[], baseShifts: any[]) => {
+    if (!onUpdateShifts) throw new Error("Saving is not available here.");
+    await onUpdateShifts(next, baseShifts); // rejects on failure — the editor shows the reason (ROTA-08)
+  };
+  // ROTA-09: a doctor whose shift is unknown or deleted is shown as "Shift not set", never as the first shift.
+  const UNSET_SHIFT = { id: "__unset", name: "Shift not set", time: "", color: "text-slate-500 bg-slate-50 border-slate-200 dark:text-slate-400 dark:bg-slate-400/10 dark:border-slate-400/20" };
 
   const isInstitutionalVerified = Boolean(
     myCanonicalMember &&
@@ -653,80 +654,6 @@ export default function TeamRosterBoard({
     }
   };
 
-  // Shift setup handlers
-  const handleCreateNewShift = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!isUserHOD) {
-      setShiftActionMsg("Only Department Leads / HODs can configure shifts.");
-      return;
-    }
-    if (!addShiftName.trim()) {
-      setShiftActionMsg("Please enter a shift title (e.g. S3 Shift or ICU Night).");
-      return;
-    }
-    const cleanName = addShiftName.trim();
-    const cleanTime = addShiftTime.trim() || "08:00 - 16:00";
-    const slugId = cleanName.toLowerCase().replace(/[^a-z0-9]/g, "_").slice(0, 10) + "_" + Math.floor(Math.random() * 1000);
-
-    const newShiftObj = {
-      id: slugId,
-      name: cleanName,
-      time: cleanTime,
-      color: addShiftColor || SHIFT_COLOR_OPTIONS[0].color,
-    };
-
-    const updated = [...editedShifts, newShiftObj];
-    setEditedShifts(updated);
-    setAddShiftName("");
-    setAddShiftTime("");
-    setIsAddingNewShift(false);
-    setShiftActionMsg(`Shift "${cleanName}" added successfully!`);
-
-    if (onUpdateShifts) {
-      await onUpdateShifts(updated);
-    }
-    setTimeout(() => setShiftActionMsg(""), 4000);
-  };
-
-  const handleUpdateShiftField = (shiftId: string, field: "name" | "time" | "color", value: string) => {
-    setEditedShifts(prev => prev.map(item => item.id === shiftId ? { ...item, [field]: value } : item));
-  };
-
-  const handleDeleteShift = async (shiftId: string) => {
-    if (!isUserHOD) {
-      setShiftActionMsg("Only Department Leads / HODs can delete shifts.");
-      return;
-    }
-    if (editedShifts.length <= 1) {
-      alert("At least one shift slot must remain in the roster.");
-      return;
-    }
-    const target = editedShifts.find(s => s.id === shiftId);
-    const updated = editedShifts.filter(item => item.id !== shiftId);
-    setEditedShifts(updated);
-    if (onUpdateShifts) {
-      await onUpdateShifts(updated);
-    }
-    setShiftActionMsg(`Shift "${target?.name || shiftId}" deleted.`);
-    setTimeout(() => setShiftActionMsg(""), 3000);
-  };
-
-  const handleSaveShifts = async () => {
-    if (!isUserHOD) {
-      setShiftActionMsg("Only Department Leads / HODs can save shift schedules.");
-      return;
-    }
-    if (onUpdateShifts) {
-      try {
-        await onUpdateShifts(editedShifts);
-        setShiftActionMsg("Universal shift schedule saved and synchronized!");
-        setTimeout(() => setShiftActionMsg(""), 4000);
-      } catch (err) {
-        setShiftActionMsg("Failed to save shifts. Please try again.");
-      }
-    }
-  };
-
   // Filter calculations
   // Members list and rota show active members only; pending requests have their own approval list.
   const filteredMembers = teamMembers.filter(m => {
@@ -795,6 +722,7 @@ export default function TeamRosterBoard({
     };
     return (
       <div id="team-roster-board" className="max-w-4xl mx-auto text-left animate-fade-in">
+        <div className="mb-4"><HowTeamsWorks stage="pending" /></div>
         <div data-testid="team-request-pending" className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/50 rounded-2xl p-5 space-y-3">
           <p className="text-sm font-bold text-slate-900 dark:text-white">Request sent — waiting for approval</p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -819,6 +747,7 @@ export default function TeamRosterBoard({
     return (
       <div id="team-roster-board" className="space-y-6 text-slate-800 dark:text-slate-100 max-w-4xl mx-auto text-left animate-fade-in">
              {/* Plain-words "Work as a team" (replaces the Individual Workspace + Transition cards) */}
+        <HowTeamsWorks stage="independent" />
         <div data-testid="team-unlock-hint">
           <TeamStartCard role={profile?.displayRole || profile?.role} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
         </div>
@@ -1056,6 +985,8 @@ export default function TeamRosterBoard({
        {/* 1. OVERVIEW  2. MEMBERS  3. ROTA  4. SETTINGS            */}
       {/* ======================================================== */}
       {activeTab === "home" ? (
+        <>
+        <div className="mb-4"><HowTeamsWorks stage={canEditShifts ? "admin" : "member"} /></div>
         <TeamHomeView
           teamName={myCanonicalMember?.teamName || profile.teamName || ""}
           hospitalName={myCanonicalMember?.hospitalName || myCanonicalMember?.hospital || profile.hospital || ""}
@@ -1076,6 +1007,7 @@ export default function TeamRosterBoard({
                     onLeaveTeam={onLeaveTeam}
           isLead={isUserTeamAdmin}
         />
+        </>
       ) : (
         <button
           type="button"
@@ -1350,7 +1282,7 @@ export default function TeamRosterBoard({
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {joinedMembers.map((member) => {
                   const isSelf = member.email.toLowerCase().trim() === userEmailLower;
-                  const shiftObj = activeShifts.find(s => s.id === member.shift) || activeShifts[0];
+                  const shiftObj = activeShifts.find(s => s.id === member.shift) || UNSET_SHIFT;
                   const isOnDuty = member.shift && member.shift !== "off";
 
                   return (
@@ -1894,7 +1826,7 @@ export default function TeamRosterBoard({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 pt-1">
               {filteredMembers.map(member => {
                 const isSelf = member.email.toLowerCase().trim() === userEmailLower;
-                const shiftObj = activeShifts.find(s => s.id === member.shift) || activeShifts[0];
+                const shiftObj = activeShifts.find(s => s.id === member.shift) || UNSET_SHIFT;
 
                 return (
                   <div
@@ -2064,6 +1996,8 @@ export default function TeamRosterBoard({
       {/* ======================================================== */}
       {activeTab === "rota" && (
         <div className="space-y-6 animate-fade-in">
+          <HowRotaWorks canEdit={canEditShifts} />
+          <MyUpcomingDuties />
 
           {/* Section Header */}
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 shadow-xs">
@@ -2143,7 +2077,7 @@ export default function TeamRosterBoard({
 
             <div className="divide-y divide-slate-100 dark:divide-slate-800">
               {filteredMembers.map(member => {
-                const shiftObj = activeShifts.find(s => s.id === member.shift) || activeShifts[0];
+                const shiftObj = activeShifts.find(s => s.id === member.shift) || UNSET_SHIFT;
                 const isSelf = member.email.toLowerCase().trim() === userEmailLower;
                 const isOnDuty = member.shift && member.shift !== "off";
 
@@ -2221,101 +2155,16 @@ export default function TeamRosterBoard({
                 </p>
               </div>
 
-              {isUserHOD && (
-                <button
-                  type="button"
-                  onClick={() => setIsAddingNewShift(!isAddingNewShift)}
-                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all flex items-center gap-1.5 cursor-pointer self-start sm:self-center"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>{isAddingNewShift ? "Cancel" : "+ Add Shift"}</span>
-                </button>
-              )}
             </div>
 
-            {/* Add Shift Inline */}
-            {isAddingNewShift && (
-              <form onSubmit={handleCreateNewShift} className="p-4 bg-white dark:bg-slate-900 border border-indigo-200 rounded-2xl space-y-3">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">Shift Name</label>
-                    <input
-                      type="text"
-                      value={addShiftName}
-                      onChange={e => setAddShiftName(e.target.value)}
-                      placeholder="e.g. S3 Shift"
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">Duty Hours</label>
-                    <input
-                      type="text"
-                      value={addShiftTime}
-                      onChange={e => setAddShiftTime(e.target.value)}
-                      placeholder="e.g. 08:00 - 16:00"
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase block mb-1">Color Theme</label>
-                    <select
-                      value={addShiftColor}
-                      onChange={e => setAddShiftColor(e.target.value)}
-                      className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3 py-1.5 text-xs font-bold"
-                    >
-                      {SHIFT_COLOR_OPTIONS.map((c, i) => (
-                        <option key={i} value={c.color}>{c.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <div className="flex justify-end gap-2 pt-1">
-                  <button type="button" onClick={() => setIsAddingNewShift(false)} className="text-xs font-bold text-slate-500">Cancel</button>
-                  <button type="submit" className="px-4 py-1.5 bg-emerald-600 text-white font-bold text-xs rounded-xl">Save & Add</button>
-                </div>
-              </form>
-            )}
-
-            {shiftActionMsg && (
-              <p className="text-xs font-bold text-indigo-600 bg-indigo-50 border border-indigo-200 px-3 py-2 rounded-xl font-mono">
-                {shiftActionMsg}
-              </p>
-            )}
-
-            {/* Grid of Shifts */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {editedShifts.map((s) => (
-                <div key={s.id} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-3 rounded-xl space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-bold text-slate-900 dark:text-white">{s.name}</span>
-                    {isUserHOD && (
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteShift(s.id)}
-                        className="text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500 font-mono">{s.time}</p>
-                </div>
-              ))}
-            </div>
-
-            {isUserHOD && (
-              <div className="flex justify-end pt-2">
-                <button
-                  type="button"
-                  onClick={handleSaveShifts}
-                  className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Save Universal Shift Times</span>
-                </button>
-              </div>
-            )}
+            <ShiftTimingsEditor
+              shifts={activeShifts}
+              defaultShifts={ROTA_SHIFTS}
+              colorOptions={SHIFT_COLOR_OPTIONS}
+              canEdit={canEditShifts}
+              members={teamMembers as any[]}
+              onSave={saveShiftTimings}
+            />
           </div>
 
         </div>
@@ -2736,131 +2585,16 @@ export default function TeamRosterBoard({
               </button>
             </div>
 
-            <div className="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
-              {/* Add New Shift Section */}
-              <div className="p-4 bg-indigo-50/50 dark:bg-slate-950/40 border border-indigo-100 dark:border-indigo-900/30 rounded-2xl space-y-3">
-                <div className="flex items-center justify-between">
-                  <h4 className="text-xs font-extrabold text-indigo-700 dark:text-indigo-400 uppercase tracking-wide flex items-center gap-1.5 font-mono">
-                    <Plus className="w-4 h-4" /> Add New Shift Slot
-                  </h4>
-                  <span className="text-[10px] text-slate-400 font-mono">e.g., Night Resus, S1</span>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block mb-1">Shift Name</label>
-                    <input
-                      type="text"
-                      value={addShiftName}
-                      onChange={e => setAddShiftName(e.target.value)}
-                      placeholder="e.g. S3 Shift or ICU Night"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white font-bold"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block mb-1">Duty Hours</label>
-                    <input
-                      type="text"
-                      value={addShiftTime}
-                      onChange={e => setAddShiftTime(e.target.value)}
-                      placeholder="e.g. 07:00 - 15:00"
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase block mb-1">Color Theme</label>
-                    <select
-                      value={addShiftColor}
-                      onChange={e => setAddShiftColor(e.target.value)}
-                      className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-1.5 text-xs text-slate-900 dark:text-white font-bold"
-                    >
-                      {SHIFT_COLOR_OPTIONS.map((c, i) => (
-                        <option key={i} value={c.color}>{c.label}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                <div className="flex justify-end pt-1">
-                  <button
-                    type="button"
-                    onClick={() => handleCreateNewShift()}
-                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-xs rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>Create & Add Shift</span>
-                  </button>
-                </div>
-              </div>
-
-              {shiftActionMsg && (
-                <p className="text-xs font-bold text-emerald-600 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-xl font-mono">
-                  {shiftActionMsg}
-                </p>
-              )}
-
-              {/* List of Configured Shifts */}
-              <div className="space-y-2">
-                <h4 className="text-xs font-bold text-slate-500 uppercase tracking-wide font-mono">
-                  Configured Shifts ({editedShifts.length})
-                </h4>
-
-                <div className="space-y-2.5">
-                  {editedShifts.map((s) => (
-                    <div key={s.id} className="p-3 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-2 flex-1 w-full sm:w-auto">
-                        <input
-                          type="text"
-                          value={s.name}
-                          onChange={(e) => handleUpdateShiftField(s.id, "name", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-bold text-slate-900 dark:text-white flex-1"
-                        />
-                        <input
-                          type="text"
-                          value={s.time}
-                          onChange={(e) => handleUpdateShiftField(s.id, "time", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2.5 py-1 text-xs font-mono text-slate-800 dark:text-slate-200 w-32"
-                        />
-                      </div>
-
-                      <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto justify-between sm:justify-end">
-                        <select
-                          value={s.color}
-                          onChange={(e) => handleUpdateShiftField(s.id, "color", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1 text-[10px] font-bold text-slate-800 dark:text-slate-200"
-                        >
-                          {SHIFT_COLOR_OPTIONS.map((c, idx) => (
-                            <option key={idx} value={c.color}>{c.label}</option>
-                          ))}
-                        </select>
-
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteShift(s.id)}
-                          className="p-1.5 text-rose-500 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-
-            <div className="p-4 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex justify-between items-center">
-              <span className="text-[11px] text-slate-400 font-mono">Changes sync automatically for all department members</span>
-              <button
-                type="button"
-                onClick={async () => {
-                  await handleSaveShifts();
-                  setShowShiftManagerModal(false);
-                }}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer flex items-center gap-1.5"
-              >
-                <Check className="w-4 h-4" />
-                <span>Save & Close</span>
-              </button>
+            <div className="p-5 max-h-[70vh] overflow-y-auto">
+              <ShiftTimingsEditor
+                shifts={activeShifts}
+                defaultShifts={ROTA_SHIFTS}
+                colorOptions={SHIFT_COLOR_OPTIONS}
+                canEdit={canEditShifts}
+                members={teamMembers as any[]}
+                onSave={saveShiftTimings}
+                onSaved={() => window.setTimeout(() => setShowShiftManagerModal(false), 1200)}
+              />
             </div>
           </div>
         </div>

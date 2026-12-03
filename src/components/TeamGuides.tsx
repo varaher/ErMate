@@ -1,0 +1,132 @@
+import React, { useState } from "react";
+import { HelpCircle } from "lucide-react";
+import { auth } from "../firebase";
+
+/**
+ * "How Teams works" and "How Rota works" guide cards (Rota stabilization Part 1, 3 Dec 2026). NEW FILE.
+ * Same look and "Got it, hide" behaviour as How OPD works. The hide choice is remembered per signed-in
+ * account and guide version, so hiding it never hides it for another doctor on a shared device.
+ * The text describes only what works today (reminders arrive while ErMate is open).
+ */
+
+const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
+const VERSION = "v1";
+
+function useGuide(name: string): [boolean, () => void, () => void] {
+  const key = `ermate.guide.${name}.${VERSION}:${auth.currentUser?.uid || "anon"}`;
+  const [show, setShow] = useState<boolean>(() => {
+    try { return localStorage.getItem(key) !== "hidden"; } catch { return true; }
+  });
+  const hide = () => { setShow(false); try { localStorage.setItem(key, "hidden"); } catch { /* ignore */ } };
+  const open = () => { setShow(true); try { localStorage.removeItem(key); } catch { /* ignore */ } };
+  return [show, hide, open];
+}
+
+function GuideCard({ title, steps, onHide, testId }: { title: string; steps: [string, string][]; onHide: () => void; testId: string }) {
+  return (
+    <div className={`${card} p-4 space-y-2`} role="note" aria-label={title} data-testid={testId}>
+      <div className="flex items-center justify-between">
+        <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+          <HelpCircle className="w-4 h-4 text-indigo-600" aria-hidden="true" /> {title}
+        </h2>
+        <button type="button" onClick={onHide} className="min-h-[32px] px-2 text-xs font-semibold text-slate-600 dark:text-slate-400">Got it, hide</button>
+      </div>
+      <ol className="space-y-1.5">
+        {steps.map(([t, d], i) => (
+          <li key={t} className="flex gap-2.5">
+            <span className="w-5 h-5 shrink-0 rounded-full bg-indigo-100 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold flex items-center justify-center">{i + 1}</span>
+            <p className="text-[12.5px] text-slate-700 dark:text-slate-300"><span className="font-semibold text-slate-900 dark:text-white">{t}.</span> {d}</p>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+function ShowLink({ label, onOpen }: { label: string; onOpen: () => void }) {
+  return (
+    <button type="button" onClick={onOpen} className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 flex items-center gap-1 px-1">
+      <HelpCircle className="w-3.5 h-3.5" aria-hidden="true" /> {label}
+    </button>
+  );
+}
+
+/** stage: "independent" (no team), "pending" (request waiting), "member", "admin" (Team Admin / HOD / Rota Manager). */
+export function HowTeamsWorks({ stage }: { stage: "independent" | "pending" | "member" | "admin" }) {
+  const [show, hide, open] = useGuide("teams");
+  if (!show) return <ShowLink label="How Teams works" onOpen={open} />;
+  const steps: [string, string][] = [
+    ["Create or join",
+      stage === "pending"
+        ? "Your request has been sent. The Team Admin approves it and confirms your designation."
+        : "If your hospital has no team yet, create one — you become its Team Admin. If it already has one, request to join from the hospital search or an invite link."],
+    ["Invite and approve",
+      stage === "admin"
+        ? "Share the invite link, approve requests and confirm each doctor's designation. Each doctor uses their own ErMate account."
+        : "The Team Admin approves requests and confirms designations. Each doctor uses their own ErMate account."],
+    ["Shift timings",
+      stage === "admin"
+        ? "Set your hospital's own shift names and hours (Rota → Edit shift timings). They apply only to your team."
+        : "The Team Admin, HOD or a Rota Manager sets your hospital's shift names and hours."],
+    ["Rota",
+      stage === "admin"
+        ? "Upload the monthly rota (Excel, CSV, photo, or Google Sheets), check it, and send it to the team."
+        : "When the rota is sent, your duties appear in Team → Rota."],
+    ["Reminders", "While ErMate is open, it tells you when your rota changes and reminds you 30 minutes before each duty."],
+    ["Plan", "₹300 per doctor per month. Your Team Admin can pay for everyone, or you can pay for your own seat. Doctors on the ₹350 plan can switch — paid days and AI credits are kept."],
+    ["Your records", "Your personal cases stay yours. Team members see only what the team shares."],
+  ];
+  return <GuideCard title="How Teams works" steps={steps} onHide={hide} testId="how-teams-works" />;
+}
+
+export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
+  const [show, hide, open] = useGuide("rota");
+  if (!show) return <ShowLink label="How Rota works" onOpen={open} />;
+  const steps: [string, string][] = canEdit
+    ? [
+        ["Shift timings", "Open Edit shift timings. Keep the default template or set your hospital's own hours. Night shifts that end the next morning are marked automatically."],
+        ["Prepare", "Upload the monthly rota — Excel, CSV, PDF, photo or Google Sheets."],
+        ["Review", "Check each doctor, date and time. ErMate shows what will be new, changed, moved or removed."],
+        ["Send", "Send to your team. Duties for these dates that are not in the new file are cancelled, so old reminders stop."],
+        ["Change later", "Send the corrected rota again for those dates — ErMate updates it, no duplicates."],
+        ["Reminders", "Doctors are reminded 30 minutes before each duty while ErMate is open. Google Calendar invites are optional."],
+      ]
+    : [
+        ["Your duties", "Your duties appear here when the Team Admin or Rota Manager sends the rota."],
+        ["Changes", "If a duty is moved or cancelled, ErMate tells you and the old reminder stops."],
+        ["Reminders", "While ErMate is open, you are reminded 30 minutes before each duty."],
+      ];
+  return <GuideCard title="How Rota works" steps={steps} onHide={hide} testId="how-rota-works" />;
+}
+
+/** The signed-in doctor's own upcoming duties from the sent rota (current team only — checked on the server). */
+export function MyUpcomingDuties() {
+  const [state, setState] = useState<{ loading: boolean; error: string; shifts: { id: string; shiftType: string; startIso: string; endIso: string }[] }>({ loading: true, error: "", shifts: [] });
+  React.useEffect(() => {
+    let stop = false;
+    import("../services/rotashifts").then(({ fetchMyShifts }) => fetchMyShifts())
+      .then((r) => { if (!stop) setState({ loading: false, error: "", shifts: r.shifts.filter(s => Date.parse(s.endIso) > Date.now()).slice(0, 10) }); })
+      .catch(() => { if (!stop) setState({ loading: false, error: "Could not load your duties. Check your connection.", shifts: [] }); });
+    return () => { stop = true; };
+  }, []);
+  const fmt = (iso: string) => new Date(iso).toLocaleString("en-IN", { weekday: "short", day: "numeric", month: "short", hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
+  const time = (iso: string) => new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Asia/Kolkata" });
+  return (
+    <div className={`${card} p-4 space-y-2`} data-testid="my-upcoming-duties">
+      <h2 className="text-sm font-bold text-slate-900 dark:text-white">My upcoming duties</h2>
+      {state.loading ? <p className="text-xs text-slate-400">Loading…</p>
+        : state.error ? <p className="text-xs text-rose-600">{state.error}</p>
+        : state.shifts.length === 0 ? <p className="text-xs text-slate-500">No duties sent to you yet.</p>
+        : (
+          <ul className="space-y-1">
+            {state.shifts.map((s) => (
+              <li key={s.id} className="flex justify-between gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <span className="font-semibold">{s.shiftType}</span>
+                <span className="text-slate-500">{fmt(s.startIso)} – {time(s.endIso)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+    </div>
+  );
+}
