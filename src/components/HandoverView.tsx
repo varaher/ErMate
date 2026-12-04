@@ -3,7 +3,7 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
-import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks } from "../utils/handoverAssessment";
+import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
 import { formatAge } from "../utils/ageLabel";
@@ -244,7 +244,9 @@ export function renderHighlightedText(text: string | undefined | null) {
         );
       } else if (isTemp) {
         const numVal = parseFloat(trimmed.replace(/[^0-9.]/g, ""));
-        const isFever = numVal >= 99.5 || (numVal >= 37.5 && numVal <= 43) || /fever|high/i.test(trimmed);
+        // HOV-07: unit-aware — ≥100.4 °F or ≥38.0 °C. 99.5 °F is not fever.
+        void numVal;
+        const isFever = isFeverTemperature(trimmed);
         result.push(
           <span
             key={`temp-${index}`}
@@ -1151,7 +1153,8 @@ function HandoverViewInner({
               localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(orderedRows));
             }
             if (data.meta) {
-              setHandoverMeta(prev => ({ ...prev, ...data.meta }));
+              // The sheet date is always today's; only shift names/time are restored (4 Dec 2026).
+              setHandoverMeta(prev => ({ ...prev, ...data.meta, date: new Date().toLocaleDateString('en-GB') }));
               localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(data.meta));
             }
           }
@@ -1168,7 +1171,7 @@ function HandoverViewInner({
           }
           if (savedMetaStr) {
             const parsedMeta = JSON.parse(savedMetaStr);
-            if (parsedMeta && typeof parsedMeta === "object") setHandoverMeta(prev => ({ ...prev, ...parsedMeta }));
+            if (parsedMeta && typeof parsedMeta === "object") setHandoverMeta(prev => ({ ...prev, ...parsedMeta, date: new Date().toLocaleDateString('en-GB') }));
           }
         } catch (e) {
           console.warn("[HandoverView] localStorage fallback parse error:", e);
@@ -1199,107 +1202,9 @@ function extractPatientNameAndTimestamp(rawText: string): {
   time: string;
   bed: string | null;
 } {
-  if (!rawText || typeof rawText !== 'string') {
-    return { name: "Bed Patient", ageGender: "Unknown", time: "", bed: null };
-  }
-
-  let name = "";
-  let ageGender = "";
-  let time = "";
-  let bed: string | null = null;
-
-  // 1. Bed Extraction
-  const bedMatch = rawText.match(/(?:bed|bay|room)\s*#?\s*:?\s*([a-z0-9\-]+)/i);
-  if (bedMatch) {
-    bed = bedMatch[1].trim();
-  }
-
-  // 2. Name Extraction
-  // Pattern A: Explicit label "PATIENT: ...", "Patient Name: ...", "Pt Name: ...", "Name: ..."
-  const labelMatch = rawText.match(/(?:patient(?:\s*name)?|pt(?:\s*name)?|name)\s*[:=-]\s*([A-Za-z\s\.']+?)(?=[,\n\r\t\d\/\(\);]|UHID|MLC|Age|Bed|Allergies|$)/i);
-  if (labelMatch && labelMatch[1].trim().length > 1) {
-    const candidate = labelMatch[1].trim();
-    if (!/^(?:unknown|bed|patient|male|female|adult|na|nil)$/i.test(candidate) && candidate.length < 35) {
-      name = candidate;
-    }
-  }
-
-  // Pattern B: Name before age/gender (e.g. "Raman Pillai, 58/M" or "Selvarani, 57F" or "Varghese KC / 48M")
-  if (!name) {
-    const ageSexNameMatch = rawText.match(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\s*[\/,-]?\s*(\d{1,3}\s*[\/,-]?\s*[MFmf])\b/);
-    if (ageSexNameMatch) {
-      name = ageSexNameMatch[1].trim();
-      ageGender = ageSexNameMatch[2].replace(/\s+/g, '').toUpperCase();
-    }
-  }
-
-  // Pattern C: "Mr. Raman Pillai" or "Mrs. Selvarani" or "Pt. Varghese KC"
-  if (!name) {
-    const titleMatch = rawText.match(/(?:mr\.|mrs\.|ms\.|pt\.)\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/i);
-    if (titleMatch) {
-      name = titleMatch[1].trim();
-    }
-  }
-
-  // Pattern D: Header pattern: "DD-MM-YYYY HH:MM AM/PM / Author / Name"
-  if (!name) {
-    const headerMatch = rawText.match(/\d{2}[-\/]\d{2}[-\/]\d{2,4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)?\s*\/\s*(?:[^\/]+\/)?\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i);
-    if (headerMatch) {
-      name = headerMatch[1].trim();
-    }
-  }
-
-  // Fallback Name
-  if (!name) {
-    name = bed ? `Bed ${bed}` : "Bed Patient";
-  }
-
-  // 3. Age & Gender Extraction (if not matched yet)
-  if (!ageGender || ageGender === "Unknown") {
-    const ageMatch = rawText.match(/(\d{1,3})\s*(?:year|y\.?o\.?|yo|f|m|\/f|\/m)/i) || rawText.match(/(?:age)\s*[:=-]?\s*(\d{1,3})/i);
-    const genderMatch = rawText.match(/\b(female|male|f|m)\b/i);
-    if (ageMatch) {
-      const ageNum = ageMatch[1];
-      const genderLetter = genderMatch ? genderMatch[1].toUpperCase().charAt(0) : "";
-      ageGender = genderLetter ? `${ageNum}${genderLetter}` : `${ageNum}y`;
-    } else {
-      ageGender = "Unknown";
-    }
-  }
-
-  // 4. Time / Timestamp Extraction
-  // Pattern A: "ARRIVING VITALS (08:30 AM):" or "ARRIVING VITALS 08:30 AM"
-  const arrivingVitalsMatch = rawText.match(/(?:arriving\s+vitals|arrival\s+vitals|arrival|arrived)\s*\(?\s*([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)\s*\)?/i);
-  if (arrivingVitalsMatch) {
-    time = arrivingVitalsMatch[1].trim();
-  }
-
-  // Pattern B: "@ 08:30 AM" or "Time: 08:30 AM" or "Arrived at: 08:30 AM"
-  if (!time) {
-    const explicitTimeMatch = rawText.match(/(?:@|time|arrived\s+at)\s*[:=-]?\s*([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)/i);
-    if (explicitTimeMatch) {
-      time = explicitTimeMatch[1].trim();
-    }
-  }
-
-  // Pattern C: Full date-time "28-07-2026 08:30 AM" or "28/07/2026 10:15 AM"
-  if (!time) {
-    const dateTimeMatch = rawText.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\s+([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)\b/i);
-    if (dateTimeMatch) {
-      time = dateTimeMatch[1].trim();
-    }
-  }
-
-  // Pattern D: Any standalone time "08:30 AM" or "10:15 PM" or "14:30"
-  if (!time) {
-    const timeMatch = rawText.match(/\b([0-2]?\d:[0-5]\d(?:\s*[AP]M))\b/i);
-    if (timeMatch) {
-      time = timeMatch[1].trim();
-    }
-  }
-
-  // If time is not documented in the notes, do not fabricate a timestamp
-  return { name, ageGender, time: time || "", bed };
+  // Shared rule (src/utils/handoverAssessment.ts): bed number only, strict age/sex and arrival time.
+  const id = extractHandoverIdentity(rawText);
+  return { name: id.name, ageGender: id.ageGender, time: id.time || "", bed: id.bed };
 }
 
 function extractLatestVitalsWithTime(
@@ -1309,7 +1214,10 @@ function extractLatestVitalsWithTime(
 ): string {
   // If rawText already starts with `@ Time` or formatted vitals with time
   if (rawText && /^@\s*[0-2]?\d:[0-5]\d/i.test(rawText.trim())) {
-    return rawText.trim();
+    const t = rawText.trim();
+    const at = t.match(/^@\s*[0-2]?\d:[0-5]\d(?:\s*[AP]M)?/i)![0];
+    const v = vitalsOnly(t);
+    return v ? `${at} · ${v}` : t;
   }
 
   // 1. Search notesList reverse-chronologically for a note containing vitals
@@ -1322,12 +1230,9 @@ function extractLatestVitalsWithTime(
         const timeMatch = content.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i) || (timeStr ? timeStr.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i) : null);
         const extractedTime = timeMatch ? timeMatch[1] : (timeStr.trim() || "");
 
-        const vitalsSnippetMatch = content.match(/(?:BP|HR|Pulse|SpO2|GRBS|GCS|Temp|RR|MAP)\s*[:=]?\s*[\d\/\.\s%⚠A-Za-z°C\-]+/i);
-        if (vitalsSnippetMatch) {
-          const snippet = vitalsSnippetMatch[0].trim();
-          if (/^@\s*[0-2]?\d:[0-5]\d/i.test(snippet)) return snippet;
-          return extractedTime ? `@ ${extractedTime} · ${snippet}` : snippet;
-        }
+        // Only recognised vital signs — never trailing exam text such as "L/E face …" (4 Dec 2026).
+        const snippet = vitalsOnly(content);
+        if (snippet) return extractedTime ? `@ ${extractedTime} · ${snippet}` : snippet;
       }
     }
   }
@@ -1367,11 +1272,8 @@ function extractLatestVitalsWithTime(
           vitalsPart = line.substring(vitalsIdx).trim();
         }
 
-        if (vitalsPart) {
-          vitalsPart = vitalsPart.replace(/^[:\-\s]+/, "").trim();
-          if (/^@\s*[0-2]?\d:[0-5]\d/i.test(vitalsPart)) return vitalsPart;
-          return extractedTime ? `@ ${extractedTime} · ${vitalsPart}` : vitalsPart;
-        }
+        const onlyVitals = vitalsOnly(vitalsPart);
+        if (onlyVitals) return extractedTime ? `@ ${extractedTime} · ${onlyVitals}` : onlyVitals;
       }
     }
   }
@@ -1567,6 +1469,8 @@ function extractLatestVitalsWithTime(
     // split apart, empty labels are dropped and anything that repeats the diagnosis is skipped. The ASSESSMENT source is routed:
     // lab/imaging lines go to the findings, the rest stays as the assessment note.
     const noteLines: string[] = [];
+    // HOV-04: defined BEFORE use (it was referenced before initialisation and threw a ReferenceError).
+    const labKeywordsRegexForBlocks = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|ph|pco2|po2|hco3|potassium|sodium)\b/i;
     let lines: string[];
     if (blocks) {
       const dx = blocks.diagnosis || "";
@@ -1591,10 +1495,11 @@ function extractLatestVitalsWithTime(
       lines = combinedText.split(/\n+/).map(l => l.trim()).filter(Boolean);
     }
 
-    const labKeywordsRegexForBlocks = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|ph|pco2|po2|hco3|potassium|sodium)\b/i;
     const labKeywordsRegex = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|pt\/inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|labs?|investigations?|results?|blood|ionised|potassium|sodium)\b/i;
 
     lines.forEach(line => {
+      // 4 Dec 2026: ABCDE / local-exam findings and history narrative are never investigation results.
+      if (isExamFragment(line) || isNarrativeFragment(line) || isAssessmentFragment(line) || isDurationHistory(line)) return;
       // Exclude nursing/logistics status messages from diagnostic lab results
       const isNursingLogistics = /shifted\s+for|slot\s+called|half\s+an\s+hour\s+delay|delay|informed|foley|cannula|iv\s+line|shifted\s+to|slot\s+again|bystander/i.test(line);
       if (labKeywordsRegex.test(line) && !isNursingLogistics) {
@@ -1621,7 +1526,7 @@ function extractLatestVitalsWithTime(
           });
 
           // Classify whether this line is an actual documented result, a pending instruction, or unconfirmed
-          const isPendingInstruction = /\b(?:repeat|repeating|ordered|order|to\s*order|sent|to\s*be\s*sent|pending|awaiting|awaited|advise[d]?|plan\b|sample\s*collected|collect\b|to\s*do|scheduled|requisition|check\b|r\/o|rule\s*out|consider|target|keep|if\b|when\b|expected|suspect|query|\?)\b/i.test(line);
+          const isPendingInstruction = isPlanInstruction(line) || /\b(?:repeat|repeating|ordered|order|to\s*order|sent|to\s*be\s*sent|pending|awaiting|awaited|advise[d]?|plan\b|sample\s*collected|collect\b|to\s*do|scheduled|requisition|check\b|r\/o|rule\s*out|consider|target|keep|if\b|when\b|expected|suspect|query|\?)\b/i.test(line);
 
           if (isPendingInstruction) {
             const testNameMatch = line.match(/\b(CBC|RFT|LFT|VBG|ABG|CT\s*\w+|MRI\s*\w+|X-Ray|CXR|USG|Echo|ECG|Troponin|CRP|GRBS)\b/i);
@@ -1670,7 +1575,9 @@ function extractLatestVitalsWithTime(
       formattedAssessment = assessmentStr ? `${assessmentStr}\n\n${fullInvText}`.trim() : fullInvText;
     }
 
-    const planDoneLabsText = completedLabNames.length > 0 ? `✓ Investigation Results: ${completedLabNames.join(", ")}` : "";
+    // HOV-05: results are shown once, under investigations — never repeated as "management done".
+    void completedLabNames;
+    const planDoneLabsText = "";
 
     return { formattedAssessment, alertsList, planDoneLabsText, pendingLabsList, fullInvText };
   }
@@ -1751,12 +1658,9 @@ function extractLatestVitalsWithTime(
             return `Assessment time not documented · Initial assessment\n${vitalsLine}`;
           })();
       // Extract Bystander Counselling info if recorded
-      let bystanderNote = "";
+      // Who was told what — never "Family history" / LMP (4 Dec 2026).
       const registryAllNotes = c.notes?.map(n => n.content).join("\n") || "";
-      const bystanderMatch = registryAllNotes.match(/(?:bystander|family|relatives|counselled|explained|informed)\s*[:=-]?\s*([^\n\r]+(?:\n[^\n\r]+)?)/i);
-      if (bystanderMatch && bystanderMatch[0]) {
-        bystanderNote = bystanderMatch[0].trim();
-      }
+      const bystanderNote = extractBystanderUpdate(registryAllNotes) || "";
 
       // Extract Alert Flags
       const alertList: string[] = [...invAlerts];
@@ -1872,19 +1776,14 @@ function extractLatestVitalsWithTime(
       const card = qp.handoverCardData;
 
       const bedMatch = qp.name.match(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?/i);
-      const bedText = qp.bed || card?.patientLabel?.bed || (bedMatch ? bedMatch[0] : "Unassigned");
+      const bedCandidate = qp.bed || card?.patientLabel?.bed || (bedMatch ? bedMatch[0] : "");
+      const bedText = /\d/.test(String(bedCandidate)) ? bedCandidate : "Unassigned"; // "AIR" (room air) is not a bed
       const rawNameText = qp.name.replace(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?\s*\(?/i, "").replace(/\)?$/, "").trim();
 
-      let nameText = card?.patientLabel?.name;
-      if (isGenericName(nameText) && !isGenericName(qp.name)) {
-        nameText = qp.name;
-      }
-      if (isGenericName(nameText) && rawNameText) {
-        nameText = rawNameText;
-      }
-      if (!nameText || isGenericName(nameText)) {
-        nameText = qp.name || "Bed Patient";
-      }
+      // Identity policy: bed number only — a name is never taken from pasted text (4 Dec 2026).
+      void isGenericName; void rawNameText;
+      const bedDigits = String(bedText || "").match(/\d{1,3}\s?[ABab]?/);
+      const nameText = bedDigits ? `Bed ${bedDigits[0].replace(/\s+/g, "").toUpperCase()}` : "Bed not documented";
 
       const ageSexText = (card?.patientLabel?.ageSex && !/unknown/i.test(card.patientLabel.ageSex)) ? card.patientLabel.ageSex : (qp.ageGender || "N/A");
 
@@ -1899,7 +1798,8 @@ function extractLatestVitalsWithTime(
       // The presenting complaint is NOT a diagnosis. Use a diagnosis only when one was
       // actually extracted (card diagnosis, or an explicit "PROVISIONAL DIAGNOSIS:" in the SBAR situation).
       const sbarDx = (qp.structuredSBAR?.situation || "").match(/^\s*PROVISIONAL\s+DIAGNOSIS:\s*(.+)$/is);
-      const dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || "").trim();
+      // A labelled "Imp:/Diagnosis:" line in the notes is the documented diagnosis when the AI gave none.
+      const dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || documentedDiagnosisFrom(qp.rawNotes) || "").trim();
 
       const chronoNotes = qp.rawNotes && qp.rawNotes.trim().length > 0
         ? qp.rawNotes.split(/\n\s*\n+/).map(l => l.trim()).filter(l => l.length > 0).join("\n\n")
@@ -1920,14 +1820,8 @@ function extractLatestVitalsWithTime(
 
       const alertsText = card?.alertRow || (qpAlerts.length > 0 ? `⚠ ${qpAlerts.join(" · ")}` : "");
 
-      let bystanderQP = card?.bystander || "";
-      if (!bystanderQP) {
-        const qpRawAll = `${qp.rawNotes || ''} ${qp.structuredSBAR?.recommendation || ''}`;
-        const bystanderMatchQP = qpRawAll.match(/(?:bystander|family|relatives|counselled|explained|informed)\s*[:=-]?\s*([^\n\r]+(?:\n[^\n\r]+)?)/i);
-        if (bystanderMatchQP && bystanderMatchQP[0]) {
-          bystanderQP = bystanderMatchQP[0].trim();
-        }
-      }
+      let bystanderQP = card?.bystander && !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\blmp\b/i.test(card.bystander) ? card.bystander : "";
+      if (!bystanderQP) bystanderQP = extractBystanderUpdate(`${qp.rawNotes || ''}\n${qp.structuredSBAR?.recommendation || ''}`) || "";
       const doneItems: string[] = [];
       if (card?.done && card.done.length > 0) {
         card.done.forEach(d => doneItems.push(`✓ ${d}`));
@@ -1937,8 +1831,9 @@ function extractLatestVitalsWithTime(
       }
 
       let toBeDoneText = "";
-      if (card?.toBeDone && card.toBeDone.length > 0) {
-        toBeDoneText = card.toBeDone.map(t => `□ ${t}`).join("\n");
+      const realToDo = (card?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
+      if (realToDo.length > 0) {
+        toBeDoneText = realToDo.map(t => `□ ${t}`).join("\n");
       } else if (qp.structuredSBAR?.recommendation) {
         toBeDoneText = `□ ${qp.structuredSBAR.recommendation}`;
       }
@@ -1986,38 +1881,9 @@ function extractLatestVitalsWithTime(
       const json = await res.json();
       if (json.success && json.rows && Array.isArray(json.rows) && json.rows.length > 0) {
         setEditableRows(prevRows => {
-          const newRows = prevRows.map(existingRow => {
-            // 1. Patient ID match
-            let aiRow = json.rows.find((r: any) => r.id && String(r.id).trim() === String(existingRow.id).trim());
-
-            // 2. Bed Number match fallback
-            if (!aiRow && existingRow.bed) {
-              aiRow = json.rows.find((r: any) => {
-                const itBed = (existingRow.bed || "").toString().toLowerCase().trim();
-                const rBed = (r.bed || "").toString().toLowerCase().trim();
-                if (!itBed || !rBed) return false;
-                const cleanIt = itBed.replace(/^(bed|room|bay|cot|icu|hdu)?\s*#?\s*/i, "");
-                const cleanR = rBed.replace(/^(bed|room|bay|cot|icu|hdu)?\s*#?\s*/i, "");
-                return cleanIt === cleanR || itBed === rBed;
-              });
-            }
-
-            // If AI missed it, preserve the local row exactly as it was
-            if (!aiRow) {
-              return existingRow;
-            }
-
-            const fallbackName = existingRow.name || aiRow.name;
-            const finalName = (aiRow.name && !/anonymous|bed patient/i.test(aiRow.name)) ? aiRow.name : fallbackName;
-
-            return {
-              ...existingRow,
-              ...aiRow, // Overwrite with AI refined data
-              id: existingRow.id, // Strictly preserve original ID
-              bed: aiRow.bed && !/bed \d+/i.test(aiRow.bed) ? aiRow.bed : existingRow.bed,
-              name: finalName
-            };
-          });
+          // HOV-10: exact patient id only — never by bed number; identity never from AI; empty AI fields ignored.
+          const { rows: newRows, ignored } = applyRefinedRows(prevRows, json.rows);
+          if (ignored) console.warn(`[Handover] ${ignored} AI row(s) ignored: missing, unknown or duplicated patient id.`);
 
           const sorted = sortRowsByBedNumber(newRows);
           saveRefinedHandoverSheet(sorted, handoverMeta);
@@ -2471,7 +2337,7 @@ function extractLatestVitalsWithTime(
         pmh: pmhM ? pmhM[1].trim() : null,
         diagnosis: diagM ? diagM[1].trim() : "",
                done: [],
-        toBeDone: ["ErMate extraction failed — review raw notes manually before handover"],
+        toBeDone: [],
         vitalsNow: extractedVitals || null,
         criticalAlerts: [],
         bystander: null,
@@ -3599,7 +3465,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                       />
                     ) : (
                       <div className="text-xs font-sans whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-slate-50/50 dark:bg-slate-900/30 p-2 rounded border border-slate-100 dark:border-slate-900">
-                        <HighlightedHandoverText text={row.history} />
+                        {row.history && row.history.trim() ? <HighlightedHandoverText text={row.history} /> : <span className="italic text-slate-500">Not documented</span>}
                       </div>
                     )}
                   </div>

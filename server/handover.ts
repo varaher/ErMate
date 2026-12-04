@@ -10,113 +10,128 @@ import { deidentifyText } from './deidentify.ts';
 import { compileAlerts, type HandoverOutput } from './alertCompiler.ts';
 import { extractCrossConsultations, shouldRenderConsultSection } from './crossConsultParser.ts';
 import { isAbnormal } from './clinicalRanges.ts';
+import { extractHandoverIdentity, vitalsOnly } from '../src/utils/handoverAssessment.ts';
 
 // ── Models ────────────────────────────────────────────────────
 export const MODELS = {
-  CLAUDE_SONNET:  'claude-sonnet-4-6',
-  CLAUDE_HAIKU:   'claude-haiku-4-5-20251001',
+  // Phase 2: overridable from Cloud Run env without a code change if a model name is retired.
+  CLAUDE_SONNET:  process.env.HANDOVER_CLAUDE_SONNET_MODEL || 'claude-sonnet-4-6',
+  CLAUDE_HAIKU:   process.env.HANDOVER_CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
   GEMINI_FLASH:   'gemini-2.0-flash',   // whitelisted ONLY for vision/OCR — never call from here
   GEMINI_PRO:     'gemini-2.5-pro',     // Pro-tier only (never Flash). Google lists gemini-2.5-pro as the stable Pro model; the older 1.5-generation Pro model is retired. Re-check against the Google AI model list when upgrading.
 };
 
 // ── Step 1: Preprocess — strip noise ─────────────────────────
+// Phase 2 (4 Dec 2026): a line is removed only when it is PURE noise. A line that also carries a clinical value
+// (SpO2, BP, pH, lactate, a % or a unit) is always kept — e.g. "O2 mask 5L, SpO2 94%" stays.
+const CLINICAL_VALUE = /\b(?:spo2|sp\s?o2|bp|hr|pr|rr|gcs|grbs|ph|pco2|po2|hco3|lactate|lac|k\+?|na\+?|hb|wbc|trop|crp|temp)\b\s*[:=\-]?\s*\d|\d\s*(?:%|mm\s?hg|mg\/dl|mmol|meq|l\/min|lpm)\b/i;
+const NOISE_LINES: RegExp[] = [
+  /^.*Acknowledged By\s*:.*$/i,
+  /^.*Acknowledged Date\s*Time\s*:.*$/i,
+  /^.*VIP\s*SCORE.*$/i,
+  /^.*WATERLOW.*$/i,
+  /^.*DOCUMENTS?\s*HANDED?\s*OVER.*$/i,
+  /^.*WITHOUT\s*ANY\s*(?:PHYSICAL\s*)?DAMAGE.*$/i,
+  /^.*HANDOVERED?\s*WITHOUT.*$/i,
+  /^.*ALL\s*FILES?\s*HANDED?\s*OVER.*$/i,
+  /^.*BRUSHED.*TEETH.*$/i,
+  /^.*DRESS\s*CHANGED.*$/i,
+  /^.*HAD\s*FOOD.*$/i,
+  /^.*PATIENT\s*SLEEP\s*WELL.*$/i,
+  /^.*IPSG\s*\d.*$/i,
+  /^.*EMPLOYEE\s*ID\s*:.*$/i,
+  /^.*\bEXT\s*:\s*\d+.*$/i,
+];
+// Supply / inventory count lines ("NEB MASK 1  NASAL PRONGS 2", "VBG-2 ECG-1 CHEST X RAY-1") — only when the
+// whole line is made of such counts.
+const INVENTORY_LINE = /^\s*(?:(?:NEB\s*MASK|NASAL\s*PRONGS|O2\s*MASK|VBG|ECG|CHEST\s*X\s*RAY)\s*-?\s*\d+\s*[,;]?\s*)+$/i;
+
 export function preprocessEMR(rawText: string): string {
   if (!rawText || typeof rawText !== 'string') return '';
-
-  return rawText
-    // Remove acknowledgement lines
-    .replace(/Acknowledged By\s*:.*$/gim, '')
-    .replace(/Acknowledged Date\s*Time\s*:.*$/gim, '')
-    // Remove VIP / Waterlow scores
-    .replace(/.*VIP\s*SCORE.*$/gim, '')
-    .replace(/.*WATERLOW.*$/gim, '')
-    // Remove nursing document handover lines
-    .replace(/.*DOCUMENTS?\s*HANDED?\s*OVER.*$/gim, '')
-    .replace(/.*WITHOUT\s*ANY\s*(PHYSICAL\s*)?DAMAGE.*$/gim, '')
-    .replace(/.*HANDOVERED?\s*WITHOUT.*$/gim, '')
-    .replace(/.*ALL\s*FILES?\s*HANDED?\s*OVER.*$/gim, '')
-    // Remove supply/inventory lists
-    .replace(/.*NEB\s*MASK\s*\d.*$/gim, '')
-    .replace(/.*NASAL\s*PRONGS\s*\d.*$/gim, '')
-    .replace(/.*O2\s*MASK\s*\d.*$/gim, '')
-    .replace(/VBG-\d+.*$/gim, '')
-    .replace(/ECG-\d+.*$/gim, '')
-    .replace(/CHEST\s*X\s*RAY-\d+.*$/gim, '')
-    // Remove personal care entries
-    .replace(/.*BRUSHED.*TEETH.*$/gim, '')
-    .replace(/.*DRESS\s*CHANGED.*$/gim, '')
-    .replace(/.*HAD\s*FOOD.*$/gim, '')
-    .replace(/.*PATIENT\s*SLEEP\s*WELL.*$/gim, '')
-    .replace(/.*PATIENT\s*BRUSHED.*$/gim, '')
-    // Remove empty lab table rows (tab-only lines)
-    .replace(/^\s*\t+\s*$/gm, '')
-    // Remove IPSG verification lines
-    .replace(/.*IPSG\s*\d.*$/gim, '')
-    // Collapse duplicate NO FRESH COMPLAINTS
-    .replace(
-      /(NO\s*FRESH\s*COMPLAINTS\s*\n?)(?=[\s\S]*NO\s*FRESH\s*COMPLAINTS)/gi,
-      ''
-    )
-    // Remove purely logistical nursing lines
-    .replace(/.*EMPLOYEE\s*ID\s*:.*$/gim, '')
-    .replace(/.*EXT\s*:\s*\d+.*$/gim, '')
-    // Remove extra blank lines
+  const kept = rawText.split(/\r?\n/).filter((line) => {
+    if (/^\s*\t+\s*$/.test(line)) return false;                 // empty lab-table rows
+    if (CLINICAL_VALUE.test(line)) return true;                  // never drop a clinical value
+    if (INVENTORY_LINE.test(line)) return false;
+    return !NOISE_LINES.some((re) => re.test(line));
+  });
+  return kept.join('\n')
+    // Collapse repeated NO FRESH COMPLAINTS (keep the last one)
+    .replace(/(NO\s*FRESH\s*COMPLAINTS\s*\n?)(?=[\s\S]*NO\s*FRESH\s*COMPLAINTS)/gi, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
-// ── Step 2: Reverse entries so oldest is first ───────────────
-export function reverseEMREntries(cleanedText: string): string {
-  if (!cleanedText || typeof cleanedText !== 'string') return '';
+// ── Step 2: Put entries in clinical order (oldest first) ─────
+// Phase 2 (4 Dec 2026): the order is worked out from each entry's own date/time — EMR exports may be newest-first,
+// oldest-first or mixed. Only when fewer than two entries have a readable time is the old "newest-first"
+// assumption used. Short entries ("Trop I positive", "ECG: AF") are kept.
+const MONTHS: Record<string, number> = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+export function parseEntryTime(header: string): number | null {
+  const h = header.trim();
+  const tm = /(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(h);
+  let hour = tm ? parseInt(tm[1], 10) : 0;
+  const min = tm ? parseInt(tm[2], 10) : 0;
+  if (tm && tm[3]) { const pm = /pm/i.test(tm[3]); if (hour === 12) hour = pm ? 12 : 0; else if (pm) hour += 12; }
+  let d = /^(\d{1,2})[-\/](\d{1,2})[-\/](\d{2,4})/.exec(h);
+  if (d) {
+    const y = d[3].length === 2 ? 2000 + parseInt(d[3], 10) : parseInt(d[3], 10);
+    return Date.UTC(y, parseInt(d[2], 10) - 1, parseInt(d[1], 10), hour, min);
+  }
+  d = /^(\d{1,2})-([A-Za-z]{3})-(\d{2,4})/.exec(h);
+  if (d && MONTHS[d[2].toLowerCase()] !== undefined) {
+    const y = d[3].length === 2 ? 2000 + parseInt(d[3], 10) : parseInt(d[3], 10);
+    return Date.UTC(y, MONTHS[d[2].toLowerCase()], parseInt(d[1], 10), hour, min);
+  }
+  const day = /^\[?Day\s*-?(\d+)\]?/i.exec(h);
+  if (day) return Date.UTC(2000, 0, parseInt(day[1], 10), hour, min);
+  return null;
+}
 
-  // Full entry header pattern:
-  // "DD-MM-YYYY HH:MM AM/PM / Author Name" or "[Day X] HH:MM AM/PM / Author Name"
-  const ENTRY_HEADER_PATTERN =
-    /^(?:\[?Day\s*-?\d+\]?|\d{2}[-\/]\d{2}[-\/]\d{4}|\d{1,2}-[A-Za-z]{3}-\d{2,4})\s+(\d{1,2}:\d{2})\s*(AM|PM)?\s*\/\s*(.+)$/gim;
+const ENTRY_HEADER =
+  /^(?:\[?Day\s*-?\d+\]?|\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4}|\d{1,2}-[A-Za-z]{3}-\d{2,4})\s+\d{1,2}:\d{2}\s*(?:AM|PM)?\s*(?:\/\s*.+)?$/gim;
 
-  // Split text into entries
+export function splitEMREntries(text: string): string[] {
+  const starts: number[] = [];
+  ENTRY_HEADER.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = ENTRY_HEADER.exec(text)) !== null) starts.push(m.index);
+  if (!starts.length) return [text.trim()].filter(Boolean);
   const parts: string[] = [];
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
+  if (starts[0] > 0 && text.slice(0, starts[0]).trim()) parts.push(text.slice(0, starts[0]).trim()); // text before the first header
+  starts.forEach((s, i) => {
+    const chunk = text.slice(s, i + 1 < starts.length ? starts[i + 1] : text.length).trim();
+    if (chunk) parts.push(chunk);
+  });
+  return parts;
+}
 
-  // Reset lastIndex
-  ENTRY_HEADER_PATTERN.lastIndex = 0;
-
-  while ((match = ENTRY_HEADER_PATTERN.exec(cleanedText)) !== null) {
-    // Save everything before this header as previous entry
-    if (match.index > lastIndex) {
-      const prev = cleanedText
-        .slice(lastIndex, match.index)
-        .trim();
-      if (prev.length > 20) {
-        parts.push(prev);
-      }
-    }
-    lastIndex = match.index;
+/** Oldest first. Uses timestamps when at least two entries have one; otherwise assumes a newest-first export. */
+export function orderEMREntries(cleanedText: string): { text: string; method: 'timestamps' | 'assumed-newest-first' | 'single' } {
+  if (!cleanedText || typeof cleanedText !== 'string') return { text: '', method: 'single' };
+  const parts = splitEMREntries(cleanedText);
+  if (parts.length <= 1) return { text: cleanedText.trim(), method: 'single' };
+  const timed = parts.map((p, i) => ({ p, i, t: parseEntryTime(p.split('\n')[0]) }));
+  const known = timed.filter((x) => x.t !== null);
+  let ordered: string[];
+  let method: 'timestamps' | 'assumed-newest-first';
+  if (known.length >= 2) {
+    // An undated piece stays with the dated entry it followed in the original text.
+    let lastT = -Infinity;
+    const keyed = timed.map((x) => { if (x.t !== null) lastT = x.t; return { ...x, k: x.t ?? lastT }; });
+    ordered = [...keyed].sort((a, b) => (a.k - b.k) || (a.i - b.i)).map((x) => x.p);
+    method = 'timestamps';
+  } else {
+    ordered = [...parts].reverse();
+    method = 'assumed-newest-first';
   }
+  return { text: ordered.join('\n\n───────────────────\n\n'), method };
+}
 
-  // Add the last segment
-  const last = cleanedText.slice(lastIndex).trim();
-  if (last.length > 20) parts.push(last);
-
-  // Fallback splitting if no regex header matches
-  if (parts.length <= 1) {
-    const fallbackBoundary = /\n(?=(?:\[?Day\s*-?\d+\]?|\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{1,2}-[A-Za-z]{3}-\d{2,4}|\d{1,2}:\d{2}\s*(?:AM|PM|hrs)?|Doctor Note|Nursing Note|Consultant Review|Primary Assessment)\b)/i;
-    const fallbackParts = cleanedText.split(fallbackBoundary).map(c => c.trim()).filter(c => c.length > 20);
-    if (fallbackParts.length > 1) {
-      console.log(`[Handover] Reversed ${fallbackParts.length} entries using fallback pattern`);
-      return fallbackParts.reverse().join('\n\n───────────────────\n\n');
-    }
-    console.log('[Handover] Could not split entries — using original order');
-    return cleanedText;
-  }
-
-  // Reverse so oldest (bottom) is now at top
-  const reversed = [...parts].reverse();
-
-  console.log(`[Handover] Reversed ${parts.length} entries`);
-
-  return reversed.join('\n\n───────────────────\n\n');
+/** Kept for existing callers (the compile-sheet route). Now orders by timestamps when available. */
+export function reverseEMREntries(cleanedText: string): string {
+  const r = orderEMREntries(cleanedText);
+  console.log(`[Handover] Entries ordered (${r.method})`);
+  return r.text;
 }
 
 // ── Step 3: Route to correct model (Claude Primary, Gemini Fallback for Handover) ──────
@@ -158,7 +173,7 @@ CORE PRINCIPLES:
 4. NEVER remove abnormal, trending, or pending-critical data to save space.
 ${rulesBlock}
 
-The EMR text below has been REVERSED chronologically.
+The EMR text below has been put in chronological order.
 The OLDEST entry is at the TOP.
 The NEWEST entry is at the BOTTOM.
 Read TOP to BOTTOM.
@@ -401,7 +416,8 @@ async function callClaude(
       // The handover JSON (many sections) routinely exceeds 2048 tokens for real EMR
       // pastes; a truncated reply is invalid JSON and sent every attempt to the
       // "extraction failed" fallback. 8192 leaves ample headroom.
-      max_tokens: 8192,
+      // Phase 2: 16k — multi-day EMR handovers were being cut off at 8k ("truncated" -> fallback).
+      max_tokens: 16000,
       temperature: 0.0,
       messages: [{ role: 'user', content: prompt }],
     });
@@ -512,107 +528,9 @@ export function extractPatientNameAndTimestamp(rawText: string): {
   time: string | null;
   bed: string | null;
 } {
-  if (!rawText || typeof rawText !== 'string') {
-    return { name: "Bed Patient", ageGender: "Unknown", time: null, bed: null };
-  }
-
-  let name = "";
-  let ageGender = "";
-  let time: string | null = null;
-  let bed: string | null = null;
-
-  // 1. Bed Extraction
-  const bedMatch = rawText.match(/(?:bed|bay|room)\s*#?\s*:?\s*([a-z0-9\-]+)/i);
-  if (bedMatch) {
-    bed = bedMatch[1].trim();
-  }
-
-  // 2. Name Extraction
-  // Pattern A: Explicit label "PATIENT: ...", "Patient Name: ...", "Pt Name: ...", "Name: ..."
-  const labelMatch = rawText.match(/(?:patient(?:\s*name)?|pt(?:\s*name)?|name)\s*[:=-]\s*([A-Za-z\s\.']+?)(?=[,\n\r\t\d\/\(\);]|UHID|MLC|Age|Bed|Allergies|$)/i);
-  if (labelMatch && labelMatch[1].trim().length > 1) {
-    const candidate = labelMatch[1].trim();
-    if (!/^(?:unknown|bed|patient|male|female|adult|na|nil)$/i.test(candidate) && candidate.length < 35) {
-      name = candidate;
-    }
-  }
-
-  // Pattern B: Name before age/gender (e.g. "Raman Pillai, 58/M" or "Selvarani, 57F" or "Varghese KC / 48M")
-  if (!name) {
-    const ageSexNameMatch = rawText.match(/\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,3})\s*[\/,-]?\s*(\d{1,3}\s*[\/,-]?\s*[MFmf])\b/);
-    if (ageSexNameMatch) {
-      name = ageSexNameMatch[1].trim();
-      ageGender = ageSexNameMatch[2].replace(/\s+/g, '').toUpperCase();
-    }
-  }
-
-  // Pattern C: "Mr. Raman Pillai" or "Mrs. Selvarani" or "Pt. Varghese KC"
-  if (!name) {
-    const titleMatch = rawText.match(/(?:mr\.|mrs\.|ms\.|pt\.)\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/i);
-    if (titleMatch) {
-      name = titleMatch[1].trim();
-    }
-  }
-
-  // Pattern D: Header pattern: "DD-MM-YYYY HH:MM AM/PM / Author / Name"
-  if (!name) {
-    const headerMatch = rawText.match(/\d{2}[-\/]\d{2}[-\/]\d{2,4}\s+\d{1,2}:\d{2}\s*(?:AM|PM)?\s*\/\s*(?:[^\/]+\/)?\s*([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/i);
-    if (headerMatch) {
-      name = headerMatch[1].trim();
-    }
-  }
-
-  // Fallback Name
-  if (!name) {
-    name = bed ? `Bed ${bed}` : "Bed Patient";
-  }
-
-  // 3. Age & Gender Extraction (if not matched yet)
-  if (!ageGender || ageGender === "Unknown") {
-    const ageMatch = rawText.match(/(\d{1,3})\s*(?:year|y\.?o\.?|yo|f|m|\/f|\/m)/i) || rawText.match(/(?:age)\s*[:=-]?\s*(\d{1,3})/i);
-    const genderMatch = rawText.match(/\b(female|male|f|m)\b/i);
-    if (ageMatch) {
-      const ageNum = ageMatch[1];
-      const genderLetter = genderMatch ? genderMatch[1].toUpperCase().charAt(0) : "";
-      ageGender = genderLetter ? `${ageNum}${genderLetter}` : `${ageNum}y`;
-    } else {
-      ageGender = "Unknown";
-    }
-  }
-
-  // 4. Time / Timestamp Extraction
-  // Pattern A: "ARRIVING VITALS (08:30 AM):" or "ARRIVING VITALS 08:30 AM"
-  const arrivingVitalsMatch = rawText.match(/(?:arriving\s+vitals|arrival\s+vitals|arrival|arrived)\s*\(?\s*([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)\s*\)?/i);
-  if (arrivingVitalsMatch) {
-    time = arrivingVitalsMatch[1].trim();
-  }
-
-  // Pattern B: "@ 08:30 AM" or "Time: 08:30 AM" or "Arrived at: 08:30 AM"
-  if (!time) {
-    const explicitTimeMatch = rawText.match(/(?:@|time|arrived\s+at)\s*[:=-]?\s*([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)/i);
-    if (explicitTimeMatch) {
-      time = explicitTimeMatch[1].trim();
-    }
-  }
-
-  // Pattern C: Full date-time "28-07-2026 08:30 AM" or "28/07/2026 10:15 AM"
-  if (!time) {
-    const dateTimeMatch = rawText.match(/\b\d{1,2}[\/-]\d{1,2}[\/-]\d{2,4}\s+([0-2]?\d:[0-5]\d(?:\s*[AP]M)?)\b/i);
-    if (dateTimeMatch) {
-      time = dateTimeMatch[1].trim();
-    }
-  }
-
-  // Pattern D: Any standalone time "08:30 AM" or "10:15 PM" or "14:30"
-  if (!time) {
-    const timeMatch = rawText.match(/\b([0-2]?\d:[0-5]\d(?:\s*[AP]M))\b/i);
-    if (timeMatch) {
-      time = timeMatch[1].trim();
-    }
-  }
-
-  // If time is not documented in the notes, do not fabricate a timestamp
-  return { name, ageGender, time: time || null, bed };
+  // Shared rule (src/utils/handoverAssessment.ts, 4 Dec 2026): bed number only — never a patient name;
+  // "room air" / "bedside" are not beds, "5 min" is not an age, "Dec" / "Dr" are not names.
+  return extractHandoverIdentity(rawText);
 }
 
 // ── Extract Treating Physician if explicitly established in source ───
@@ -643,13 +561,14 @@ export function extractTreatingPhysicianFromSource(rawText: string, handoverAuth
 }
 
 // ── Heuristic Fallback Handover Data ──────────────────────────
-function buildHeuristicFallback(rawText: string): any {
+function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable"): any {
   const extracted = extractPatientNameAndTimestamp(rawText);
-  let presentingComplaint = "Presenting complaint recorded in notes.";
+  let presentingComplaint = "Not documented";
 
   if (rawText) {
-    const complaintMatch = rawText.match(/(?:presenting\s+complaint|chief\ complaint|complaints|c\/o|complaining\ of)\s*[:=-]?\s*([^\n\r]+)/i);
-    if (complaintMatch && complaintMatch[1]) {
+    const complaintMatch = rawText.match(/(?:presenting\s+complaint|chief\s+complaint|complaints?\s+of|c\/o|complaining\s+of)\s*[:=-]?\s*([^\n\r]+)/i);
+    // Needs real words — never a stray "S:" label.
+    if (complaintMatch && complaintMatch[1] && /[A-Za-z]{3,}/.test(complaintMatch[1])) {
       presentingComplaint = complaintMatch[1].trim();
     }
   }
@@ -684,7 +603,7 @@ function buildHeuristicFallback(rawText: string): any {
     presentingComplaint,
     courseInERDayWise: [],
     activeProblemList: [],
-    story: `Patient ${extracted.name} (${extracted.ageGender}) presenting for emergency care. Refer to raw notes for complete narrative.`,
+    story: "",
     pmh: null,
     pastMedicalHistory: null,
     diagnosis: "",
@@ -707,12 +626,10 @@ function buildHeuristicFallback(rawText: string): any {
       monitoring: null,
       other: null
     },
-    managementPlan: {
-  done: [],
-  pending: ["ErMate extraction failed — review raw notes manually before handover"]
-},
-done: [],
-toBeDone: ["Ermate extraction failed — review raw notes manually before handover"],
+    // No invented task: an AI failure is shown in the alert row, never as a to-do item.
+    managementPlan: { done: [], pending: [] },
+    done: [],
+    toBeDone: [],
     erBoardingStatus: {
       reasonForERRetention: null,
       whoTrackingBed: null,
@@ -731,10 +648,12 @@ toBeDone: ["Ermate extraction failed — review raw notes manually before handov
       grbs: null,
       trend: "→"
     },
-      vitalsNow: null,
+      vitalsNow: vitalsOnly(rawText) || null,
     criticalAlerts: [],
     bystander: null,
-    alertRow: "⚠ ErMate extraction failed — vitals and status not verified. Review raw notes.",
+    alertRow: `⚠ UNVERIFIED DRAFT — AI summary not available (${failureReason}). Sections are copied from the notes; review before handover.`,
+    extractionStatus: "failed",
+    aiFailureReason: failureReason,
     rawNotes: rawText
   };
 
@@ -811,6 +730,249 @@ function sanitizeHandoverPatient(data: any): any {
   return result;
 }
 
+// ── Normalise one model reply into the handover card (exported for tests) ──
+export function normalizeHandoverOutput(
+  parsed: any,
+  ctx: { rawText: string; doctorName?: string; reversed: string; deidentified: string },
+): any {
+  const { rawText, doctorName, reversed } = ctx;
+  const phiResult = { deidentified: ctx.deidentified };
+      // Normalise parsed result
+  const pl = parsed.patientLabel || {};
+  const name = pl.name || parsed.name || "Bed Patient";
+  const ageSex = pl.ageSex || parsed.ageGender || "Unknown";
+  const status = pl.status || "unstable";
+  const diagnosis = parsed.diagnosis || parsed.provisionalDiagnosis || "";
+  
+  const mgmtPlan = parsed.managementPlan || {};
+  const done = Array.isArray(parsed.done) ? parsed.done : (Array.isArray(mgmtPlan.done) ? mgmtPlan.done : []);
+  const toBeDone = Array.isArray(parsed.toBeDone) ? parsed.toBeDone : (Array.isArray(mgmtPlan.pending) ? mgmtPlan.pending : []);
+  const vitalsNow = parsed.vitalsNow || parsed.vitals || null;
+  const criticalAlerts = Array.isArray(parsed.criticalAlerts) ? parsed.criticalAlerts : [];
+  const pmh = parsed.pmh || parsed.pastMedicalHistory || null;
+  const story = parsed.story || "";
+     const alertRow = parsed.alertRow || "⚠ Alert status not determined by ErMate — review full notes before handover";
+
+const alertBanner = parsed.alertBanner || {
+  criticalAllergies: null,
+  codeStatus: null,
+  criticalValues: criticalAlerts,
+  pendingCritical: [],
+  isolationPrecautions: null,
+  fallRisk: false,
+  summary: criticalAlerts.length > 0
+    ? criticalAlerts.join(" · ")
+    : "⚠ Alert status not determined by ErMate — review full notes before handover"
+};
+  const courseInERDayWise = Array.isArray(parsed.courseInERDayWise) ? parsed.courseInERDayWise : [];
+  const activeProblemList = Array.isArray(parsed.activeProblemList) ? parsed.activeProblemList : [];
+  let crossConsultations = Array.isArray(parsed.crossConsultations) ? parsed.crossConsultations : [];
+  const currentMedications = Array.isArray(parsed.currentMedications) ? parsed.currentMedications : [];
+
+  // Deterministic cross consultation parsing fallback/enhancement
+  const deterministicConsults = extractCrossConsultations(phiResult.deidentified);
+  if (crossConsultations.length === 0 && deterministicConsults.length > 0) {
+    crossConsultations = deterministicConsults;
+  }
+
+  const investigations = parsed.investigations || {
+    trends: [],
+    normalSummary: null,
+    imaging: null,
+    ecg: null,
+    echo: null,
+    vbg: null,
+    cultures: null,
+    other: null
+  };
+
+  const adjunctsNow = parsed.adjunctsNow || parsed.adjuncts || {
+    ivAccess: null,
+    centralLine: null,
+    arterialLine: null,
+    catheter: null,
+    oxygenDelivery: null,
+    drains: null,
+    monitoring: null,
+    ngt: null,
+    other: null
+  };
+
+  const adjunctsAtArrival = parsed.adjunctsAtArrival || parsed.initialPresentation?.adjunctsAtArrival || {
+    ecg: null,
+    vbg: null,
+    abg: null,
+    grbs: null,
+    lactate: null,
+    troponinPOC: null,
+    bedsideEcho: null,
+    efast: null,
+    outsideReports: null,
+    physicalOnArrival: null
+  };
+
+  const initialPresentation = parsed.initialPresentation || {
+    chiefComplaint: parsed.presentingComplaint || "Presenting complaint recorded.",
+    initialVitals: parsed.vitalsNow || null,
+    abcdeArrival: null,
+    initialImpression: parsed.diagnosis || null,
+    adjunctsAtArrival
+  };
+
+  const erBoardingStatus = parsed.erBoardingStatus || {
+    reasonForERRetention: null,
+    whoTrackingBed: null,
+    durationInERPostAdmission: null,
+    riskOfProlongedStay: null
+  };
+
+  const latestVitals = parsed.latestVitals || {
+    timestamp: pl.inERSince || null,
+    hr: null,
+    bp: null,
+    spo2: null,
+    rr: null,
+    temp: null,
+    gcs: null,
+    grbs: null,
+    trend: "→"
+  };
+
+  // Post-synthesis Rule-based Alert Compilation
+     // Post-synthesis Rule-based Alert Compilation
+  const handoverOutputShape: HandoverOutput = {
+    patientHeader: {
+      name,
+      bed: pl.bed || null,
+    },
+    criticalAllergies: alertBanner.criticalAllergies || null,
+    initialPresentation: {
+      vitals: {
+        hr: latestVitals.hr,
+        spo2: latestVitals.spo2,
+        rr: latestVitals.rr,
+        bp: latestVitals.bp,
+        temp: latestVitals.temp,
+        grbs: latestVitals.grbs,
+      },
+      // adjunctsAtArrival.vbg is a free-text STRING per the AI schema,
+      // not an object — pass it through as-is, compileAlerts()
+      // handles the string-vs-object parsing internally.
+      vbgAbg: adjunctsAtArrival.vbg as any,
+      troponinPOC: adjunctsAtArrival.troponinPOC || null,
+    },
+    labs: Array.isArray(investigations.trends) ? investigations.trends.map((t: any) => ({
+      panel: t.testName || "Lab Test",
+      values: Array.isArray(t.values) ? t.values.map((v: any) => ({
+        name: t.testName,
+        value: v.val || v.value,
+        isAbnormal: Boolean(v.isAbnormal || isAbnormal(t.testName?.toLowerCase() as any, parseFloat(v.val || v.value)))
+      })) : []
+    })) : [],
+    managementPlan: {
+      pending: Array.isArray(toBeDone) ? toBeDone : []
+    },
+    crossConsultations: Array.isArray(crossConsultations) ? crossConsultations : [],
+    latestVitals: {
+      timestamp: latestVitals.timestamp || null,
+      bp: latestVitals.bp || null,
+      hr: typeof latestVitals.hr === 'number' ? latestVitals.hr : parseFloat(latestVitals.hr) || null,
+      rr: typeof latestVitals.rr === 'number' ? latestVitals.rr : parseFloat(latestVitals.rr) || null,
+      spo2: typeof latestVitals.spo2 === 'number' ? latestVitals.spo2 : parseFloat(latestVitals.spo2) || null,
+      temp: typeof latestVitals.temp === 'number' ? latestVitals.temp : parseFloat(latestVitals.temp) || null,
+      grbs: typeof latestVitals.grbs === 'number' ? latestVitals.grbs : parseFloat(latestVitals.grbs) || null,
+      gcs: latestVitals.gcs || null,
+    }
+  };
+
+  const compiledAlertsString = compileAlerts(handoverOutputShape);
+  if (compiledAlertsString) {
+    alertBanner.summary = compiledAlertsString;
+    alertBanner.criticalValues = compiledAlertsString.split(" | ");
+  }
+
+  const normalizedExtracted = {
+    patientLabel: {
+      name,
+      ageSex,
+      bed: pl.bed || null,
+      currentLocation: pl.currentLocation || (pl.bed ? `Bed ${pl.bed}` : null),
+      erNumber: pl.erNumber || null,
+      admittingConsultant: pl.admittingConsultant || null,
+      admittingDepartment: pl.admittingDepartment || null,
+      admissionDecisionDate: pl.admissionDecisionDate || null,
+      daysInERSinceAdmission: typeof pl.daysInERSinceAdmission === 'number' ? pl.daysInERSinceAdmission : null,
+      erBoarder: Boolean(pl.erBoarder),
+      inERSince: pl.inERSince || null,
+      status,
+      treatingERPhysician: extractTreatingPhysicianFromSource(rawText, doctorName),
+    },
+    alertBanner,
+    initialPresentation,
+    adjunctsAtArrival,
+    presentingComplaint: initialPresentation.chiefComplaint || parsed.presentingComplaint || "Presenting complaint recorded.",
+    courseInERDayWise,
+    activeProblemList,
+    story,
+    pmh,
+    pastMedicalHistory: pmh,
+    diagnosis,
+    crossConsultations,
+    investigations,
+    currentMedications,
+    adjunctsNow,
+    adjuncts: adjunctsNow,
+    managementPlan: {
+      done,
+      pending: toBeDone
+    },
+    done,
+    toBeDone,
+    erBoardingStatus,
+    bystanderConsent: parsed.bystanderConsent || parsed.bystander || parsed.bystanderUpdate || null,
+    latestVitals,
+    vitalsNow,
+    criticalAlerts,
+    bystander: parsed.bystander || parsed.bystanderUpdate || parsed.bystanderConsent || null,
+    alertRow,
+
+    // Compatibility fields for QuickPastePatient & SBAR
+    id: `qp-pat-${Date.now()}`,
+    name,
+    ageGender: ageSex,
+    triage: status === "critical" ? "P1 (Immediate)" : status === "stable" ? "P3 (Non-Urgent)" : "P2 (Urgent)",
+          vitals: vitalsNow || "Not documented",
+    rawNotes: parsed.rawNotes || reversed,
+    structuredSBAR: parsed.structuredSBAR || {
+      situation: story ? `${story} (Dx: ${diagnosis})` : `Patient ${name} (${ageSex}). Dx: ${diagnosis}`,
+      background: pmh ? `Past Medical History: ${pmh}` : "See raw notes for past medical history.",
+      assessment: vitalsNow ? `Vitals: ${vitalsNow}. Critical: ${criticalAlerts.join("; ")}` : "See raw notes for clinical assessment.",
+      recommendation: `Done ✓: ${done.join(", ")} | To Do □: ${toBeDone.join(", ")}`
+    }
+  };
+
+
+  return sanitizeHandoverPatient(normalizedExtracted);
+}
+
+// ── Why the AI step failed, in words a doctor (and the founder reading logs) can act on ──
+export function classifyAiFailure(err: any): string {
+  const msg = String(err?.message || err || "");
+  const status = err?.status;
+  if (/disabled due to previous credit|credit balance/i.test(msg) || status === 402) return "AI credit exhausted";
+  if (status === 401 || /api[_ ]key|missing/i.test(msg)) return "AI key not configured";
+  if (status === 404 || /not_found_error|model[^.]{0,40}(?:not found|invalid|does not exist|not supported)/i.test(msg)) return "AI model name not accepted";
+  if (status === 429 || /rate|quota|resource[_ ]exhausted/i.test(msg)) return "AI busy / quota reached";
+  if (/truncated|max_tokens/i.test(msg)) return "notes too long for one summary";
+  if (/timeout|timed out|ETIMEDOUT|ECONNRESET|fetch failed|network/i.test(msg)) return "AI service did not respond";
+  if (/temporarily disabled/i.test(msg)) return "AI paused after an earlier credit/key error";
+  return "AI error";
+}
+export function summarizeAiFailures(failures: string[]): string {
+  const reasons = Array.from(new Set(failures.map((f) => f.split(": ").slice(1).join(": "))));
+  return reasons.join("; ") || "AI unavailable";
+}
+
 // ── Main extraction function ──────────────────────────────────
 export async function extractHandover(
   rawText: string,
@@ -821,6 +983,9 @@ export async function extractHandover(
   data?: any;
   extracted?: any;
   error?: string;
+  /** "complete" = AI summary; "failed" = unverified draft copied from the notes (HOV-01). */
+  extractionStatus?: "complete" | "failed";
+  isHeuristicFallback?: boolean;
   phiProtected?: { count: number; phiFound: string[]; details: Record<string, number> };
   meta?: {
     originalChars: number;
@@ -900,6 +1065,7 @@ export async function extractHandover(
     { model: MODELS.GEMINI_PRO, provider: 'gemini' },
   ];
 
+  const failures: string[] = [];
   for (const attempt of attempts) {
     try {
       const raw = await tryExtract(attempt.model, attempt.provider);
@@ -907,227 +1073,16 @@ export async function extractHandover(
 
       if (!parsed) {
         console.warn(`[Handover] JSON parse failed for ${attempt.model}`);
+        failures.push(`${attempt.model}: unreadable reply`);
         continue;
       }
 
-      // Normalise parsed result
-      const pl = parsed.patientLabel || {};
-      const name = pl.name || parsed.name || "Bed Patient";
-      const ageSex = pl.ageSex || parsed.ageGender || "Unknown";
-      const status = pl.status || "unstable";
-      const diagnosis = parsed.diagnosis || parsed.provisionalDiagnosis || "";
-      
-      const mgmtPlan = parsed.managementPlan || {};
-      const done = Array.isArray(parsed.done) ? parsed.done : (Array.isArray(mgmtPlan.done) ? mgmtPlan.done : []);
-      const toBeDone = Array.isArray(parsed.toBeDone) ? parsed.toBeDone : (Array.isArray(mgmtPlan.pending) ? mgmtPlan.pending : []);
-      const vitalsNow = parsed.vitalsNow || parsed.vitals || null;
-      const criticalAlerts = Array.isArray(parsed.criticalAlerts) ? parsed.criticalAlerts : [];
-      const pmh = parsed.pmh || parsed.pastMedicalHistory || null;
-      const story = parsed.story || "";
-     const alertRow = parsed.alertRow || "⚠ Alert status not determined by ErMate — review full notes before handover";
-
-const alertBanner = parsed.alertBanner || {
-  criticalAllergies: null,
-  codeStatus: null,
-  criticalValues: criticalAlerts,
-  pendingCritical: [],
-  isolationPrecautions: null,
-  fallRisk: false,
-  summary: criticalAlerts.length > 0
-    ? criticalAlerts.join(" · ")
-    : "⚠ Alert status not determined by ErMate — review full notes before handover"
-};
-      const courseInERDayWise = Array.isArray(parsed.courseInERDayWise) ? parsed.courseInERDayWise : [];
-      const activeProblemList = Array.isArray(parsed.activeProblemList) ? parsed.activeProblemList : [];
-      let crossConsultations = Array.isArray(parsed.crossConsultations) ? parsed.crossConsultations : [];
-      const currentMedications = Array.isArray(parsed.currentMedications) ? parsed.currentMedications : [];
-
-      // Deterministic cross consultation parsing fallback/enhancement
-      const deterministicConsults = extractCrossConsultations(phiResult.deidentified);
-      if (crossConsultations.length === 0 && deterministicConsults.length > 0) {
-        crossConsultations = deterministicConsults;
-      }
-
-      const investigations = parsed.investigations || {
-        trends: [],
-        normalSummary: null,
-        imaging: null,
-        ecg: null,
-        echo: null,
-        vbg: null,
-        cultures: null,
-        other: null
-      };
-
-      const adjunctsNow = parsed.adjunctsNow || parsed.adjuncts || {
-        ivAccess: null,
-        centralLine: null,
-        arterialLine: null,
-        catheter: null,
-        oxygenDelivery: null,
-        drains: null,
-        monitoring: null,
-        ngt: null,
-        other: null
-      };
-
-      const adjunctsAtArrival = parsed.adjunctsAtArrival || parsed.initialPresentation?.adjunctsAtArrival || {
-        ecg: null,
-        vbg: null,
-        abg: null,
-        grbs: null,
-        lactate: null,
-        troponinPOC: null,
-        bedsideEcho: null,
-        efast: null,
-        outsideReports: null,
-        physicalOnArrival: null
-      };
-
-      const initialPresentation = parsed.initialPresentation || {
-        chiefComplaint: parsed.presentingComplaint || "Presenting complaint recorded.",
-        initialVitals: parsed.vitalsNow || null,
-        abcdeArrival: null,
-        initialImpression: parsed.diagnosis || null,
-        adjunctsAtArrival
-      };
-
-      const erBoardingStatus = parsed.erBoardingStatus || {
-        reasonForERRetention: null,
-        whoTrackingBed: null,
-        durationInERPostAdmission: null,
-        riskOfProlongedStay: null
-      };
-
-      const latestVitals = parsed.latestVitals || {
-        timestamp: pl.inERSince || null,
-        hr: null,
-        bp: null,
-        spo2: null,
-        rr: null,
-        temp: null,
-        gcs: null,
-        grbs: null,
-        trend: "→"
-      };
-
-      // Post-synthesis Rule-based Alert Compilation
-         // Post-synthesis Rule-based Alert Compilation
-      const handoverOutputShape: HandoverOutput = {
-        patientHeader: {
-          name,
-          bed: pl.bed || null,
-        },
-        criticalAllergies: alertBanner.criticalAllergies || null,
-        initialPresentation: {
-          vitals: {
-            hr: latestVitals.hr,
-            spo2: latestVitals.spo2,
-            rr: latestVitals.rr,
-            bp: latestVitals.bp,
-            temp: latestVitals.temp,
-            grbs: latestVitals.grbs,
-          },
-          // adjunctsAtArrival.vbg is a free-text STRING per the AI schema,
-          // not an object — pass it through as-is, compileAlerts()
-          // handles the string-vs-object parsing internally.
-          vbgAbg: adjunctsAtArrival.vbg as any,
-          troponinPOC: adjunctsAtArrival.troponinPOC || null,
-        },
-        labs: Array.isArray(investigations.trends) ? investigations.trends.map((t: any) => ({
-          panel: t.testName || "Lab Test",
-          values: Array.isArray(t.values) ? t.values.map((v: any) => ({
-            name: t.testName,
-            value: v.val || v.value,
-            isAbnormal: Boolean(v.isAbnormal || isAbnormal(t.testName?.toLowerCase() as any, parseFloat(v.val || v.value)))
-          })) : []
-        })) : [],
-        managementPlan: {
-          pending: Array.isArray(toBeDone) ? toBeDone : []
-        },
-        crossConsultations: Array.isArray(crossConsultations) ? crossConsultations : [],
-        latestVitals: {
-          timestamp: latestVitals.timestamp || null,
-          bp: latestVitals.bp || null,
-          hr: typeof latestVitals.hr === 'number' ? latestVitals.hr : parseFloat(latestVitals.hr) || null,
-          rr: typeof latestVitals.rr === 'number' ? latestVitals.rr : parseFloat(latestVitals.rr) || null,
-          spo2: typeof latestVitals.spo2 === 'number' ? latestVitals.spo2 : parseFloat(latestVitals.spo2) || null,
-          temp: typeof latestVitals.temp === 'number' ? latestVitals.temp : parseFloat(latestVitals.temp) || null,
-          grbs: typeof latestVitals.grbs === 'number' ? latestVitals.grbs : parseFloat(latestVitals.grbs) || null,
-          gcs: latestVitals.gcs || null,
-        }
-      };
-
-      const compiledAlertsString = compileAlerts(handoverOutputShape);
-      if (compiledAlertsString) {
-        alertBanner.summary = compiledAlertsString;
-        alertBanner.criticalValues = compiledAlertsString.split(" | ");
-      }
-
-      const normalizedExtracted = {
-        patientLabel: {
-          name,
-          ageSex,
-          bed: pl.bed || null,
-          currentLocation: pl.currentLocation || (pl.bed ? `Bed ${pl.bed}` : null),
-          erNumber: pl.erNumber || null,
-          admittingConsultant: pl.admittingConsultant || null,
-          admittingDepartment: pl.admittingDepartment || null,
-          admissionDecisionDate: pl.admissionDecisionDate || null,
-          daysInERSinceAdmission: typeof pl.daysInERSinceAdmission === 'number' ? pl.daysInERSinceAdmission : null,
-          erBoarder: Boolean(pl.erBoarder),
-          inERSince: pl.inERSince || null,
-          status,
-          treatingERPhysician: extractTreatingPhysicianFromSource(rawText, doctorName),
-        },
-        alertBanner,
-        initialPresentation,
-        adjunctsAtArrival,
-        presentingComplaint: initialPresentation.chiefComplaint || parsed.presentingComplaint || "Presenting complaint recorded.",
-        courseInERDayWise,
-        activeProblemList,
-        story,
-        pmh,
-        pastMedicalHistory: pmh,
-        diagnosis,
-        crossConsultations,
-        investigations,
-        currentMedications,
-        adjunctsNow,
-        adjuncts: adjunctsNow,
-        managementPlan: {
-          done,
-          pending: toBeDone
-        },
-        done,
-        toBeDone,
-        erBoardingStatus,
-        bystanderConsent: parsed.bystanderConsent || parsed.bystander || parsed.bystanderUpdate || null,
-        latestVitals,
-        vitalsNow,
-        criticalAlerts,
-        bystander: parsed.bystander || parsed.bystanderUpdate || parsed.bystanderConsent || null,
-        alertRow,
-
-        // Compatibility fields for QuickPastePatient & SBAR
-        id: `qp-pat-${Date.now()}`,
-        name,
-        ageGender: ageSex,
-        triage: status === "critical" ? "P1 (Immediate)" : status === "stable" ? "P3 (Non-Urgent)" : "P2 (Urgent)",
-              vitals: vitalsNow || "Not documented",
-        rawNotes: parsed.rawNotes || reversed,
-        structuredSBAR: parsed.structuredSBAR || {
-          situation: story ? `${story} (Dx: ${diagnosis})` : `Patient ${name} (${ageSex}). Dx: ${diagnosis}`,
-          background: pmh ? `Past Medical History: ${pmh}` : "See raw notes for past medical history.",
-          assessment: vitalsNow ? `Vitals: ${vitalsNow}. Critical: ${criticalAlerts.join("; ")}` : "See raw notes for clinical assessment.",
-          recommendation: `Done ✓: ${done.join(", ")} | To Do □: ${toBeDone.join(", ")}`
-        }
-      };
-
-      const sanitizedHandover = sanitizeHandoverPatient(normalizedExtracted);
+      // Normalise parsed result (shared, unit-tested: normalizeHandoverOutput)
+      const sanitizedHandover = normalizeHandoverOutput(parsed, { rawText, doctorName, reversed, deidentified: phiResult.deidentified });
 
       return {
         success: true,
+        extractionStatus: "complete",
         extracted: sanitizedHandover,
         data: sanitizedHandover,
         phiProtected: {
@@ -1144,13 +1099,18 @@ const alertBanner = parsed.alertBanner || {
       };
     } catch (err: any) {
       console.warn(`[Handover] ${attempt.model} failed:`, err?.message || err);
+      failures.push(`${attempt.model}: ${classifyAiFailure(err)}`);
     }
   }
 
-  console.warn('[Handover] All model attempts failed. Using heuristic fallback.');
-  const fallback = buildHeuristicFallback(rawText);
+  console.warn('[Handover] All model attempts failed. Using heuristic fallback.', failures);
+  const fallback = buildHeuristicFallback(rawText, summarizeAiFailures(failures));
+  fallback.aiFailures = failures;
   return {
+    // HOV-01: kept `success: true` so the notes are not lost, but the status says FAILED and the card is an unverified draft.
     success: true,
+    extractionStatus: "failed",
+    isHeuristicFallback: true,
     extracted: fallback,
     data: fallback,
     meta: {
