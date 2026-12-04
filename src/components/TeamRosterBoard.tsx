@@ -1231,7 +1231,7 @@ export default function TeamRosterBoard({
                 </div>
                 <div>
                   <h4 className="text-xs font-bold text-amber-900 dark:text-amber-300">
-                    {pendingApprovals.length} Clinician{pendingApprovals.length > 1 ? "s" : ""} Awaiting HOD Approval
+                    {pendingApprovals.length} doctor{pendingApprovals.length > 1 ? "s" : ""} waiting for your approval
                   </h4>
                   <p className="text-[11px] text-amber-700/80 dark:text-amber-400 font-mono">
                     Verify and approve registration to grant access to the department roster.

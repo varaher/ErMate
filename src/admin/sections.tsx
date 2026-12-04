@@ -1178,3 +1178,68 @@ export function TeamHealthPage() {
     </>
   );
 }
+// ───────────────────────── Activity (4 Dec 2026) ─────────────────────────
+// Everything happening across ErMate, newest first. Opening this page marks it as seen (menu badge clears).
+
+const CAT_LABEL: Record<string, string> = { users: "Sign-ups", teams: "Teams", payments: "Payments", rota: "Rota" };
+const CAT_TONE: Record<string, "purple" | "green" | "amber" | "red" | "blue" | "grey"> = { users: "green", teams: "blue", payments: "purple", rota: "grey" };
+
+export function ActivityPage() {
+  const [days, setDays] = useState(14);
+  const { data, error, loading, reload } = useLoad<any>(`/activity?days=${days}`, [days]);
+  const [cat, setCat] = useState("all");
+  const [onlyImportant, setOnlyImportant] = useState(false);
+  const [seenAt, setSeenAt] = useState<string | null>(null);
+  useEffect(() => {
+    if (!data) return;
+    if (seenAt === null) setSeenAt(String(data.seenAt || "")); // keep "New" marks for this visit
+    api("/activity/seen", { method: "POST", body: {} }).then(() => window.dispatchEvent(new Event("admin:activity-seen"))).catch(() => {});
+  }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
+  const items = (data?.items || []).filter((i: any) => (cat === "all" || i.category === cat) && (!onlyImportant || i.important));
+  const counts: Record<string, number> = {};
+  for (const i of data?.items || []) counts[i.category] = (counts[i.category] || 0) + 1;
+  return (
+    <>
+      <Header title="Activity" sub="Sign-ups, teams, join requests, HOD requests, payments and rota — newest first"
+        right={<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <select className="adm-input" aria-label="Period" value={days} onChange={e => setDays(Number(e.target.value))}>
+            <option value={1}>Last 24 hours</option><option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={30}>Last 30 days</option><option value={60}>Last 60 days</option>
+          </select>
+          <button className="adm-btn adm-btn-ghost" onClick={reload}>Refresh</button>
+        </div>} />
+      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
+        {["all", "users", "teams", "payments", "rota"].map(c => (
+          <button key={c} className={`adm-btn ${cat === c ? "" : "adm-btn-ghost"}`} style={{ minHeight: 30, padding: "4px 12px", fontSize: 12 }} onClick={() => setCat(c)}>
+            {c === "all" ? `All (${data?.items?.length || 0})` : `${CAT_LABEL[c]} (${counts[c] || 0})`}
+          </button>
+        ))}
+        <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--adm-muted)", marginLeft: 6 }}>
+          <input type="checkbox" checked={onlyImportant} onChange={e => setOnlyImportant(e.target.checked)} /> Important only
+        </label>
+      </div>
+      <State loading={loading && !data} error={error} onRetry={reload} />
+      {data && (
+        <Card style={{ padding: "6px 6px 10px" }}>
+          <TableBox minWidth={720}>
+            <thead><tr><th>When</th><th>Type</th><th>What</th><th>Details</th><th>By</th></tr></thead>
+            <tbody>
+              {items.map((i: any) => {
+                const isNew = i.important && seenAt !== null && i.at > seenAt;
+                return (
+                  <tr key={i.id} style={isNew ? { background: "rgba(124,92,255,0.07)" } : undefined}>
+                    <td style={{ whiteSpace: "nowrap" }}>{dateTime(i.at)}{isNew && <b style={{ marginLeft: 6, fontSize: 10, color: "var(--adm-purple)" }}>NEW</b>}</td>
+                    <td><Pill text={CAT_LABEL[i.category] || i.category} tone={CAT_TONE[i.category] || "grey"} /></td>
+                    <td style={{ fontWeight: i.important ? 600 : 400 }}>{i.title}</td>
+                    <td style={{ fontSize: 12, wordBreak: "break-word" }}>{i.detail}</td>
+                    <td style={{ color: "var(--adm-muted)", fontSize: 12 }}>{i.who || "—"}</td>
+                  </tr>
+                );
+              })}
+              {items.length === 0 && <tr><td colSpan={5} style={{ color: "var(--adm-muted)" }}>Nothing in this period.</td></tr>}
+            </tbody>
+          </TableBox>
+        </Card>
+      )}
+    </>
+  );
+}

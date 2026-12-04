@@ -118,6 +118,18 @@ export function approvalEvent(uid: string, teamId: string, teamName: string, at:
   };
 }
 
+/** A doctor asked to join (invite link or team search): tells each Team Admin / HOD. Same minute = same event. */
+export function joinRequestEvents(adminUids: string[], teamId: string, teamName: string, applicant: { uid: string; name: string; role: string }, at: string): TeamEvent[] {
+  const who = applicant.name || "A doctor";
+  const role = applicant.role ? ` (${applicant.role.replace(/\b\w/g, (c) => c.toUpperCase())})` : "";
+  return [...new Set(adminUids)].filter((u) => u && u !== applicant.uid).map((uid) => ({
+    id: eventId(uid, teamId, "join_request", applicant.uid, at.slice(0, 16)),
+    uid, kind: "team" as const, title: "New join request",
+    message: `${who}${role} wants to join ${teamName}. Open Team → Members to approve.`,
+    link: "team" as const, teamId, createdAt: at, severity: "warning" as const,
+  }));
+}
+
 /** Saves events; same id = same document, so retries never duplicate. Never throws (publish already done). */
 export async function saveEvents(db: any, events: TeamEvent[]): Promise<number> {
   let saved = 0;

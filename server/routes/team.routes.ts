@@ -7,7 +7,7 @@ import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { runRotaPreview, runRotaPublish } from "../services/rotaPublish.ts";
 import { computeDutyBoard, checkOverride } from "../services/dutyBoard.ts";
-import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, DEFAULT_PREFS } from "../services/teamNotify.ts";
+import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, DEFAULT_PREFS, joinRequestEvents } from "../services/teamNotify.ts";
 
 export function hashInviteToken(token: string): string {
   return createHash("sha256").update(token.trim()).digest("hex");
@@ -564,6 +564,16 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
 // in a transaction). Admin approval is still always required.
 router.post("/accept-invite", (req: AuthRequest, res) => handleAcceptInvite(req, res));
 
+/** Join request alert (4 Dec 2026): tell every active, verified Team Admin / HOD. Never blocks the request. */
+async function notifyAdminsOfJoinRequest(teamId: string, teamName: string, applicant: { uid: string; name: string; role: string }) {
+  try {
+    if (!teamId) return;
+    const snap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
+    const admins = snap.docs.filter((d) => { const m = d.data(); return isActiveStatus(m.status) && m.membershipVerified === true && isTeamAdmin(m); }).map((d) => d.id);
+    if (admins.length) await saveEvents(db, joinRequestEvents(admins, teamId, teamName || "your team", applicant, nowIso()));
+  } catch (e) { console.error("Join request notification failed:", e); }
+}
+
 async function handleAcceptInvite(req: AuthRequest, res: any) {
   try {
     const { token } = req.body || {};
@@ -662,6 +672,7 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
       }
     }
 
+    let joinInfo: { teamId: string; teamName: string; name: string; role: string } | null = null;
     await db.runTransaction(async (tx) => {
       const invTx = await tx.get(inviteRef);
       if (!invTx.exists) throw new Error("Invite does not exist.");
@@ -738,6 +749,12 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
         inviteTokenHash: hashInviteToken(String(token).trim()),
         invitedByUid: currentInv.createdByUid || null
       });
+      joinInfo = {
+        teamId: String(currentInv.hospitalId || currentInv.teamId || ""),
+        teamName: String(currentInv.teamName || currentInv.hospitalName || ""),
+        name: String(req.user!.name || userEmail.split("@")[0]),
+        role: normalizedInviteRole,
+      };
 
       // Never elevate subscription automatically upon accepting invitation
       const acceptanceAuditRef = db.collection("teamAuditLog").doc();
@@ -757,6 +774,9 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
         createdAt: nowIso()
       });
     });
+
+    const ji = joinInfo as { teamId: string; teamName: string; name: string; role: string } | null;
+    if (ji) await notifyAdminsOfJoinRequest(ji.teamId, ji.teamName, { uid, name: ji.name, role: ji.role });
 
     return res.json({
       success: true,
@@ -932,6 +952,7 @@ tx.set(
   }
 );
 });
+    await notifyAdminsOfJoinRequest(requestedHospitalId, requestedTeamName || requestedHospitalName, { uid, name: String(req.user!.name || email.split("@")[0]), role: String(safeRole || "") });
     return res.json({ success: true });
   } catch (error: any) {
     console.error("Error requesting to join:", error);

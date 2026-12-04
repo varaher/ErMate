@@ -4,7 +4,7 @@
  */
 import { readFileSync } from "fs";
 import { dutyId, runRotaPreview, runRotaPublish, type PublishShift } from "./server/services/rotaPublish";
-import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, eventId } from "./server/services/teamNotify";
+import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, eventId, joinRequestEvents } from "./server/services/teamNotify";
 import { itemsToPopUp, refreshInboxWith, getInboxState, patchInbox, resetInbox, DEFAULT_PREFS, type InboxItem } from "./src/lib/teamInboxStore";
 import { pingDue } from "./src/lib/rotasync";
 
@@ -130,6 +130,14 @@ async function main() {
     t("approval: double-click in the same minute → same event", a.id === b.id && a.title === "You're in the team" && a.kind === "team");
     t("event ids differ per account", eventId("A", "x") !== eventId("B", "x"));
   }
+  // ── join requests (4 Dec 2026) ──
+  {
+    const evs = joinRequestEvents(["ADM", "HOD", "ADM", "U9"], T, "City ER", { uid: "U9", name: "Dr Anu", role: "senior resident" }, "2026-12-04T06:50:10.000Z");
+    t("join request → one notification per admin, not to the applicant, no duplicates", evs.length === 2 && evs.every(e => e.uid !== "U9") && new Set(evs.map(e => e.id)).size === 2);
+    t("join request text names the doctor and says where to approve", evs[0].title === "New join request" && /Dr Anu \(Senior Resident\) wants to join City ER/.test(evs[0].message) && /Team → Members/.test(evs[0].message) && evs[0].link === "team");
+    const again = joinRequestEvents(["ADM"], T, "City ER", { uid: "U9", name: "Dr Anu", role: "" }, "2026-12-04T06:50:55.000Z");
+    t("double tap in the same minute → same event", again[0].id === evs.find(e => e.uid === "ADM")!.id);
+  }
   // ── settings ──
   t("settings: 15 / 30 / 60 kept, anything else → 30", cleanPrefs({ reminderLeadMin: 15 }).reminderLeadMin === 15 && cleanPrefs({ reminderLeadMin: 60 }).reminderLeadMin === 60 && cleanPrefs({ reminderLeadMin: 45 }).reminderLeadMin === 30 && cleanPrefs({}).reminderLeadMin === 30);
   t("settings: kinds on by default, can be turned off", cleanPrefs({}).rota && cleanPrefs({ rota: false }).rota === false && cleanPrefs({ reminders: false }).reminders === false);
@@ -170,6 +178,8 @@ t("mark-read only touches existing notifications", /snaps\.filter\(\(x\) => x\.e
 t("settings cleaned on the server", /cleanPrefs\(req\.body\)/.test(inbox));
 t("publish saves notifications after the rota is saved (never blocks it)", /buildRotaEvents\([\s\S]{0,400}saveEvents\(db, events\)/.test(routes) && /Rota notifications failed \(rota itself was saved\)/.test(routes));
 t("approval notifies the approved doctor", /approvalEvent\(String\(memberId\)/.test(routes));
+t("join via invite link AND via team search notify the admins", (routes.match(/notifyAdminsOfJoinRequest\(/g) || []).length >= 3);
+t("join alert goes only to active verified Team Admins / HOD", /isActiveStatus\(m\.status\) && m\.membershipVerified === true && isTeamAdmin\(m\)/.test(routes));
 const hook = readFileSync("src/hooks/userotashiftalerts.ts", "utf8");
 t("reminders use the doctor's own setting and can be turned off", /if \(!prefs\.reminders\) return;/.test(hook) && /pingDue\(start, now, lead\)/.test(hook));
 t("no generic 'rota updated' pop-up any more (specific notifications instead)", !/Your rota is updated/.test(hook));

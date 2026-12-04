@@ -20,6 +20,7 @@ import { hospitalSlug } from "../services/creditMeter.ts";
 import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChecks.ts";
 import { istDay, usageKey } from "../services/aiUsage.ts";
 import teamRouter from "./team.routes.ts";
+import { buildActivity, unreadCount } from "../services/adminActivity.ts";
 import { usdToInrRate } from "../services/aiPrices.ts";
 
 const router = Router();
@@ -840,11 +841,16 @@ router.get("/overview", async (req, res) => {
 
 router.get("/audit", async (_req, res) => {
   try {
-    const [admin, team, roles] = await Promise.all([
+    // 4 Dec 2026: most team events are stamped "createdAt" (only a few "timestamp"); ordering by
+    // "timestamp" alone hid them (join requests, approvals, team created…). Read both and merge.
+    const [admin, teamTs, teamCa, roles] = await Promise.all([
       db.collection("adminAuditLog").orderBy("at", "desc").limit(150).get(),
       db.collection("teamAuditLog").orderBy("timestamp", "desc").limit(150).get(),
+      db.collection("teamAuditLog").orderBy("createdAt", "desc").limit(200).get(),
       db.collection("roleChangeLog").limit(300).get(),
     ]);
+    const teamSeen = new Set<string>();
+    const team = { docs: [...teamTs.docs, ...teamCa.docs].filter((d: any) => (teamSeen.has(d.id) ? false : (teamSeen.add(d.id), true))) };
     const pick = (x: any, ...keys: string[]) => keys.map(k => x?.[k]).find(v => typeof v === "string" && v) || "";
     const SKIP = new Set(["at", "timestamp", "createdAt", "changedAt", "action", "actorUid", "actorEmail", "actorRole"]);
     const detail = (x: any) => Object.entries(x).filter(([k, v]) => !SKIP.has(k) && v !== null && v !== "" && typeof v !== "object")
@@ -877,6 +883,76 @@ router.post("/team/:action", (req: any, res, next) => {
   if (!TEAM_ACTIONS.has(action)) return res.status(404).json({ error: "Unknown team action." });
   req.url = `/${action}`;
   return (teamRouter as any)(req, res, next);
+});
+
+// ───────────────────────── activity feed (4 Dec 2026) ─────────────────────────
+// Everything that happens across ErMate, newest first, with an unread badge for important items
+// (sign-ups, teams created, join requests, approvals, leaving, HOD requests, payments).
+async function loadActivity(days: number) {
+  const sinceIso = new Date(Date.now() - days * 86400000).toISOString();
+  const [authUsers, profiles, teamCa, teamTs, hod, ledger] = await Promise.all([
+    listAuthUsers().catch(() => new Map<string, any>()),
+    allDocs("users"),
+    db.collection("teamAuditLog").where("createdAt", ">=", sinceIso).get(),
+    db.collection("teamAuditLog").where("timestamp", ">=", sinceIso).get(),
+    db.collection("hodClaimRequests").where("createdAt", ">=", sinceIso).get(),
+    db.collection("creditLedger").where("createdAt", ">=", sinceIso).get(),
+  ]);
+  const prof = new Map(profiles.map((p: any) => [p.id, p]));
+  const names = new Map<string, { name: string; email: string }>();
+  for (const p of profiles) names.set(p.id, { name: str(p.name), email: str(p.email) });
+  const signups: any[] = [];
+  for (const [uid, a] of authUsers as Map<string, any>) {
+    const created = a?.metadata?.creationTime ? new Date(a.metadata.creationTime).toISOString() : null;
+    if (!created || created < sinceIso) continue;
+    const p: any = prof.get(uid) || {};
+    signups.push({ uid, name: str(p.name) || str(a.displayName), email: str(a.email) || str(p.email), createdAt: created, hospital: str(p.workplaceName) || str(p.hospitalLabel) || str(p.hospital), place: str(p.place) });
+    if (!names.has(uid)) names.set(uid, { name: str(a.displayName), email: str(a.email) });
+  }
+  const ev = new Map<string, any>();
+  for (const d of [...teamCa.docs, ...teamTs.docs]) ev.set(d.id, { id: d.id, ...(d.data() || {}) });
+  return buildActivity({
+    sinceIso, signups, teamEvents: [...ev.values()],
+    hodClaims: hod.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) })),
+    payments: ledger.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) })),
+    names,
+  });
+}
+
+router.get("/activity", async (req: AuthRequest, res) => {
+  try {
+    const days = Math.min(60, Math.max(1, Number(req.query.days) || 14));
+    const items = await loadActivity(days);
+    const seenSnap = await db.collection("admin_prefs").doc(req.user!.uid).get();
+    const seenAt = str(seenSnap.exists ? (seenSnap.data() as any)?.activitySeenAt : "");
+    res.json({ days, items: items.slice(0, 500), seenAt, unread: unreadCount(items, seenAt) });
+  } catch (e: any) {
+    console.error("[admin/activity]", e?.message || e);
+    res.status(500).json({ error: "Could not load activity.", detail: errDetail(e) });
+  }
+});
+
+// Light check for the menu badge (last 7 days).
+router.get("/activity/unread", async (req: AuthRequest, res) => {
+  try {
+    const items = await loadActivity(7);
+    const seenSnap = await db.collection("admin_prefs").doc(req.user!.uid).get();
+    const seenAt = str(seenSnap.exists ? (seenSnap.data() as any)?.activitySeenAt : "");
+    const fresh = items.filter((i) => i.important && i.at > seenAt);
+    res.json({ unread: fresh.length, latest: fresh.slice(0, 3).map((i) => ({ title: i.title, detail: i.detail, at: i.at })) });
+  } catch (e: any) {
+    res.status(500).json({ error: "Could not check activity.", detail: errDetail(e) });
+  }
+});
+
+router.post("/activity/seen", async (req: AuthRequest, res) => {
+  try {
+    const at = new Date().toISOString();
+    await db.collection("admin_prefs").doc(req.user!.uid).set({ activitySeenAt: at }, { merge: true });
+    res.json({ success: true, seenAt: at });
+  } catch (e: any) {
+    res.status(500).json({ error: "Could not save.", detail: errDetail(e) });
+  }
 });
 
 router.get("/me", (req: AuthRequest, res) => {

@@ -5,11 +5,12 @@ import {
 import { adminAuthClient, api, ApiError, go } from "./api";
 import {
   OverviewPage, ApprovalsPage, UsersPage, HospitalsPage, LocationsPage, HodPage, UsagePage, ProvidersPage, RevenuePage, AuditPage,
-  TeamHealthPage,
+  TeamHealthPage, ActivityPage,
 } from "./sections";
 
 export const SECTIONS = [
   { path: "", label: "Overview", page: OverviewPage },
+  { path: "activity", label: "Activity", page: ActivityPage },
   { path: "approvals", label: "Approvals", page: ApprovalsPage },
   { path: "users", label: "Users", page: UsersPage },
   { path: "hospitals", label: "Hospitals", page: HospitalsPage },
@@ -142,14 +143,27 @@ function Shell({ user }: { user: User }) {
     return () => { window.removeEventListener("admin:approvals-changed", load); window.removeEventListener("admin:hod-changed", load); };
   }, []);
 
+  // Activity badge (4 Dec 2026): new sign-ups, teams, join requests, HOD requests, payments since the last
+  // visit to Activity. Checked every 2 minutes while the portal is open; a small banner names the newest.
+  const [activityNew, setActivityNew] = useState<{ unread: number; latest: { title: string; detail: string }[] } | null>(null);
+  const [bannerHidden, setBannerHidden] = useState(0);
+  useEffect(() => {
+    const load = () => api("/activity/unread").then(d => setActivityNew({ unread: Number(d?.unread) || 0, latest: d?.latest || [] })).catch(() => {});
+    load();
+    const t = setInterval(() => { if (document.visibilityState === "visible") load(); }, 2 * 60 * 1000);
+    const onSeen = () => setActivityNew({ unread: 0, latest: [] });
+    window.addEventListener("admin:activity-seen", onSeen);
+    return () => { clearInterval(t); window.removeEventListener("admin:activity-seen", onSeen); };
+  }, []);
+
   const active = SECTIONS.find(s => s.path === section) || SECTIONS[0];
   const Page = active.page;
 
   useEffect(() => {
-    document.title = `${active.label} · ErMate Admin`;
+    document.title = `${activityNew?.unread ? `(${activityNew.unread}) ` : ""}${active.label} · ErMate Admin`;
     // On phones the section menu is a sideways-scrolling row: keep the current section in view.
     document.querySelector('nav[aria-label="Admin sections"] [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active.label]);
+  }, [active.label, activityNew?.unread]);
 
   return (
     <div style={{ minHeight: "100vh", display: "flex", flexWrap: "wrap", alignItems: "flex-start" }}>
@@ -171,6 +185,9 @@ function Shell({ user }: { user: User }) {
                 {s.path === "approvals" && approvalsPending ? (
                   <b style={{ background: on ? "#fff" : "var(--adm-amber)", color: on ? "var(--adm-purple)" : "#fff", fontSize: 11, padding: "2px 7px", borderRadius: 999 }}>{approvalsPending}</b>
                 ) : null}
+                {s.path === "activity" && activityNew?.unread ? (
+                  <b style={{ background: on ? "#fff" : "var(--adm-purple)", color: on ? "var(--adm-purple)" : "#fff", fontSize: 11, padding: "2px 7px", borderRadius: 999 }}>{activityNew.unread}</b>
+                ) : null}
                 {s.path === "hod-requests" && hodPending ? (
                   <b style={{ background: on ? "#fff" : "var(--adm-amber)", color: on ? "var(--adm-purple)" : "#fff", fontSize: 11, padding: "2px 7px", borderRadius: 999 }}>{hodPending}</b>
                 ) : null}
@@ -184,6 +201,17 @@ function Shell({ user }: { user: User }) {
         </div>
       </aside>
       <main style={{ flex: "999 1 560px", minWidth: 0, boxSizing: "border-box", padding: "28px clamp(16px, 3vw, 32px) 48px", maxWidth: 1180 }}>
+        {activityNew && activityNew.unread > 0 && active.path !== "activity" && bannerHidden !== activityNew.unread && (
+          <div role="status" style={{ marginBottom: 16, padding: "10px 14px", borderRadius: 12, background: "rgba(124,92,255,0.08)", border: "1px solid rgba(124,92,255,0.25)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 13 }}>
+              <b>{activityNew.unread} new</b>{activityNew.latest[0] ? ` — ${activityNew.latest[0].title}: ${activityNew.latest[0].detail}` : ""}
+            </span>
+            <span style={{ display: "flex", gap: 8 }}>
+              <button className="adm-btn" style={{ minHeight: 30, padding: "4px 12px", fontSize: 12 }} onClick={() => go("activity")}>See activity</button>
+              <button className="adm-btn adm-btn-ghost" style={{ minHeight: 30, padding: "4px 10px", fontSize: 12 }} onClick={() => setBannerHidden(activityNew.unread)}>Hide</button>
+            </span>
+          </div>
+        )}
         <Page />
       </main>
     </div>
