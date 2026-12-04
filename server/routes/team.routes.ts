@@ -761,7 +761,7 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
 
   outcome = "already_member";
   return;
-}   if (existingTeam === thisTeam) { outcome = "already_member"; return; }
+}   
           throw Object.assign(new Error(`You are already in ${existingMember.teamName || existingMember.hospitalName || "another team"}. Leave that team first to join this one.`), { code: "MEMBER_OTHER" });
         }
         if (existingMember.status === "pending_approval") {

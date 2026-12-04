@@ -2398,8 +2398,18 @@ if (
               prevStatus === nextStatus &&
               prevVerified === nextVerified &&
               prevRole === nextRole &&
-              prevIsAdmin === nextIsAdmin &&
-              prevDept === nextDept &&
+             prevIsAdmin === nextIsAdmin &&
+prevDept === nextDept &&
+String(prev.teamId || "") ===
+  String(membership.teamId || "") &&
+String(prev.teamRole || "") ===
+  String(membership.teamRole || "") &&
+(prev.isAdmin === true) ===
+  (membership.isAdmin === true) &&
+(prev.isRotaManager === true) ===
+  (membership.isRotaManager === true) &&
+(prev.rotaManager === true) ===
+  (membership.rotaManager === true) &&
               // ₹300 Team plan: a new payment must reach the screen without a reload.
               String(prev.teamPlanUntil || "") === String(membership.teamPlanUntil || "")
             ) {
@@ -2570,7 +2580,7 @@ selfMembership?.teamId,
 selfMembership?.role,
 selfMembership?.isTeamAdmin,
 selfMembership?.isAdmin,
-selfMembership?.teamRoled
+selfMembership?.teamRole
   ]);
 
   // View controllers
