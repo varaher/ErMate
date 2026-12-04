@@ -82,6 +82,7 @@ import PWABadge from "./components/PWABadge";
 import { APP_VERSION, CHANGELOG } from "./changelog";
 import { HeaderUpdateButton } from "./hooks/useAppUpdate";
 import { useRotaShiftAlerts } from "./hooks/userotashiftalerts";
+import { useTeamNotifications } from "./hooks/useTeamNotifications";
 import { GlobalRefreshButton } from "./components/shared/GlobalRefreshButton";
 import { GlobalHeader } from "./components/GlobalHeader";
 import { updateChatMessage, appendChatMessage, linkScribeSessionAndCase, verifyTwoSidedLink } from "./services/scribeChatStorage";
@@ -1230,6 +1231,7 @@ useEffect(() => {
   const [showPaywall, setShowPaywall] = useState<boolean>(false);
   // Rota: "rota updated" notice and a ping 30 minutes before each of this doctor's shifts (while ErMate is open).
   useRotaShiftAlerts(!!auth.currentUser && !!profile, triggerNotification);
+    useTeamNotifications(!!auth.currentUser && !!profile, triggerNotification);
   const access = computeAccess({
     accountCreatedAt: auth.currentUser?.metadata?.creationTime,
     email: profile?.email || auth.currentUser?.email,
