@@ -5,6 +5,7 @@ import ShiftTimingsEditor from "./ShiftTimingsEditor";
 import { HowTeamsWorks, HowRotaWorks, MyUpcomingDuties } from "./TeamGuides";
 import { DutyBoard } from "./DutyBoard";
 import RotaPlanner from "./RotaPlanner";
+import { TeamNotifications } from "./TeamNotifications";
 import { WorkspaceRotaSyncModal } from "./shared/WorkspaceRotaSyncModal";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { TEAM_ROLE_OPTIONS, teamRoleLabel, teamRoleOptionsFor } from "../lib/teamRoles";
@@ -1218,6 +1219,8 @@ export default function TeamRosterBoard({
 
           {/* Duty board — scheduled (rota) vs checked in (actual) */}
           <DutyBoard onCounts={setBoardCounts} />
+          {/* Part 2B: saved team notifications + reminder settings */}
+          <TeamNotifications />
 
           {/* Pending Approval Alert if any */}
           {isUserHOD && pendingApprovals.length > 0 && (

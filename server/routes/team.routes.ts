@@ -7,6 +7,7 @@ import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { runRotaPreview, runRotaPublish } from "../services/rotaPublish.ts";
 import { computeDutyBoard, checkOverride } from "../services/dutyBoard.ts";
+import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, DEFAULT_PREFS } from "../services/teamNotify.ts";
 
 export function hashInviteToken(token: string): string {
   return createHash("sha256").update(token.trim()).digest("hex");
@@ -1445,6 +1446,12 @@ tx.set(
   }
 );
     });
+
+    // Part 2B: tell the approved doctor (saved notification; never blocks the approval).
+    try {
+      const ev = approvalEvent(String(memberId), String(hospitalId || ""), String(hospitalName || "Your team"), nowIso());
+      if (ev.teamId) await saveEvents(db, [ev]);
+    } catch (e) { console.error("Approval notification failed:", e); }
 
     return res.json({
       success: true
@@ -3399,6 +3406,15 @@ router.post("/rota/publish", async (req: AuthRequest, res) => {
         skipped: out.skipped || 0,
         createdAt: nowIso(),
       }).catch(() => {});
+      // Part 2B: one saved notification per affected doctor (deterministic ids — retries never duplicate).
+      try {
+        const roster = out.roster || new Map<string, string>();
+        const events = buildRotaEvents({
+          plan, teamId: String(out.teamId), teamName: String(out.teamName || "Your team"), publishedAt: String(out.publishedAt),
+          existing: out.existing || [], uidOf: (email) => roster.get(email) || "",
+        });
+        await saveEvents(db, events);
+      } catch (e) { console.error("Rota notifications failed (rota itself was saved):", e); }
     }
     return res.status(out.status).json(out.body);
   } catch (error: any) {
@@ -3568,6 +3584,63 @@ router.post("/duty-board/override/clear", async (req: AuthRequest, res) => {
   } catch (error: any) {
     console.error("Error clearing duty override:", error);
     return res.status(500).json({ error: "Could not save. Please try again." });
+  }
+});
+
+/**
+ * Part 2B — saved notifications (in-app). The signed-in doctor's own history only.
+ */
+router.get("/notifications", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const snap = await db.collection("user_notifications").doc(uid).collection("items").orderBy("createdAt", "desc").limit(50).get();
+    const items = snap.docs.map((d) => {
+      const x = d.data() as any;
+      return { id: d.id, kind: x.kind, title: x.title, message: x.message, link: x.link || "team", severity: x.severity || "info", createdAt: x.createdAt, read: !!x.readAt };
+    });
+    const prefsSnap = await db.collection("notification_prefs").doc(uid).get();
+    return res.json({ items, unread: items.filter((i) => !i.read).length, prefs: cleanPrefs(prefsSnap.exists ? prefsSnap.data() : DEFAULT_PREFS) });
+  } catch (error: any) {
+    console.error("Error loading notifications:", error);
+    return res.status(500).json({ error: "Could not load notifications." });
+  }
+});
+
+router.post("/notifications/read", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const col = db.collection("user_notifications").doc(uid).collection("items");
+    const at = nowIso();
+    let ids: string[] = Array.isArray(req.body?.ids) ? req.body.ids.map(String).filter((x: string) => /^[a-f0-9]{8,64}$/i.test(x)).slice(0, 100) : [];
+    if (req.body?.all === true) {
+      const snap = await col.orderBy("createdAt", "desc").limit(100).get();
+      ids = snap.docs.filter((d) => !(d.data() as any).readAt).map((d) => d.id);
+    }
+    if (ids.length) {
+      const snaps = await db.getAll(...ids.map((id) => col.doc(id)));
+      ids = snaps.filter((x) => x.exists).map((x) => x.id); // only the doctor's real notifications
+    }
+    if (ids.length) {
+      const batch = db.batch();
+      ids.forEach((id) => batch.set(col.doc(id), { readAt: at }, { merge: true }));
+      await batch.commit();
+    }
+    return res.json({ success: true, marked: ids.length });
+  } catch (error: any) {
+    console.error("Error marking notifications read:", error);
+    return res.status(500).json({ error: "Could not save." });
+  }
+});
+
+router.post("/notifications/prefs", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const prefs = cleanPrefs(req.body);
+    await db.collection("notification_prefs").doc(uid).set({ ...prefs, updatedAt: nowIso() });
+    return res.json({ success: true, prefs });
+  } catch (error: any) {
+    console.error("Error saving notification settings:", error);
+    return res.status(500).json({ error: "Could not save." });
   }
 });
 

@@ -11,7 +11,7 @@ import { getMyShiftsState, refreshMyShifts, subscribeMyShifts, MyShiftsState } f
  */
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
-const VERSION = "v3";
+const VERSION = "v4";
 
 function useGuide(name: string): [boolean, () => void, () => void] {
   const key = `ermate.guide.${name}.${VERSION}:${auth.currentUser?.uid || "anon"}`;
@@ -73,7 +73,7 @@ export function HowTeamsWorks({ stage }: { stage: "independent" | "pending" | "m
       stage === "admin"
         ? "Upload the monthly rota (Excel, CSV, photo, or Google Sheets), check it, and send it to the team."
         : "When the rota is sent, your duties appear in Team → Rota."],
-    ["Reminders", "While ErMate is open, it tells you when your rota changes and reminds you 30 minutes before each duty."],
+    ["Reminders", "While ErMate is open, it tells you when your rota changes and reminds you before each duty (30 minutes by default — change it in Team → Notifications)."],
     ["Plan", "₹300 per doctor per month. Your Team Admin can pay for everyone, or you can pay for your own seat. Doctors on the ₹350 plan can switch — paid days and AI credits are kept."],
     ["Your records", "Your personal cases stay yours. Team members see only what the team shares."],
   ];
@@ -97,8 +97,9 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
     : [
         ["Your duties", "Your duties appear here when the Team Admin or Rota Manager sends the rota. The Rota planner shows the whole team's rota by day, week or month."],
         ["Changes", "If a duty is moved or cancelled, ErMate tells you and the old reminder stops."],
-        ["Reminders", "While ErMate is open, you are reminded 30 minutes before each duty."],
+        ["Reminders", "While ErMate is open, you are reminded before each duty — 30 minutes by default; change it in Team → Notifications."],
         ["Check in", "Being on the rota does not mark you present. Start your duty in ErMate when you arrive — the duty board then shows you as checked in."],
+        ["Notifications", "Team → Notifications keeps your rota changes and team updates on every device. Choose your duty reminder there: 15 min, 30 min or 1 hour before."],
       ];
   return <GuideCard title="How Rota works" steps={steps} onHide={hide} testId="how-rota-works" />;
 }

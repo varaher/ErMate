@@ -117,7 +117,8 @@ t("ROTA-12: save compares against the timings the edit STARTED from, not the liv
 t("ROTA-12: base only follows live changes while there are no unsaved edits", /if \(!dirty\) \{ setRows\(base\); editBaseRef\.current = shifts; \}/.test(editor));
 t("ROTA-12: conflict keeps the user's edits and offers 'Load their version'", /setConflict\(true\)/.test(editor) && /Load their version/.test(editor));
 const hook = readFileSync("src/hooks/userotashiftalerts.ts", "utf8");
-t("ROTA-06: reminder memory per account", /ermate_rota_pinged:\$\{uid\}/.test(hook) && /ermate_rota_seen_publish:\$\{uid\}/.test(hook));
+// Part 2B: "rota changed" pop-ups moved to useTeamNotifications (saved, specific notifications) — memory still per account.
+t("ROTA-06: reminder memory per account", /ermate_rota_pinged:\$\{uid\}/.test(hook) && /ermate_team_notif_shown:\$\{uid\}/.test(readFileSync("src/hooks/useTeamNotifications.ts", "utf8")));
 t("ROTA-06/13: no reminders from an old cached rota (12 min)", /STALE_AFTER_MS = 12 \* 60 \* 1000/.test(hook) && /now - st\.loadedAt > STALE_AFTER_MS/.test(hook));
 t("ROTA-13: hook reads the shared store", /refreshMyShifts\(uid\)/.test(hook) && /getMyShiftsState\(uid\)/.test(hook) && !/shiftsRef/.test(hook));
 const routes = readFileSync("server/routes/team.routes.ts", "utf8");

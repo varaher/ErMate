@@ -76,6 +76,8 @@ const app = read("src/App.tsx");
 t("App uses alerts hook", app.includes("useRotaShiftAlerts(!!auth.currentUser && !!profile, triggerNotification)"));
 const hook = read("src/hooks/userotashiftalerts.ts");
 t("hook pings once per shift", hook.includes("pinged.includes") && hook.includes("ermate_rota_pinged"));
-t("hook announces updated rota once", hook.includes("Your rota is updated") && hook.includes("ermate_rota_seen_publish"));
+// Part 2B: rota changes are announced by saved team notifications (once per event per device, per account).
+const teamNotifHook = read("src/hooks/useTeamNotifications.ts");
+t("hook announces updated rota once", teamNotifHook.includes("itemsToPopUp(") && teamNotifHook.includes("ermate_team_notif_shown") && read("server/services/teamNotify.ts").includes("your rota is updated"));
 t("sync button only for managers", /isRotaManager \|\| isUserTeamAdmin\) && \(\s*<button[\s\S]{0,200}setShowWorkspaceSync\(true\)/.test(read("src/components/TeamRosterBoard.tsx")));
 if (fail) { console.log(fail + " failed"); process.exit(1); } console.log("ALL PASS");

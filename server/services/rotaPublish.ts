@@ -335,7 +335,11 @@ export interface CommittedAssignment { id: string; doctorEmail: string; shiftTyp
  * or nothing. ROTA-18: returns the committed assignments so Calendar uses only server-confirmed duties.
  * (`caller` from outside is only a quick pre-check; the transaction's own read decides.)
  */
-export async function runRotaPublish(db: any, uid: string, caller: any, body: any, deps: RotaDeps): Promise<RotaResult & { plan?: RotaPlan; teamId?: string; replaceRange?: any; skipped?: number }> {
+export async function runRotaPublish(db: any, uid: string, caller: any, body: any, deps: RotaDeps): Promise<RotaResult & {
+  plan?: RotaPlan; teamId?: string; replaceRange?: any; skipped?: number;
+  // for notifications (Part 2B): the duties as they were before this send, recipients, time of the send
+  existing?: any[]; roster?: Map<string, string>; teamName?: string; publishedAt?: string;
+}> {
   if (body?.dryRun === true) return { status: 400, body: { error: "Use the preview to check changes." } };
   const pre = await prepareRota(db, readQuery, uid, caller, body, deps);
   if (pre.ok === false) return pre.res;
@@ -394,7 +398,7 @@ export async function runRotaPublish(db: any, uid: string, caller: any, body: an
           publishedAt, // so the doctor's ErMate sees a change and tells them
         }, { merge: true });
       }
-      return { plan: p, teamId, replaceRange, skipped: prep.skipped, valid };
+      return { plan: p, teamId, replaceRange, skipped: prep.skipped, valid, existing, roster, teamName };
     });
     const plan: RotaPlan = out.plan;
     const assignments: CommittedAssignment[] = plan.upserts.map((u) => ({
@@ -405,6 +409,7 @@ export async function runRotaPublish(db: any, uid: string, caller: any, body: an
       status: 200,
       body: { success: true, saved: plan.upserts.length, skipped: out.skipped, doctors: new Set(out.valid.map((v: PublishShift) => v.doctorEmail)).size, counts: plan.counts, range: out.replaceRange, assignments },
       plan, teamId: out.teamId, replaceRange: out.replaceRange, skipped: out.skipped,
+      existing: out.existing, roster: out.roster, teamName: out.teamName, publishedAt,
     };
   } catch (e: any) {
     if (e?.status === 409) return { status: 409, body: { error: e.message, code: "ROTA_CHANGED" } };
