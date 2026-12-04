@@ -352,6 +352,7 @@ useEffect(() => {
           }
           if (!auth.currentUser) setLoginScreenMode("signup");
         });
+      }
     } else if (path.endsWith("/join") || path.endsWith("/invite")) {
       setLoginScreenMode("signup");
     }

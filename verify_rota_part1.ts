@@ -142,7 +142,8 @@ t("ErMate rota saved BEFORE Google Calendar", modal.indexOf("publishRota(rowsToS
 }
 t("ROTA-11: replace is OFF by default", /useState\(false\);\s*const \[rangeFrom/.test(modal));
 t("ROTA-11: replace needs both dates and lists every duty to cancel", /rota-replace-range/.test(modal) && /rota-cancel-list/.test(modal) && /Yes, cancel these duties/.test(modal));
-t("ROTA-11: replace is blocked when rows were not matched", /disabled=\{skipped > 0\}/.test(modal));
+// 4 Dec 2026: also blocked while grid names are undecided (same rule, wider).
+t("ROTA-11: replace is blocked when rows were not matched", /disabled=\{skipped > 0( \|\| undecidedNames\.length > 0)?\}/.test(modal));
 t("send screen shows what changes", /rota-change-preview/.test(modal));
 const svc = readFileSync("src/services/rotashifts.ts", "utf8");
 t("ROTA-10: client preview uses /rota/preview and stops on 404 (no fallback to publish)", /\/api\/team\/rota\/preview/.test(svc) && /status === 404/.test(svc) && !/dryRun/.test(svc));
