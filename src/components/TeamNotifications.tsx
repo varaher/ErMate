@@ -80,7 +80,7 @@ export function TeamNotifications() {
           </label>
         ))}
         {msg && <p className="text-[10px] text-slate-500">{msg}</p>}
-        <p className="text-[10px] text-slate-400">Pop-ups and reminders work while ErMate is open. Turning a kind off stops its pop-ups; it still appears in this list.</p>
+        <p className="text-[10px] text-slate-400">Pop-ups and reminders work while ErMate is open. When it is closed, Google Calendar reminds you if your team syncs the rota to Calendar (accept the first invite once). Turning a kind off stops its pop-ups; it still appears in this list.</p>
       </div>
     </div>
   );
