@@ -751,7 +751,17 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
         const existingTeam = String(existingMember.teamId || existingMember.hospitalId || "");
         const thisTeam = String(currentInv.teamId || currentInv.hospitalId || "");
         if (isActiveStatus(existingMember.status)) {
-          if (existingTeam === thisTeam) { outcome = "already_member"; return; }
+       if (existingTeam === thisTeam) {
+
+  if (existingMember.membershipVerified !== true) {
+    throw new Error(
+      "Your existing membership requires verification. Contact your Team Admin."
+    );
+  }
+
+  outcome = "already_member";
+  return;
+}   if (existingTeam === thisTeam) { outcome = "already_member"; return; }
           throw Object.assign(new Error(`You are already in ${existingMember.teamName || existingMember.hospitalName || "another team"}. Leave that team first to join this one.`), { code: "MEMBER_OTHER" });
         }
         if (existingMember.status === "pending_approval") {
@@ -2769,14 +2779,38 @@ router.get("/my-team", async (req: AuthRequest, res) => {
       });
     }
 
-    if (status !== "active" && status !== "active (joined)") {
-      return res.json({ hasTeam: false });
-    }
+    // Roster access requires an active, verified membership.
+if (!isActiveStatus(status)) {
+  return res.json({ hasTeam: false });
+}
 
-    const teamId = member.teamId || member.hospitalId || member.hospital;
-    if (!teamId) {
-      return res.json({ hasTeam: false });
-    }
+if (member.membershipVerified !== true) {
+  return res.status(403).json({
+    error: "Team membership has not been verified."
+  });
+}
+
+// Never resolve a roster using the hospital display name.
+const teamId = String(
+  member.hospitalId || member.teamId || ""
+).trim();
+
+if (!teamId) {
+  return res.status(409).json({
+    error: "Canonical team identity is missing."
+  });
+}
+
+if (
+  member.teamId &&
+  member.hospitalId &&
+  String(member.teamId).trim() !==
+    String(member.hospitalId).trim()
+) {
+  return res.status(409).json({
+    error: "Team identity mismatch. Contact ErMate support."
+  });
+}
 
     // Load team document
     let teamData: any = null;
@@ -2811,26 +2845,83 @@ router.get("/my-team", async (req: AuthRequest, res) => {
     membersSnap.docs.forEach((docSnap) => {
       const data = docSnap.data();
       const mStatus = String(data.status || "").trim().toLowerCase();
-      const item = {
-        id: docSnap.id,
-        uid: data.uid || docSnap.id,
-        name: data.name || (data.email ? data.email.split("@")[0] : "Clinician"),
-        email: data.email || "",
-        role: data.role || "Resident",
-        status: data.status || "active",
-        isTeamAdmin: isTeamAdmin(data),
-        teamRole: isTeamAdmin(data) ? "admin" : "member",
-        // TEAM-11: member rows carry the team's institutional status, never membershipVerified.
-        verificationStatus: teamData.verificationStatus || "unverified",
-        shift: data.shift || "Active",
-        joinedAt: data.joinedAt || data.createdAt
-      };
+      const verifiedActive =
+  isActiveStatus(mStatus) &&
+  data.membershipVerified === true;
 
-      if (mStatus === "active" || mStatus === "active (joined)") {
-        members.push(item);
-      } else if (mStatus === "pending_approval" && callerIsAdmin) {
-        pendingRequests.push(item);
-      }
+const admin = verifiedActive && isTeamAdmin(data);
+
+const item = {
+  id: docSnap.id,
+  uid: docSnap.id,
+
+  name:
+    data.name ||
+    (data.email ? data.email.split("@")[0] : "Clinician"),
+
+  email: data.email || "",
+  role: data.role || "",
+  status: data.status || "",
+
+  hospitalId: teamId,
+  teamId: teamId,
+
+  hospital:
+    teamData.hospitalName ||
+    data.hospital ||
+    "",
+
+  hospitalName:
+    teamData.hospitalName ||
+    data.hospitalName ||
+    "",
+
+  teamName:
+    teamData.teamName ||
+    data.teamName ||
+    "",
+
+  department:
+    data.department ||
+    teamData.department ||
+    "",
+
+  membershipVerified:
+    data.membershipVerified === true,
+
+  isTeamAdmin: admin,
+  isAdmin: admin,
+
+  teamRole: admin ? "admin" : "member",
+
+  isRotaManager:
+    verifiedActive &&
+    (
+      admin ||
+      data.isRotaManager === true ||
+      data.rotaManager === true
+    ),
+
+  verificationStatus:
+    teamData.verificationStatus || "unverified",
+
+  isInstitutionallyVerified:
+    teamData.isInstitutionallyVerified === true,
+
+  shift: data.shift || "",
+  joinedAt: data.joinedAt || data.createdAt || null,
+  requestedAt: data.requestedAt || null,
+  updatedAt: data.updatedAt || null
+};
+
+if (verifiedActive) {
+  members.push(item);
+} else if (
+  mStatus === "pending_approval" &&
+  callerIsAdmin
+) {
+  pendingRequests.push(item);
+}
     });
 
     return res.json({

@@ -11,7 +11,9 @@ import {
 } from "firebase/auth";
 import { doc, setDoc, getDoc } from "firebase/firestore";
 import { auth, db } from "../firebase";
-
+import {
+  clearPendingInvite
+} from "../lib/pendingInvite";
 interface SignUpViewProps {
   onSignUp: (profile: UserProfile) => void;
   onBackToLogin: () => void;
@@ -227,19 +229,9 @@ const [registeredEmail, setRegisteredEmail] =
      * It will be consumed only AFTER verified
      * sign-in.
      */
-    if (
-      activeInviteToken &&
-      !acceptOffer &&
-      typeof sessionStorage !== "undefined"
-    ) {
-      sessionStorage.removeItem(
-        "ermate_pending_invite_token"
-      );
-
-      sessionStorage.removeItem(
-        "ermate_pending_invite_hospital"
-      );
-    }
+    if (activeInviteToken && !acceptOffer) {
+  clearPendingInvite();
+}
 
     /*
      * Do NOT activate a hospital invitation yet.

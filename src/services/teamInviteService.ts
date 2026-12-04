@@ -664,15 +664,91 @@ export async function getJoinStatus(token: string): Promise<{ status: JoinStatus
 }
  
 /** Sends the join request with the doctor's designation. Success only when the server confirms THIS team's record. */
-export async function requestToJoin(token: string, role: string, teamId: string): Promise<{ outcome: string; status: string }> {
-  const res = await authenticatedFetch("/api/team/accept-invite", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: String(token).trim(), role }),
-  });
+export async function requestToJoin(
+  token: string,
+  role: string,
+  teamId: string
+): Promise<{
+  outcome: string;
+  status: string;
+}> {
+
+  const expectedTeamId =
+    String(teamId || "").trim();
+
+  if (!expectedTeamId) {
+    throw new Error(
+      "The invitation team could not be identified."
+    );
+  }
+
+  const res = await authenticatedFetch(
+    "/api/team/accept-invite",
+    {
+      method: "POST",
+
+      headers: {
+        "Content-Type": "application/json"
+      },
+
+      body: JSON.stringify({
+        token: String(token).trim(),
+        role
+      })
+    }
+  );
+
   const d = await res.json().catch(() => ({}));
-  if (!res.ok) { const e: any = new Error(d?.error || "Could not send the request."); e.code = d?.code; e.otherTeam = d?.otherTeam; throw e; }
-  if (teamId && d?.teamId && d.teamId !== teamId) throw new Error("The request was saved for a different team. Please contact support.");
-  if (d?.outcome !== "already_member" && d?.status !== "pending_approval") throw new Error("ErMate could not confirm your request. Try again.");
-  return { outcome: String(d.outcome || "requested"), status: String(d.status || "") };
+
+  if (!res.ok) {
+    const e: any = new Error(
+      d?.error || "Could not send the request."
+    );
+
+    e.code = d?.code;
+    e.otherTeam = d?.otherTeam;
+
+    throw e;
+  }
+
+  if (
+    d?.success !== true ||
+    String(d?.teamId || "").trim() !== expectedTeamId
+  ) {
+    throw new Error(
+      "ErMate could not confirm that the request was saved for this team."
+    );
+  }
+
+  const status =
+    String(d.status || "").trim().toLowerCase();
+
+  const outcome =
+    String(d.outcome || "");
+
+  if (outcome === "already_member") {
+    if (
+      status !== "active" &&
+      status !== "active (joined)"
+    ) {
+      throw new Error(
+        "Active membership could not be confirmed."
+      );
+    }
+
+  } else if (
+    !["requested", "already_pending"].includes(outcome) ||
+    status !== "pending_approval"
+  ) {
+    throw new Error(
+      "The join request could not be confirmed. Please check your membership status."
+    );
+  }
+
+  return {
+    outcome,
+    status
+  };
 }
  
 export async function cancelJoinRequest(): Promise<void> {

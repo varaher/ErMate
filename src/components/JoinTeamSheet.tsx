@@ -37,11 +37,71 @@ export default function JoinTeamSheet({ token, defaultRole = "", onClose, onOpen
     try {
       const s = await getJoinStatus(token);
       setStatus(s.status); setMyTeamName(s.myTeamName);
-    } catch (e: any) { setStatus("none"); setError(e?.message || ""); }
-  }, [token]);
-  useEffect(() => { load(); }, [load]);
+  } catch (e: any) {
+  setStatus(null);
 
-  const send = async () => {
+  setLoadError({
+    kind: "network",
+    error:
+      e?.message ||
+      "Unable to confirm your membership. Please try again."
+  });
+}
+  }, [token]);
+ useEffect(() => {
+  void load();
+}, [load]);
+
+// Keep approval status synchronized while waiting.
+// Stop polling when the screen closes or status changes.
+useEffect(() => {
+  if (status !== "pending_here") return;
+
+  let cancelled = false;
+  let checking = false;
+
+  const checkApproval = async () => {
+    if (checking || cancelled) return;
+
+    checking = true;
+
+    try {
+      const latest = await getJoinStatus(token);
+
+      if (cancelled) return;
+
+      setStatus(latest.status);
+      setMyTeamName(latest.myTeamName);
+      setError("");
+
+      if (latest.status !== "pending_here") {
+        onChanged?.();
+      }
+
+    } catch {
+      if (!cancelled) {
+        setError(
+          "Unable to check the latest approval status. Your request has not been cancelled."
+        );
+      }
+
+    } finally {
+      checking = false;
+    }
+  };
+
+  const timer = setInterval(() => {
+    void checkApproval();
+  }, 15000);
+
+  return () => {
+    cancelled = true;
+    clearInterval(timer);
+  };
+
+}, [status, token, onChanged]);
+
+const send = async () => {
     if (!card || !role) return;
     setBusy(true); setError("");
     try {
@@ -119,8 +179,53 @@ export default function JoinTeamSheet({ token, defaultRole = "", onClose, onOpen
                 <CheckCircle2 className="w-10 h-10 mx-auto text-emerald-500" />
                 <p className="text-base font-bold text-slate-900 dark:text-white">Request sent</p>
                 <p className="text-sm text-slate-500">Waiting for {card.adminName || "the Team Admin"} to approve. You'll get a notification in ErMate.</p>
-                <button type="button" onClick={() => onClose(false)} className={`${btn} bg-slate-900 dark:bg-white text-white dark:text-slate-900`}>OK</button>
-                <button type="button" onClick={cancelHere} disabled={busy} className="text-xs font-semibold text-rose-600">Cancel request</button>
+                <button
+  type="button"
+  disabled={busy}
+  onClick={async () => {
+    setBusy(true);
+
+    try {
+      const result = await getJoinStatus(token);
+
+      setStatus(result.status);
+      setMyTeamName(result.myTeamName);
+      setError("");
+
+      onChanged?.();
+
+    } catch (e: any) {
+      setError(
+        e?.message ||
+        "Could not check approval status."
+      );
+
+    } finally {
+      setBusy(false);
+    }
+  }}
+  className={`${btn} border border-indigo-300 text-indigo-600`}
+>
+  {busy ? "Checking…" : "Check approval status"}
+</button>
+
+<button
+  type="button"
+  onClick={() => onClose(false)}
+  className={`${btn} bg-slate-900 dark:bg-white text-white dark:text-slate-900`}
+>
+  OK
+</button>
+
+<button
+  type="button"
+  onClick={cancelHere}
+  disabled={busy}
+  className="text-xs font-semibold text-rose-600"
+>
+  Cancel request
+</button>
+
               </div>
             )}
 

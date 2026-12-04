@@ -70,7 +70,11 @@ import { AccessBanner, PaywallModal, TrialReminderModal, ProUpgradeHost } from "
 import { publishAccess } from "./lib/entitlements";
 import CoachMarks from "./components/CoachMarks";
 import NewPatientEntryMenu, { type EntryMethod, isTriageCategoryPending } from "./components/NewPatientEntryMenu";
-import { validateTeamInvite, previewInvite } from "./services/teamInviteService";
+import {
+  validateTeamInvite,
+  previewInvite,
+  getMyTeam
+} from "./services/teamInviteService";
 import JoinTeamSheet from "./components/JoinTeamSheet";
 import { savePendingInvite, loadPendingInvite, clearPendingInvite } from "./lib/pendingInvite";
 import { createQuickDischargeCase } from "./components/QuickDischargeIntake";
@@ -1133,8 +1137,13 @@ useEffect(() => {
       return () => clearTimeout(timer);
     }
   }, [savedBanner.visible]);
-  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
-  const [shifts, setShifts] = useState<any[]>([]);
+ const [teamMembers, setTeamMembers] =
+  useState<TeamMember[]>([]);
+
+const [teamRosterSyncMessage, setTeamRosterSyncMessage] =
+  useState<string | null>(null);
+
+const [shifts, setShifts] = useState<any[]>([]);
 
   // Hospital ER physical numbered-bed capacity.
   // Example: 30 means base locations 1..30.
@@ -1962,66 +1971,297 @@ const stored = loadPendingInvite();
       console.error("Error streaming quick paste patients:", error);
     });
 
-    // Stream Team Members
-    // READ-ONLY in the browser.
-    // Streamed ONLY for verified hospital team members or platform admins.
-    // Individual users must never attempt to stream or enumerate hospital members.
-    let unsubscribeTeam: () => void = () => {};
+    /// Stream Team Members
+// Canonical verified membership only.
+// Firestore live stream + authenticated backend recovery.
 
-      if (hasActiveHospitalTeam && userHospital) {
-      // FIX (team page stuck on "Individual"): teams made in the app are keyed by hospitalId // ← NEW
-      // (e.g. "team_…"), not by the hospital name. Query by hospitalId when the membership has one; // ← NEW
-      // older teams without hospitalId still match by hospital name. Matches firestore.rules checkActiveMember. // ← NEW
-      const teamKeyField: "hospitalId" | "hospital" = selfMembership?.hospitalId ? "hospitalId" : "hospital"; // ← NEW
-      const teamQuery = query(
-        collection(db, "team_members"),
-        where(teamKeyField, "==", userHospital) // ← CHANGED (was: where("hospital", "==", userHospital))
-      );
+let unsubscribeTeam: () => void = () => {};
 
-      listenerDiagnostics.trackSubscribe("team_members");
-      const unsub = onSnapshot(
-        teamQuery,
-        (snapshot) => {
-          const loadedTeam: TeamMember[] = [];
+const rosterUid = auth.currentUser?.uid || "";
 
-          snapshot.forEach((docSnap) => {
-            const data = docSnap.data() as TeamMember;
+const rosterTeamId = String(
+  selfMembership?.hospitalId ||
+  selfMembership?.teamId ||
+  ""
+).trim();
 
-            loadedTeam.push({
-              ...data,
-              id: data.id || docSnap.id
-            });
-          });
+if (
+  hasActiveHospitalTeam &&
+  rosterUid &&
+  rosterTeamId
+) {
+  let disposed = false;
+  let recoveryRunning = false;
+  let revision = 0;
 
-                  const filteredTeam = loadedTeam.filter((member) => {
-            const memberHospital = String( // ← CHANGED
-              (teamKeyField === "hospitalId" ? (member as any).hospitalId : member.hospital) || "" // ← CHANGED
-            )
-              .trim()
-              .toLowerCase();
+  let recoveryTimer:
+    ReturnType<typeof setInterval> | null = null;
 
-            return memberHospital === userHospitalLower;
-          });
+  const stillCurrent = () =>
+    !disposed &&
+    auth.currentUser?.uid === rosterUid;
 
-          setTeamMembers(filteredTeam);
-        },
-        (error) => {
-          console.warn(
-            "Team members listener unavailable:",
-            error?.message || error
-          );
-
-          setTeamMembers([]);
-        }
-      );
-      unsubscribeTeam = () => {
-        listenerDiagnostics.trackUnsubscribe("team_members");
-        unsub();
-      };
-    } else {
-      // Independent/individual users must not enumerate hospital membership records.
-      setTeamMembers([]);
+  const stopRecovery = () => {
+    if (recoveryTimer !== null) {
+      clearInterval(recoveryTimer);
+      recoveryTimer = null;
     }
+  };
+
+  const recoverRoster = async () => {
+    if (!stillCurrent() || recoveryRunning) return;
+
+    recoveryRunning = true;
+    const requestRevision = revision;
+
+    try {
+      const result = await getMyTeam();
+
+      if (
+        !stillCurrent() ||
+        requestRevision !== revision
+      ) {
+        return;
+      }
+
+      if (result.loadError) {
+        throw new Error(
+          "Could not synchronize team membership."
+        );
+      }
+
+      if (
+        result.hasTeam !== true ||
+        String(result.team?.id || "") !== rosterTeamId
+      ) {
+        throw new Error(
+          "Your current team membership could not be confirmed."
+        );
+      }
+
+      const members = Array.isArray(result.members)
+        ? result.members
+        : [];
+
+      const pending =
+        result.isTeamAdmin === true &&
+        Array.isArray(result.pendingRequests)
+          ? result.pendingRequests
+          : [];
+
+      const rows = [...members, ...pending];
+
+      const safeRows = rows.filter((m: any) => {
+        if (
+          String(m.hospitalId || m.teamId || "") !==
+          rosterTeamId
+        ) {
+          return false;
+        }
+
+        if (isActiveMembershipStatus(m.status)) {
+          return m.membershipVerified === true;
+        }
+
+        return (
+          result.isTeamAdmin === true &&
+          isPendingApprovalStatus(m.status)
+        );
+      });
+
+      const uniqueRows = Array.from(
+        new Map(
+          safeRows.map((m: any) => [m.id, m])
+        ).values()
+      ) as TeamMember[];
+
+      setTeamMembers(uniqueRows);
+      setTeamRosterSyncMessage(null);
+
+    } catch (error) {
+      if (
+        !stillCurrent() ||
+        requestRevision !== revision
+      ) {
+        return;
+      }
+
+      // Do not retain potentially unauthorized roster data.
+      // Do not present this as a confirmed empty team.
+      setTeamMembers([]);
+
+      setTeamRosterSyncMessage(
+        "Unable to synchronize your team. Retrying automatically."
+      );
+
+      console.warn(
+        "Team roster recovery failed:",
+        error instanceof Error
+          ? error.message
+          : "Unknown error"
+      );
+
+    } finally {
+      recoveryRunning = false;
+    }
+  };
+
+  const startRecovery = () => {
+    if (!stillCurrent()) return;
+
+    void recoverRoster();
+
+    if (recoveryTimer === null) {
+      recoveryTimer = setInterval(() => {
+        void recoverRoster();
+      }, 30000);
+    }
+  };
+
+  const canReviewPending =
+    selfMembership?.isTeamAdmin === true ||
+    selfMembership?.isAdmin === true ||
+    selfMembership?.teamRole === "admin" ||
+    [
+      "hod",
+      "hod / department lead",
+      "hod / shift lead"
+    ].includes(
+      String(selfMembership?.role || "")
+        .trim()
+        .toLowerCase()
+    );
+
+  setTeamMembers([]);
+  setTeamRosterSyncMessage(
+    "Synchronizing your team…"
+  );
+
+  const teamQuery = query(
+    collection(db, "team_members"),
+    where("hospitalId", "==", rosterTeamId)
+  );
+
+  listenerDiagnostics.trackSubscribe(
+    "team_members"
+  );
+
+  const unsub = onSnapshot(
+    teamQuery,
+
+    { includeMetadataChanges: true },
+
+    (snapshot) => {
+      if (!stillCurrent()) return;
+
+      // Cached data cannot establish current membership.
+      if (snapshot.metadata.fromCache) {
+        setTeamRosterSyncMessage(
+          "Checking the latest team membership…"
+        );
+
+        startRecovery();
+        return;
+      }
+
+      // Invalidate any older recovery response.
+      revision++;
+      stopRecovery();
+
+      const loadedTeam: TeamMember[] = [];
+
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data() as TeamMember;
+
+        if (
+          String(data.hospitalId || "") !==
+          rosterTeamId
+        ) {
+          return;
+        }
+
+        const active =
+          isActiveMembershipStatus(data.status) &&
+          data.membershipVerified === true;
+
+        const pending =
+          canReviewPending &&
+          isPendingApprovalStatus(data.status);
+
+        if (!active && !pending) return;
+
+        loadedTeam.push({
+          ...data,
+          id: docSnap.id
+        });
+      });
+
+      // The current verified member must exist
+      // in their own authoritative roster.
+      const selfPresent = loadedTeam.some(
+        (m) =>
+          m.id === rosterUid &&
+          m.membershipVerified === true &&
+          isActiveMembershipStatus(m.status)
+      );
+
+      if (!selfPresent) {
+        setTeamMembers([]);
+        setTeamRosterSyncMessage(
+          "Confirming team membership…"
+        );
+
+        startRecovery();
+        return;
+      }
+
+      setTeamMembers(loadedTeam);
+      setTeamRosterSyncMessage(null);
+    },
+
+    (error) => {
+      if (!stillCurrent()) return;
+
+      revision++;
+
+      console.warn(
+        "Team members listener unavailable:",
+        error?.message || error
+      );
+
+      // Fail closed until backend revalidates membership.
+      setTeamMembers([]);
+
+      setTeamRosterSyncMessage(
+        "Reconnecting to your team…"
+      );
+
+      startRecovery();
+    }
+  );
+
+  unsubscribeTeam = () => {
+    disposed = true;
+    revision++;
+
+    stopRecovery();
+
+    listenerDiagnostics.trackUnsubscribe(
+      "team_members"
+    );
+
+    unsub();
+  };
+
+} else {
+  setTeamMembers([]);
+
+  setTeamRosterSyncMessage(
+    hasActiveHospitalTeam
+      ? "Canonical team identity is missing. Contact ErMate support."
+      : null
+  );
+}
 
     // Stream Hospital Subscription & Shifts Configuration
     let unsubscribeSub: () => void = () => {};
@@ -2325,7 +2565,12 @@ const stored = loadPendingInvite();
     selfMembership?.hospitalId,
     selfMembership?.hospital,
     selfMembership?.status,
-    selfMembership?.membershipVerified
+selfMembership?.membershipVerified,
+selfMembership?.teamId,
+selfMembership?.role,
+selfMembership?.isTeamAdmin,
+selfMembership?.isAdmin,
+selfMembership?.teamRoled
   ]);
 
   // View controllers
@@ -6839,22 +7084,15 @@ const handleSignOut = async () => {
     // 1-5. Clear all account-specific and patient-bearing state.
     clearAccountScopedState(signingOutUid);
 
-    // Pending invitation tokens are cleared only on an explicit sign-out
-    // (not on auth loss, which happens during the email-verification flow).
-    try {
-      sessionStorage.removeItem(
-        "ermate_pending_invite_token"
-      );
+    // Clear both old session storage and new local storage.
+// Never retain the previous doctor's invite after explicit sign-out.
 
-      sessionStorage.removeItem(
-        "ermate_pending_invite_hospital"
-      );
-    } catch (storageErr) {
-      console.warn(
-        "Unable to clear local sign-out state:",
-        storageErr
-      );
-    }
+clearPendingInvite();
+
+setActiveInviteToken("");
+setInitialHospital("");
+setInviteValidationError("");
+setTeamRosterSyncMessage(null);
 
     // 6. Finally terminate Firebase authentication.
     await signOut(auth);
@@ -7977,8 +8215,46 @@ const handleSignOut = async () => {
 
               {activeTab === "learn" && <LearnView onNavigateToTab={navigateToTab} isDarkMode={isDarkMode} />}
 
-              {activeTab === "team" && (FEATURES.teamsLaunch || FEATURES.teamsForIndividuals || isVerifiedTeamUser) && (
-                <ProfileSettingsView
+{activeTab === "team" &&
+  (FEATURES.teamsLaunch ||
+    FEATURES.teamsForIndividuals ||
+    isVerifiedTeamUser) && (
+
+  teamRosterSyncMessage ? (
+
+    <div className="mx-auto max-w-lg p-5">
+      <div className="rounded-2xl border border-amber-200
+                      bg-white dark:bg-slate-900 p-5
+                      space-y-3">
+
+        <h3 className="font-bold text-slate-900 dark:text-white">
+          Team synchronization
+        </h3>
+
+        <p className="text-sm text-slate-600 dark:text-slate-300">
+          {teamRosterSyncMessage}
+        </p>
+
+        <p className="text-xs text-slate-500">
+          Your membership and join requests have not
+          been deleted.
+        </p>
+
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="px-4 py-2 rounded-xl bg-indigo-600
+                     text-white text-sm font-bold"
+        >
+          Try again
+        </button>
+
+      </div>
+    </div>
+
+  ) : (
+
+    <ProfileSettingsView
                   initialSubSection="team"
                   profile={profile}
                   cases={cases}
@@ -8008,11 +8284,12 @@ const handleSignOut = async () => {
                   onStartDutySession={handleStartDutySession}
                   onEndDutySession={handleEndDutySession}
                   erPhysicalBedCapacity={erPhysicalBedCapacity}
-                  onUpdateBedCapacity={handleUpdateErPhysicalBedCapacity}
-                />
-              )}
+                 onUpdateBedCapacity={handleUpdateErPhysicalBedCapacity}
+/>
+  )
+)}
 
-              {activeTab === "logbook" && (
+{activeTab === "logbook" && (
                 <ProfileSettingsView
                   initialSubSection="logbook"
                   profile={profile}
