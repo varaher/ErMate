@@ -78,6 +78,7 @@ import { stripDayMarkersDeep } from "./server/dayMarkers.ts";
 import { isIcuPayload, buildIcuRoundsPrompt, ICU_ROUNDS_SYSTEM, buildIcuDiscussSystem } from "./server/icuDiscussPrompt.ts";
 import { isOpdPayload, buildOpdDiscussSystem } from "./server/opdDiscussPrompt.ts";
 import { toSafeHandoverAiInput, getOriginalHandoverIdentity } from "./server/handoverAiInput.ts";
+import { GEMINI_PRO_MODEL } from "./server/handover.ts"; // one Gemini Pro name (gemini-2.5-pro was shut down 16 Oct 2026)
 import { convertAndChunkAudioToWav } from "./server/audioConvert.ts";
 import { sarvamSpeechToText, sarvamSpeechToTextTranslate, isErMateAvailable } from "./server/sarvamClient.ts";
 import { extractExplicitDischargeContext, isMedicationSupportedInContext } from "./server/dischargeSummary.ts";
@@ -1780,7 +1781,7 @@ app.post("/api/handover-chat", requireAuth, meterCredits("handover_chat", () => 
     }
 
     const ai = getAI();
-    const geminiCandidates = ["gemini-2.5-pro"];
+    const geminiCandidates = [GEMINI_PRO_MODEL];
     
     for (const modelCandidate of geminiCandidates) {
       try {
@@ -3448,7 +3449,7 @@ app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_comp
     } catch (sonnetError) {
       console.warn("[compile-sheet] Claude Sonnet unavailable, falling back to Gemini Pro:", sonnetError);
       const geminiResponse = await ai.models.generateContent({
-        model: "gemini-2.5-pro",
+        model: GEMINI_PRO_MODEL,
         contents: prompt,
         config: {
           responseMimeType: "application/json",

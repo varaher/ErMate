@@ -22,7 +22,8 @@ t("no retired Gemini 1.5 Pro id anywhere in server code", () => {
   }
 });
 t("Gemini Pro fallback is still Pro-tier, never Flash", () => {
-  const m = hs.match(/GEMINI_PRO:\s*'([^']+)'/);
+  // 4 Dec 2026: the name now lives in GEMINI_PRO_MODEL (default after gemini-2.5-pro was shut down).
+  const m = hs.match(/GEMINI_PRO_MODEL\s*=[^;]*'([^']+)'/);
   assert.ok(m && /pro/.test(m[1]) && !/flash/i.test(m[1]));
 });
 

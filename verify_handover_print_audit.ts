@@ -7,8 +7,9 @@ import { readFileSync } from "node:fs";
 import {
   extractHandoverIdentity, vitalsOnly, extractBystanderUpdate, isExamFragment, isNarrativeFragment, isPlanInstruction, hasDocumentedResult,
   isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows,
+  labResultsFrom, doneToDoText, isEmptyDoneToDo,
 } from "./src/utils/handoverAssessment";
-import { classifyAiFailure, summarizeAiFailures, extractPatientNameAndTimestamp, orderEMREntries, preprocessEMR, parseEntryTime } from "./server/handover";
+import { classifyAiFailure, summarizeAiFailures, extractPatientNameAndTimestamp, orderEMREntries, preprocessEMR, parseEntryTime, GEMINI_PRO_MODEL } from "./server/handover";
 
 let passed = 0;
 const t = (n: string, f: () => void) => { f(); passed++; console.log(`✓ ${n}`); };
@@ -41,7 +42,7 @@ t("investigations: ABCDE exam and history narrative are not results; echo findin
 
 t("vitals: only recognised vital signs (no 'logroll …', 'L/E face …')", () => {
   assert.equal(vitalsOnly("Temp: 96.5°F , ;logroll no spinal tenderness or deformity , L/E face- A 3x8 .3 x cm laceration on forehead."), "Temp 96.5°F");
-  assert.equal(vitalsOnly("BP 130/80 HR 96 SpO2 97 % RR 20 GRBS 105 GCS E4 V5 M6 Temp 99.5 F"), "BP 130/80 · HR 96 · SpO2 97% · RR 20 · Temp 99.5°F · GRBS 105 · GCS E4V5M6");
+  assert.equal(vitalsOnly("BP 130/80 HR 96 SpO2 97 % RR 20 GRBS 105 GCS E4 V5 M6 Temp 99.5 F"), "BP 130/80 · HR 96 · SpO2 97% · RR 20 · Temp 99.5°F · GRBS 105 · GCS 15 (E4V5M6)");
   assert.equal(vitalsOnly("L/E: laceration"), "");
 });
 
@@ -68,7 +69,7 @@ t("AI failure is shown with its reason, never as a fake to-do item", () => {
 t("sheet date is always today; empty PMH prints 'Not documented'", () => {
   const hv = src("src/components/HandoverView.tsx");
   assert.equal((hv.match(/date: new Date\(\)\.toLocaleDateString\('en-GB'\) \}\)\)/g) || []).length, 2);
-  assert.match(hv, /row\.history && row\.history\.trim\(\) \? <HighlightedHandoverText text=\{row\.history\} \/> : <span className="italic text-slate-500">Not documented<\/span>/);
+  assert.match(hv, /row\.history && row\.history\.trim\(\) \? <HighlightedHandoverText text=\{row\.history\} \/> : nd/);
 });
 
 
@@ -181,4 +182,44 @@ t("P2 preprocess keeps clinical values on device / ABG lines; still drops pure n
   assert.doesNotMatch(out, /NASAL PRONGS 2|VIP SCORE|WATERLOW/);
 });
 
-console.log(`\n${passed}/20 printed-handover checks passed`);
+// ── 4 Dec test run (dictated paragraphs, AI failed) ─────────
+const DKA = "49year -old male presented with complaints of multiple episodes of vomiting from today morning. Airway patent, breathing respiratory rate 24, saturation 98% room air, chest bilateral equal, circulation CRT less than 2 seconds Heart rate 1017 BP 130, 90, peripheral pulses present. Disability: E4 V5 M6, pupils reactive. GRBS 520, gram positive, exposure, temperature 97.8 degrees Fahrenheit. Adjuvants primary VBG pH 7.40, pCO2 31.3, bicarb 19.1, lactate 18.9, sodium 126, corrected sodium 135, potassium 4.3, lactate of 18.9, creatinine 1.18. History of presenting illness: vomiting. Disposition ER observation, differential diagnosis DKA, HHS, ER resident Dr Salih ER consultant Dr. Sharukh prepare case sheet.";
+t("T1 dictated '49year -old male' is 49M; still no name, no bed", () => {
+  const id = extractHandoverIdentity(DKA);
+  assert.equal(id.ageGender, "49M");
+  assert.equal(id.bed, null);
+  assert.equal(id.name, "Bed not documented");
+});
+t("T2 dictated vitals: 'respiratory rate 24', 'saturation 98%', 'BP 130, 90', 'heart rate of 130'; garbled 'Heart rate 1017' not read", () => {
+  const v = vitalsOnly(DKA);
+  assert.match(v, /BP 130\/90/); assert.match(v, /SpO2 98%/); assert.match(v, /RR 24/);
+  assert.doesNotMatch(v, /HR/);
+  assert.match(vitalsOnly("heart rate of 130 per minute, saturation 86, BP 160/100"), /BP 160\/100 · HR 130 · SpO2 86%/);
+});
+t("T3 inline VBG / lab values become results (latest wins); corrected Na kept apart", () => {
+  const r = Object.fromEntries(labResultsFrom(DKA).map((x) => [x.testName, x.result]));
+  assert.deepEqual([r.pH, r.pCO2, r.HCO3, r.Lactate, r.Na, r["Corrected Na"], r.K, r.Creatinine], ["7.40", "31.3", "19.1", "18.9", "126", "135", "4.3", "1.18"]);
+  assert.equal(r.Hb, undefined, "not mentioned stays not mentioned");
+});
+t("T4 'differential diagnosis DKA, HHS, ER resident …' → 'Differential: DKA, HHS'", () => {
+  assert.equal(documentedDiagnosisFrom(DKA), "Differential: DKA, HHS");
+  assert.equal(documentedDiagnosisFrom("Imp: ACS\nprovisional diagnosis sepsis"), "ACS");
+  assert.equal(documentedDiagnosisFrom("Chest pain since 2 hours"), null);
+});
+t("T5 no empty 'Done: | To Do:' line; vitals are not a 'done' task; no invented story", () => {
+  assert.equal(doneToDoText([], []), "");
+  assert.equal(doneToDoText(["ECG done"], []), "Done: ECG done");
+  assert.equal(isEmptyDoneToDo("Done:  | To Do: "), true);
+  const ui = src("src/components/HandoverView.tsx");
+  assert.doesNotMatch(ui, /doneItems\.push\(`✓ Vitals:/);
+  assert.doesNotMatch(ui, /"Clinical story recorded\."|"Presenting complaint recorded\."/);
+});
+t("T6 Gemini Pro name: gemini-2.5-pro (shut down 16 Oct 2026) is no longer called; never Flash", () => {
+  assert.equal(GEMINI_PRO_MODEL, process.env.GEMINI_PRO_MODEL?.trim() || "gemini-3.1-pro-preview");
+  assert.doesNotMatch(GEMINI_PRO_MODEL, /flash/i);
+  for (const f of ["server/handover.ts", "server/mortalityAudit.ts"]) {
+    assert.doesNotMatch(src(f).replace(/\/\/.*$/gm, ""), /["']gemini-2\.5-pro["']/, f);
+  }
+});
+
+console.log(`\n${passed}/26 printed-handover checks passed`);

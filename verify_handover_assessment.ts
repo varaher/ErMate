@@ -37,6 +37,7 @@ t("missing diagnosis reads 'Not yet documented' (never guessed)", /Not yet docum
 
 const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
 t("both handover paths use the block format", (hv.match(/\{ diagnosis: /g) || []).length >= 2);
-t("section 4 renders the block view", hv.includes("<AssessmentBlocksView text={row.assessment} />"));
+// Card V3 (4 Dec 2026): section 4 was split into "3 · Diagnosis" and "5 · Results"; old one-box text is split on display.
+t("old one-box assessment is split into the V3 sections", hv.includes("splitLegacyAssessment(row.assessment)"));
 t("diagnosis text is no longer scanned as an investigation (new path)", /if \(blocks\) \{[\s\S]{0,400}splitFragments\(rawText\)/.test(hv));
 console.log(`\n${n} handover assessment checks run.`);

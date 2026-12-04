@@ -8,6 +8,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { GoogleGenAI } from "@google/genai";
 import { deidentifyText } from "./deidentify.ts";
+import { GEMINI_PRO_MODEL } from "./handover.ts";
 import { 
   Document, Packer, Paragraph, TextRun, HeadingLevel, Table, TableRow, TableCell, 
   WidthType, BorderStyle, AlignmentType, ShadingType 
@@ -370,10 +371,10 @@ export async function generateMortalityAudit(
   // matching the hard-refuse pattern in handover.ts.
   if (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim() !== "") {
     try {
-      console.log("[MortalityAudit] Attempting fallback model: gemini-2.5-pro...");
+      console.log(`[MortalityAudit] Attempting fallback model: ${GEMINI_PRO_MODEL}...`);
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
       const response = await ai.models.generateContent({
-        model: "gemini-2.5-pro",
+        model: GEMINI_PRO_MODEL,
         contents: prompt,
         config: {
           temperature: 0.0,

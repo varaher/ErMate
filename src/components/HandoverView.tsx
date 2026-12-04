@@ -3,7 +3,7 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
-import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows } from "../utils/handoverAssessment";
+import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
 import { formatAge } from "../utils/ageLabel";
@@ -87,7 +87,18 @@ interface HandoverTableRow {
   bystander: string;
   vitals?: string;
   alerts?: string;
+  /** Acceptance V3: items the clinician must confirm before acting (never auto-corrected). */
+  checks?: string;
+  // Card V3 (two-column layout). Optional: older saved rows fall back to `assessment` / `history`.
+  diagnosis?: string;
+  allergies?: string;
+  abcde?: string;
+  results?: string;
+  investigationsSent?: string;
+  disposition?: string;
 }
+
+const V3_INPUT = "bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-800 p-1.5 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[32px]";
 
 interface AutoResizeTextareaProps {
   value: string;
@@ -1799,7 +1810,11 @@ function extractLatestVitalsWithTime(
       // actually extracted (card diagnosis, or an explicit "PROVISIONAL DIAGNOSIS:" in the SBAR situation).
       const sbarDx = (qp.structuredSBAR?.situation || "").match(/^\s*PROVISIONAL\s+DIAGNOSIS:\s*(.+)$/is);
       // A labelled "Imp:/Diagnosis:" line in the notes is the documented diagnosis when the AI gave none.
-      const dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || documentedDiagnosisFrom(qp.rawNotes) || "").trim();
+      const cardDiffs: string[] = Array.isArray((card as any)?.differentials) ? (card as any).differentials : [];
+      let dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || documentedDiagnosisFrom(qp.rawNotes) || "").trim();
+      // A differential is never promoted to the diagnosis: shown labelled, as dictated.
+      if (/^Differential:/i.test(dxText)) dxText = `Not documented · Differentials (as dictated): ${dxText.replace(/^Differential:\s*/i, "")}`;
+      else if (!dxText && cardDiffs.length) dxText = `Not documented · Differentials (as dictated): ${cardDiffs.join(", ")}`;
 
       const chronoNotes = qp.rawNotes && qp.rawNotes.trim().length > 0
         ? qp.rawNotes.split(/\n\s*\n+/).map(l => l.trim()).filter(l => l.length > 0).join("\n\n")
@@ -1808,7 +1823,9 @@ function extractLatestVitalsWithTime(
       const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, fullInvText: invsFullText } = extractChronologicalInvestigationsAndAlerts(
         qp.rawNotes || "",
         `PROVISIONAL DIAGNOSIS: ${dxText || "Not yet documented"}${ass ? `\nASSESSMENT: ${ass}` : ""}`,
-        [],
+        // When the AI summary failed, lab values written in the note ("VBG pH 7.45, lactate 3.4 …") are listed as
+        // results — explicit name + number pairs only.
+        ((card as any)?.extractionStatus === "failed" || (card as any)?.isHeuristicFallback) ? labResultsFrom(qp.rawNotes).map((r, i): InvestigationItem => ({ id: `lab-${i}`, testName: r.testName, result: r.result, orderTime: "", resultTime: "" })) : [],
         { diagnosis: dxText || "Not yet documented", assessmentSource: /^\s*Vitals:/i.test(ass || "") ? "" : ass }
       );
 
@@ -1823,10 +1840,12 @@ function extractLatestVitalsWithTime(
       let bystanderQP = card?.bystander && !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\blmp\b/i.test(card.bystander) ? card.bystander : "";
       if (!bystanderQP) bystanderQP = extractBystanderUpdate(`${qp.rawNotes || ''}\n${qp.structuredSBAR?.recommendation || ''}`) || "";
       const doneItems: string[] = [];
+      const oshRx: string[] = Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [];
+      if (oshRx.length) doneItems.push(`OSH (before arrival): ${oshRx.join("; ")}`);
       if (card?.done && card.done.length > 0) {
-        card.done.forEach(d => doneItems.push(`✓ ${d}`));
+        card.done.forEach(d => doneItems.push(/^Ordered:/i.test(String(d)) ? `□ ${d}` : `✓ ${d}`));
       } else {
-        if (qpVitalsReal) doneItems.push(`✓ Vitals: ${qpVitalsReal}`);
+        // Vitals are shown in LATEST VITALS — they are not a completed task.
         if (planDoneLabsText) doneItems.push(planDoneLabsText);
       }
 
@@ -1834,7 +1853,7 @@ function extractLatestVitalsWithTime(
       const realToDo = (card?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
       if (realToDo.length > 0) {
         toBeDoneText = realToDo.map(t => `□ ${t}`).join("\n");
-      } else if (qp.structuredSBAR?.recommendation) {
+      } else if (qp.structuredSBAR?.recommendation && !isEmptyDoneToDo(qp.structuredSBAR.recommendation)) {
         toBeDoneText = `□ ${qp.structuredSBAR.recommendation}`;
       }
 
@@ -1862,8 +1881,30 @@ function extractLatestVitalsWithTime(
         planDone: doneItems.join("\n"),
         planToBeDone: toBeDoneText,
         bystander: bystanderQP,
-        vitals: card?.vitalsNow || extractLatestVitalsWithTime(undefined, undefined, `${qp.vitals || ''}\n${qp.rawNotes || ''}`),
-        alerts: alertsText
+        vitals: withImplausibleVitals(card?.vitalsNow || extractLatestVitalsWithTime(undefined, undefined, `${qp.vitals || ''}\n${qp.rawNotes || ''}`), qp.rawNotes || ""),
+        alerts: alertsText,
+        // Check before acting: the AI's + ErMate's own rule-based flags (server merged); the notes are re-checked here
+        // so an older saved card also gets them.
+        checks: checksText(Array.isArray((card as any)?.clarifications) && (card as any).clarifications.length
+          ? (card as any).clarifications : detectHandoverChecks(qp.rawNotes || "")),
+        // Card V3 fields — from the AI card when it has them, else read from the notes (deterministic, as dictated).
+        ...(() => {
+          const facts = buildHandoverFacts(qp.rawNotes || "");
+          const legacy = splitLegacyAssessment(formattedAssessment || "");
+          const awaited: string[] = Array.isArray((card as any)?.investigationsAwaited) && (card as any).investigationsAwaited.length
+            ? (card as any).investigationsAwaited : facts.investigationsAwaited;
+          const aiAbcde = (card as any)?.initialPresentation?.abcdeArrival;
+          return {
+            diagnosis: dxText || "Not documented",
+            allergies: allergyFrom(qp.rawNotes) || "",
+            abcde: abcdeFrom(qp.rawNotes) || (typeof aiAbcde === "string" ? aiAbcde : ""),
+            results: legacy.results || facts.results.map((r) => `${r.testName} ${r.result}`).join(" · "),
+            investigationsSent: awaited.join(", ") || legacy.listed,
+            disposition: (card as any)?.disposition || facts.disposition || "",
+            // "Await: …" lines are already shown in the sent-tests section.
+            planToBeDone: toBeDoneText.split("\n").filter((l) => !/^\W*Await:/i.test(l)).join("\n"),
+          };
+        })(),
       };
     });
 
@@ -2093,6 +2134,25 @@ function extractLatestVitalsWithTime(
     document.body.removeChild(link);
   };
 
+  // Card V3: one header + edit toggle per section, and one editable text cell.
+  const v3Head = (row: HandoverTableRow, field: keyof HandoverTableRow, label: string, tone = "text-indigo-800 dark:text-indigo-300") => (
+    <div className="flex items-center justify-between mb-1">
+      <span className={`text-[10.5px] font-black uppercase tracking-wider font-mono ${tone}`}>{label}</span>
+      <button type="button" onClick={() => toggleCellEditing(row.id, String(field))}
+        className="no-print text-[10px] text-slate-500 hover:text-slate-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900/40 cursor-pointer">
+        {editingCells[`${row.id}_${String(field)}`] ? (<><Check className="w-3 h-3 text-emerald-600" /> Done</>) : (<><Pencil className="w-2.5 h-2.5" /> Edit</>)}
+      </button>
+    </div>
+  );
+  const v3Cell = (row: HandoverTableRow, field: keyof HandoverTableRow, label: string, view: React.ReactNode, editValue?: string) => (
+    <div className="p-2.5 min-w-0">
+      {v3Head(row, field, label)}
+      {editingCells[`${row.id}_${String(field)}`] ? (
+        <AutoResizeTextarea value={editValue ?? String((row as any)[field] ?? "")} onChange={(e) => handleUpdateCell(row.id, field, e.target.value)} className={V3_INPUT} />
+      ) : view}
+    </div>
+  );
+
   const handleUpdateCell = (id: string, field: keyof HandoverTableRow, value: string) => {
     setEditableRows(prev => prev.map(row => row.id === id ? { ...row, [field]: value } : row));
 
@@ -2197,8 +2257,9 @@ function extractLatestVitalsWithTime(
             inERSince: resolvedTime,
             status: parsed.patientLabel?.status || ((parsed.triage && String(parsed.triage || "").includes("P1")) ? 'critical' : 'unstable')
           },
-          presentingComplaint: parsed.presentingComplaint || "Presenting complaint recorded.",
-          story: parsed.story || parsed.structuredSBAR?.situation || "Clinical story recorded.",
+          // Rule 8: nothing invented — an empty field stays empty / "Not documented".
+          presentingComplaint: parsed.presentingComplaint || "Not documented",
+          story: parsed.story || parsed.structuredSBAR?.situation || "",
           pmh: parsed.pmh || parsed.structuredSBAR?.background || null,
           diagnosis: parsed.diagnosis || parsed.structuredSBAR?.situation || "",
           done: Array.isArray(parsed.done) ? parsed.done : [],
@@ -2207,7 +2268,11 @@ function extractLatestVitalsWithTime(
           criticalAlerts: Array.isArray(parsed.criticalAlerts) ? parsed.criticalAlerts : [],
           alertBanner: parsed.alertBanner || undefined,
           bystander: parsed.bystander || null,
-          alertRow: parsed.alertRow || (parsed.vitals ? `⚠ ${parsed.vitals}` : "⚠ Active ER evaluation")
+          alertRow: parsed.alertRow || (parsed.vitals ? `⚠ ${parsed.vitals}` : "⚠ Active ER evaluation"),
+          // Kept so the card knows it is an unverified draft (AI failed) and can use the note-only fallbacks.
+          ...({ extractionStatus: resData.extractionStatus || parsed.extractionStatus || "complete", isHeuristicFallback: !!(resData.isHeuristicFallback || parsed.isHeuristicFallback),
+                differentials: parsed.differentials || [], outsideHospitalTreatment: parsed.outsideHospitalTreatment || [],
+                clarifications: parsed.clarifications || [], investigationsAwaited: parsed.investigationsAwaited || [], timeline: parsed.timeline || [] } as any)
         };
 
         // 2. Automatically save the parsed patient to quickPasteList
@@ -2218,13 +2283,13 @@ function extractLatestVitalsWithTime(
           ageGender: resolvedAgeSex,
           triage: parsed.triage || (handoverCardData.patientLabel.status === 'critical' ? "P1 (Immediate)" : "P2 (Urgent)"),
           vitals: handoverCardData.vitalsNow || parsed.vitals || "Not documented",
-          presentingComplaint: handoverCardData.presentingComplaint || (userText ? userText.substring(0, 150) : "Presenting complaint recorded."),
+          presentingComplaint: handoverCardData.presentingComplaint || (userText ? userText.substring(0, 150) : "Not documented"),
           rawNotes: parsed.rawNotes || userText || "Pasted clinical notes",
           structuredSBAR: parsed.structuredSBAR || {
             situation: handoverCardData.story || "",
             background: handoverCardData.pmh || "",
             assessment: handoverCardData.vitalsNow || "",
-            recommendation: `Done: ${handoverCardData.done.join(', ')} | To Do: ${handoverCardData.toBeDone.join(', ')}`
+            recommendation: doneToDoText(handoverCardData.done, handoverCardData.toBeDone)
           },
           handoverCardData
         };
@@ -2332,7 +2397,7 @@ function extractLatestVitalsWithTime(
           inERSince: extractedFallback.time,
           status: 'unstable'
         },
-        presentingComplaint: userText ? userText.substring(0, 150) : "Presenting complaint recorded.",
+        presentingComplaint: userText ? userText.substring(0, 150) : "Not documented",
         story: userText ? userText.substring(0, 200) : "Clinical evaluation in progress.",
         pmh: pmhM ? pmhM[1].trim() : null,
         diagnosis: diagM ? diagM[1].trim() : "",
@@ -3371,268 +3436,130 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                     </div>
                   </div>
 
-                  {/* 2. PRESENTING COMPLAINT & INITIAL ASSESSMENT CHRONOLOGICAL NOTES */}
-                  <div className="border-b border-slate-300 dark:border-slate-800 divide-y divide-slate-300 dark:divide-slate-800">
-                    {/* PRESENTING COMPLAINT: Full width · Short · Clean */}
-                    <div className="p-3 bg-amber-50/30 dark:bg-amber-950/10 print-section">
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-amber-200 dark:border-amber-900/30">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-amber-800 dark:text-amber-400 font-mono">
-                          PRESENTING COMPLAINT
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "complaints")}
-                          className="no-print text-[10px] text-amber-700 dark:text-amber-400 hover:text-amber-900 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-amber-100 dark:hover:bg-amber-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_complaints`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_complaints`] ? (
-                        <AutoResizeTextarea
-                          value={row.complaints}
-                          onChange={(e) => handleUpdateCell(row.id, "complaints", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-amber-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[40px]"
-                          placeholder="Altered sensorium x 1 month..."
-                        />
-                      ) : (
-                        <div className="text-xs font-sans whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-white/60 dark:bg-slate-900/40 p-2 rounded border border-amber-100 dark:border-amber-950/30">
-                          <HighlightedHandoverText text={row.complaints} />
+                  {/* ── HANDOVER CARD V3 (final layout, 4 Dec 2026): two columns, same card on screen, sheet print and booklet ── */}
+                  {(() => {
+                    const legacy = splitLegacyAssessment(row.assessment);
+                    const dx = (row.diagnosis ?? legacy.diagnosis ?? "").trim();
+                    // Older cards: the free "ASSESSMENT" note had no section of its own — kept under the diagnosis.
+                    const legacyNote = row.diagnosis === undefined ? legacy.note.trim() : "";
+                    const results = (row.results ?? legacy.results ?? "").trim();
+                    const sent = (row.investigationsSent ?? legacy.listed ?? "").trim();
+                    const tiles = vitalTiles(row.vitals);
+                    const checkCount = (row.checks || "").split("\n").filter((l) => l.trim()).length;
+                    const nd = <span className="italic text-slate-500">Not documented</span>;
+                    return (
+                      <div className="print-section text-xs leading-relaxed">
+                        {/* Row 1: 1 Presenting complaint | 2 Past history & allergies */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
+                          {v3Cell(row, "complaints", "1 · Presenting complaint", row.complaints ? <HighlightedHandoverText text={row.complaints} /> : nd)}
+                          <div className="p-2.5 min-w-0">
+                            {v3Head(row, "history", "2 · Past history & allergies")}
+                            {editingCells[`${row.id}_history`] ? (
+                              <div className="space-y-1">
+                                <AutoResizeTextarea value={row.history || ""} onChange={(e) => handleUpdateCell(row.id, "history", e.target.value)} className={V3_INPUT} placeholder="PMH · meds · surgery" />
+                                <AutoResizeTextarea value={row.allergies || ""} onChange={(e) => handleUpdateCell(row.id, "allergies", e.target.value)} className={V3_INPUT} placeholder="Allergies (as stated)" />
+                              </div>
+                            ) : (
+                              <div>
+                                <div><span className="font-bold text-slate-600 dark:text-slate-400">PMH: </span>{row.history && row.history.trim() ? <HighlightedHandoverText text={row.history} /> : nd}</div>
+                                <div><span className="font-bold text-slate-600 dark:text-slate-400">Allergy: </span>{row.allergies && row.allergies.trim() ? row.allergies : nd}</div>
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      )}
-                    </div>
 
-                    {/* 2. INITIAL ASSESSMENT & CHRONOLOGICAL NOTES (OLDEST -> NEWEST): Multi-column (1, 2, or 3 cols based on entry count) */}
-                    <div className={`p-3 bg-slate-50/50 dark:bg-slate-900/30 print-section ${!includeRawNotesInExport ? 'print:hidden' : ''}`}>
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-slate-200 dark:border-slate-800">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-400 font-mono flex items-center gap-1">
-                          2. INITIAL ASSESSMENT &amp; CHRONOLOGICAL NOTES (OLDEST &rarr; NEWEST)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "chronologicalNotes")}
-                          className="no-print text-[10px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-indigo-100 dark:hover:bg-indigo-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_chronologicalNotes`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_chronologicalNotes`] ? (
-                        <AutoResizeTextarea
-                          value={row.chronologicalNotes || ""}
-                          onChange={(e) => handleUpdateCell(row.id, "chronologicalNotes", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-mono resize-none min-h-[60px]"
-                          placeholder="20-07 00:30 Dr. Fathim · BP 150/80 · GCS normal..."
-                        />
-                      ) : (
-                        <div className="pt-1">
-                          <MultiColumnEntriesView text={row.chronologicalNotes} fontFamily="font-mono" />
+                        {/* Row 2: 3 Diagnosis | 4 Arrival vitals */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
+                          {v3Cell(row, "diagnosis", "3 · Diagnosis", (dx || legacyNote) ? (
+                            <div>{dx ? <HighlightedHandoverText text={dx} /> : nd}{legacyNote && <div className="mt-1 text-slate-700 dark:text-slate-300"><HighlightedHandoverText text={legacyNote} /></div>}</div>
+                          ) : nd, dx)}
+                          <div className="p-2.5 min-w-0">
+                            {v3Head(row, "vitals", "4 · Arrival vitals")}
+                            {editingCells[`${row.id}_vitals`] ? (
+                              <AutoResizeTextarea value={row.vitals || ""} onChange={(e) => handleUpdateCell(row.id, "vitals", e.target.value)} className={V3_INPUT} placeholder="BP 130/90 · HR 96 · RR 20 · SpO2 98% · Temp 98.6°F · GCS 15" />
+                            ) : tiles.length ? (
+                              <div className="grid grid-cols-3 gap-1.5">
+                                {tiles.map((v, i) => (
+                                  <div key={i} className={`rounded border px-1.5 py-0.5 ${v.verify ? "border-amber-500 bg-amber-50 dark:bg-amber-950/30" : "border-slate-200 dark:border-slate-700"}`}>
+                                    <div className={`text-[10px] ${v.verify ? "text-amber-800" : "text-slate-500"}`}>{v.label}{v.verify ? " · verify" : ""}</div>
+                                    <div className="font-bold text-[13px] font-mono">{v.value}</div>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : nd}
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  </div>
 
-                  {/* 3. PAST MEDICAL HISTORY */}
-                  <div className="p-3 border-b border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 print-section">
-                    <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-slate-200 dark:border-slate-800">
-                      <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 font-mono">
-                        3. PAST MEDICAL HISTORY
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => toggleCellEditing(row.id, "history")}
-                        className="no-print text-[10px] text-slate-600 dark:text-slate-400 hover:text-slate-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900/40 cursor-pointer"
-                      >
-                        {editingCells[`${row.id}_history`] ? (
-                          <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                        ) : (
-                          <><Pencil className="w-2.5 h-2.5" /> Edit text</>
+                        {/* Row 3: ABCDE | 5 Results (as dictated) */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
+                          {v3Cell(row, "abcde", "ABCDE", row.abcde && row.abcde.trim() ? (
+                            <table className="w-full"><tbody>
+                              {row.abcde.split("\n").filter((l) => l.trim()).map((l, i) => {
+                                const m = /^([A-Za-z]+)\s*:\s*(.*)$/.exec(l);
+                                return <tr key={i} className="border-b border-slate-100 dark:border-slate-800 align-top"><td className="pr-2 text-slate-600 dark:text-slate-400 w-[32%]">{m ? m[1] : ""}</td><td>{m ? m[2] : l}</td></tr>;
+                              })}
+                            </tbody></table>
+                          ) : nd, row.abcde)}
+                          {v3Cell(row, "results", "5 · Results (as dictated)", results ? <HighlightedHandoverText text={results} /> : nd, results)}
+                        </div>
+
+                        {/* Row 4: Sent — result awaited + 6 Pending tasks | 7 Treatment given / ordered */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
+                          <div className="min-w-0">
+                            {v3Cell(row, "investigationsSent", "Sent — result awaited", sent ? (
+                              <div className="flex flex-wrap gap-1">{sent.split(/\s*[,\n]\s*/).filter(Boolean).map((x, i) => <span key={i} className="border border-dashed border-slate-400 rounded px-1.5">{x}</span>)}</div>
+                            ) : nd, sent)}
+                            {v3Cell(row, "planToBeDone", "6 · Pending tasks", row.planToBeDone && row.planToBeDone.trim() ? <MultiColumnEntriesView text={row.planToBeDone} fontFamily="font-sans" /> : nd)}
+                          </div>
+                          {v3Cell(row, "planDone", "7 · Treatment given / ordered", row.planDone && row.planDone.trim() ? <MultiColumnEntriesView text={row.planDone} fontFamily="font-sans" /> : nd)}
+                        </div>
+
+                        {/* Row 5: 8 Disposition · Bystander | ⚠ Check before acting */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
+                          <div className="p-2.5 min-w-0">
+                            {v3Head(row, "disposition", "8 · Disposition · Bystander")}
+                            {editingCells[`${row.id}_disposition`] ? (
+                              <div className="space-y-1">
+                                <AutoResizeTextarea value={row.disposition || ""} onChange={(e) => handleUpdateCell(row.id, "disposition", e.target.value)} className={V3_INPUT} placeholder="ER observation · admit · discharge…" />
+                                <AutoResizeTextarea value={row.bystander || ""} onChange={(e) => handleUpdateCell(row.id, "bystander", e.target.value)} className={V3_INPUT} placeholder="Bystander update / consent" />
+                              </div>
+                            ) : (
+                              <div>
+                                <div><span className="font-bold text-slate-600 dark:text-slate-400">Disposition: </span>{row.disposition && row.disposition.trim() ? row.disposition : nd}</div>
+                                <div><span className="font-bold text-slate-600 dark:text-slate-400">Bystander: </span>{row.bystander && row.bystander.trim() ? <HighlightedHandoverText text={row.bystander} /> : nd}</div>
+                              </div>
+                            )}
+                          </div>
+                          <div className={`p-2.5 min-w-0 ${checkCount ? "bg-amber-50 dark:bg-amber-950/30" : ""}`}>
+                            {v3Head(row, "checks", `⚠ Check before acting${checkCount ? ` · ${checkCount}` : ""}`, "text-amber-800 dark:text-amber-300")}
+                            {editingCells[`${row.id}_checks`] ? (
+                              <AutoResizeTextarea value={row.checks || ""} onChange={(e) => handleUpdateCell(row.id, "checks", e.target.value)} className={V3_INPUT} placeholder="Write the confirmed value, or delete a line once checked" />
+                            ) : checkCount ? (
+                              <div className="whitespace-pre-wrap text-amber-950 dark:text-amber-100">{row.checks}</div>
+                            ) : <span className="text-emerald-700">Nothing flagged</span>}
+                          </div>
+                        </div>
+
+                        {/* Ready to hand over? — a checklist, not a score */}
+                        <div className="flex flex-wrap items-center gap-3 px-2.5 py-1 border-t border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-[11px]">
+                          <b className="font-mono text-slate-700 dark:text-slate-300">READY?</b>
+                          <span className={/\d/.test(row.bed || "") ? "text-emerald-700" : "text-red-700"}>{/\d/.test(row.bed || "") ? "✓" : "✗"} Bed</span>
+                          <span className={tiles.length ? "text-emerald-700" : "text-red-700"}>{tiles.length ? "✓" : "✗"} Vitals</span>
+                          <span className={dx && !/^not\s+(?:yet\s+)?documented$/i.test(dx) ? "text-emerald-700" : "text-red-700"}>{dx && !/^not\s+(?:yet\s+)?documented$/i.test(dx) ? "✓" : "✗"} Dx / differentials</span>
+                          <span className={row.planToBeDone?.trim() ? "text-emerald-700" : "text-red-700"}>{row.planToBeDone?.trim() ? "✓" : "✗"} Pending tasks</span>
+                          <span className={checkCount ? "text-red-700" : "text-emerald-700"}>{checkCount ? `✗ ${checkCount} to check` : "✓ Nothing to check"}</span>
+                        </div>
+
+                        {/* Full notes, oldest → newest — on screen; printed only when "include raw notes" is ticked */}
+                        {row.chronologicalNotes && row.chronologicalNotes.trim() && (
+                          <details className={`border-t border-slate-200 dark:border-slate-800 ${!includeRawNotesInExport ? "print:hidden" : ""}`} open={includeRawNotesInExport || undefined}>
+                            <summary className="cursor-pointer px-2.5 py-1 text-[10.5px] font-mono font-bold text-indigo-700 dark:text-indigo-400">Full notes (oldest → newest)</summary>
+                            <div className="px-2.5 pb-2"><MultiColumnEntriesView text={row.chronologicalNotes} fontFamily="font-mono" /></div>
+                          </details>
                         )}
-                      </button>
-                    </div>
-                    {editingCells[`${row.id}_history`] ? (
-                      <AutoResizeTextarea
-                        value={row.history}
-                        onChange={(e) => handleUpdateCell(row.id, "history", e.target.value)}
-                        className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 p-2 rounded focus:outline-none focus:ring-1 focus:ring-slate-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[40px]"
-                        placeholder="T2DM · HTN · Meds · Surgical history..."
-                      />
-                    ) : (
-                      <div className="text-xs font-sans whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-slate-50/50 dark:bg-slate-900/30 p-2 rounded border border-slate-100 dark:border-slate-900">
-                        {row.history && row.history.trim() ? <HighlightedHandoverText text={row.history} /> : <span className="italic text-slate-500">Not documented</span>}
                       </div>
-                    )}
-                  </div>
-
-                  {/* 4. PROVISIONAL DIAGNOSIS & ASSESSMENT */}
-                  <div className="p-3 border-b border-slate-300 dark:border-slate-800 bg-purple-50/20 dark:bg-purple-950/10 print-section">
-                    <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-slate-200 dark:border-slate-800">
-                      <span className="text-[10.5px] font-black uppercase tracking-wider text-purple-700 dark:text-purple-400 font-mono">
-                        4. PROVISIONAL DIAGNOSIS &amp; INVESTIGATION FINDINGS
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => toggleCellEditing(row.id, "assessment")}
-                        className="no-print text-[10px] text-purple-600 dark:text-purple-400 hover:text-purple-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-purple-100 dark:hover:bg-purple-900/40 cursor-pointer"
-                      >
-                        {editingCells[`${row.id}_assessment`] ? (
-                          <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                        ) : (
-                          <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                        )}
-                      </button>
-                    </div>
-                    {editingCells[`${row.id}_assessment`] ? (
-                      <AutoResizeTextarea
-                        value={row.assessment}
-                        onChange={(e) => handleUpdateCell(row.id, "assessment", e.target.value)}
-                        className="bg-white dark:bg-slate-900 border border-purple-300 dark:border-purple-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-purple-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[50px]"
-                        placeholder="Provisional Diagnosis & MRI/CT/Lab report details..."
-                      />
-                    ) : (
-                      <AssessmentBlocksView text={row.assessment} />
-                    )}
-                  </div>
-
-                  {/* 5. MANAGEMENT PLAN (DONE ✓ | TO BE DONE □) */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x divide-slate-300 dark:divide-slate-800 print-section">
-                    {/* Left: DONE ✓ */}
-                    <div className="p-3 bg-emerald-50/30 dark:bg-emerald-950/10">
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-emerald-200 dark:border-emerald-900/30">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-emerald-700 dark:text-emerald-400 font-mono flex items-center gap-1">
-                          5. MANAGEMENT PLAN &mdash; DONE ✓
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "planDone")}
-                          className="no-print text-[10px] text-emerald-600 dark:text-emerald-400 hover:text-emerald-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-emerald-100 dark:hover:bg-emerald-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_planDone`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_planDone`] ? (
-                        <AutoResizeTextarea
-                          value={row.planDone}
-                          onChange={(e) => handleUpdateCell(row.id, "planDone", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-emerald-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[50px]"
-                          placeholder="✓ MRI done · ✓ VBG x3 · ✓ Cardiology consult..."
-                        />
-                      ) : (
-                        <div className="pt-1">
-                          <MultiColumnEntriesView text={row.planDone} fontFamily="font-sans" />
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Right: TO BE DONE □ */}
-                    <div className="p-3 bg-blue-50/30 dark:bg-blue-950/10">
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-blue-200 dark:border-blue-900/30">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-blue-700 dark:text-blue-400 font-mono flex items-center gap-1">
-                          MANAGEMENT PLAN &mdash; TO BE DONE □
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "planToBeDone")}
-                          className="no-print text-[10px] text-blue-600 dark:text-blue-400 hover:text-blue-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-blue-100 dark:hover:bg-blue-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_planToBeDone`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_planToBeDone`] ? (
-                        <AutoResizeTextarea
-                          value={row.planToBeDone}
-                          onChange={(e) => handleUpdateCell(row.id, "planToBeDone", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-blue-300 dark:border-blue-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-blue-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[50px]"
-                          placeholder="□ PAC — URGENT · □ Urine C&S · □ Biopsy Thu..."
-                        />
-                      ) : (
-                        <div className="pt-1">
-                          <MultiColumnEntriesView text={row.planToBeDone} fontFamily="font-sans" />
-                        </div>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 6. BYSTANDER UPDATE | VITALS */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 divide-y md:divide-y-0 md:divide-x divide-slate-300 dark:divide-slate-800 print-section">
-                    {/* Left: BYSTANDER UPDATE */}
-                    <div className="p-3 bg-white dark:bg-slate-950">
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-slate-200 dark:border-slate-800">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-slate-700 dark:text-slate-300 font-mono">
-                          6. BYSTANDER UPDATE &amp; CONSENTS
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "bystander")}
-                          className="no-print text-[10px] text-slate-600 dark:text-slate-400 hover:text-slate-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-slate-100 dark:hover:bg-slate-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_bystander`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_bystander`] ? (
-                        <AutoResizeTextarea
-                          value={row.bystander}
-                          onChange={(e) => handleUpdateCell(row.id, "bystander", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 p-2 rounded focus:outline-none focus:ring-1 focus:ring-slate-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[35px]"
-                          placeholder="Wife present · Consent done · Pending biopsy consent..."
-                        />
-                      ) : (
-                        <div className="text-xs font-sans whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-slate-50/50 dark:bg-slate-900/30 p-2 rounded border border-slate-100 dark:border-slate-900">
-                          <HighlightedHandoverText text={row.bystander} />
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Right: VITALS */}
-                    <div className="p-3 bg-slate-50/50 dark:bg-slate-900/30">
-                      <div className="flex items-center justify-between mb-1.5 pb-1 border-b border-slate-200 dark:border-slate-800">
-                        <span className="text-[10.5px] font-black uppercase tracking-wider text-indigo-700 dark:text-indigo-400 font-mono">
-                          LATEST VITALS &amp; RECORDED TIME
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleCellEditing(row.id, "vitals")}
-                          className="no-print text-[10px] text-indigo-600 dark:text-indigo-400 hover:text-indigo-800 font-mono font-bold flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-indigo-100 dark:hover:bg-indigo-900/40 cursor-pointer"
-                        >
-                          {editingCells[`${row.id}_vitals`] ? (
-                            <><Check className="w-3 h-3 text-emerald-600" /> Done</>
-                          ) : (
-                            <><Pencil className="w-2.5 h-2.5" /> Edit text</>
-                          )}
-                        </button>
-                      </div>
-                      {editingCells[`${row.id}_vitals`] ? (
-                        <AutoResizeTextarea
-                          value={row.vitals || ""}
-                          onChange={(e) => handleUpdateCell(row.id, "vitals", e.target.value)}
-                          className="bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-800 p-2 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500 w-full text-xs font-mono leading-relaxed text-slate-800 dark:text-slate-200 resize-none min-h-[35px]"
-                          placeholder="BP 130/80 · HR 72 · GRBS 415⚠ · GCS E4V5M6..."
-                        />
-                      ) : (
-                        <div className="text-xs font-mono whitespace-pre-wrap text-slate-900 dark:text-slate-100 leading-relaxed bg-white/60 dark:bg-slate-900/40 p-2 rounded border border-indigo-100 dark:border-indigo-950/30">
-                          <HighlightedHandoverText text={row.vitals || ""} />
-                        </div>
-                      )}
-                    </div>
-                  </div>
+                    );
+                  })()}
 
                   {/* FOOTER WARNING / ALERT STRIP */}
                   {row.alerts && row.alerts.trim().length > 0 && (
@@ -4532,13 +4459,13 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                                         ageGender: msg.parsedPatient?.ageGender || "Unknown",
                                         triage: msg.parsedPatient?.triage || (restoredCardData?.patientLabel?.status === 'critical' ? "P1 (Immediate)" : "P2 (Urgent)"),
                                         vitals: restoredCardData?.vitalsNow || msg.parsedPatient?.vitals || "Not documented",
-                                        presentingComplaint: restoredCardData?.presentingComplaint || (msg.parsedPatient?.rawNotes ? msg.parsedPatient.rawNotes.substring(0, 150) : "Presenting complaint recorded."),
+                                        presentingComplaint: restoredCardData?.presentingComplaint || (msg.parsedPatient?.rawNotes ? msg.parsedPatient.rawNotes.substring(0, 150) : "Not documented"),
                                         rawNotes: msg.parsedPatient?.rawNotes || "Pasted clinical notes",
                                         structuredSBAR: msg.parsedPatient?.structuredSBAR || {
                                           situation: restoredCardData?.story || "",
                                           background: restoredCardData?.pmh || "",
                                           assessment: restoredCardData?.vitalsNow || "",
-                                          recommendation: restoredCardData?.done ? `Done: ${restoredCardData.done.join(', ')} | To Do: ${(restoredCardData.toBeDone || []).join(', ')}` : "No recommendation parsed."
+                                          recommendation: restoredCardData?.done ? (doneToDoText(restoredCardData.done, restoredCardData.toBeDone) || "No recommendation parsed.") : "No recommendation parsed."
                                         },
                                         handoverCardData: restoredCardData,
                                         hospital: profile?.hospital || "",

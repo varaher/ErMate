@@ -10,15 +10,20 @@ import { deidentifyText } from './deidentify.ts';
 import { compileAlerts, type HandoverOutput } from './alertCompiler.ts';
 import { extractCrossConsultations, shouldRenderConsultSection } from './crossConsultParser.ts';
 import { isAbnormal } from './clinicalRanges.ts';
-import { extractHandoverIdentity, vitalsOnly } from '../src/utils/handoverAssessment.ts';
+import { extractHandoverIdentity, vitalsOnly, buildHandoverFacts, detectHandoverChecks, type HandoverCheck } from '../src/utils/handoverAssessment.ts';
 
 // ── Models ────────────────────────────────────────────────────
+/** The one Gemini Pro model name for clinical text across the server (handover, compile-sheet, M&M audit). */
+export const GEMINI_PRO_MODEL = (process.env.GEMINI_PRO_MODEL || '').trim() || 'gemini-3.1-pro-preview';
 export const MODELS = {
   // Phase 2: overridable from Cloud Run env without a code change if a model name is retired.
   CLAUDE_SONNET:  process.env.HANDOVER_CLAUDE_SONNET_MODEL || 'claude-sonnet-4-6',
   CLAUDE_HAIKU:   process.env.HANDOVER_CLAUDE_HAIKU_MODEL || 'claude-haiku-4-5-20251001',
   GEMINI_FLASH:   'gemini-2.0-flash',   // whitelisted ONLY for vision/OCR — never call from here
-  GEMINI_PRO:     'gemini-2.5-pro',     // Pro-tier only (never Flash). Google lists gemini-2.5-pro as the stable Pro model; the older 1.5-generation Pro model is retired. Re-check against the Google AI model list when upgrading.
+  // Pro-tier only (never Flash). gemini-2.5-pro was shut down by Google on 16 Oct 2026 (every call returned 404 →
+  // "AI model name not accepted"). Google's listed replacement is gemini-3.1-pro-preview. Overridable from Cloud Run
+  // env GEMINI_PRO_MODEL so the next retirement needs no code change.
+  GEMINI_PRO:     GEMINI_PRO_MODEL,
 };
 
 // ── Step 1: Preprocess — strip noise ─────────────────────────
@@ -171,6 +176,19 @@ CORE PRINCIPLES:
 2. Section 10/11 (Adjuncts / Lines / Devices NOW) is MUTABLE and updated for the current shift.
 3. Conciseness is achieved by removing repetition and stable/normal data.
 4. NEVER remove abnormal, trending, or pending-critical data to save space.
+
+CLINICAL VALIDATION RULES (acceptance V3 — mandatory):
+ 1. Never convert a dictated differential into a confirmed diagnosis — put it in "differentials"; "diagnosis" stays "" unless a provisional/working diagnosis is explicitly written.
+ 2. Never invent missing normal findings. Not mentioned = null / "Not documented".
+ 3. Never silently correct an implausible value (e.g. "heart rate 1017", "amoxicillin 4 mg", "6 units" of a non-unit drug). Copy it as written AND list it in "clarifications".
+ 4. Never confuse advice with administration: a "Treatment:" / plan list is ORDERED, not given, unless the text says given/administered.
+ 5. Never confuse historical treatment with current treatment: anything given at an outside/referring hospital goes in "outsideHospitalTreatment", in the order given.
+ 6. Never combine observations from different time points into one vital set: an outside-hospital value (e.g. BP 220/120 at the outside hospital) belongs to "timeline", never to latestVitals / vitalsNow.
+ 7. Never treat history given by a bystander as consent.
+ 8. Never classify presenting complaints or physical examination as investigation results. Tests that are only listed go in "investigationsAwaited".
+ 9. Preserve every clinically significant value, medication and pending action.
+10. Put every uncertain item (implausible value, unclear drug / dose / route / unit, conflicting procedure statements, unclear allergy, unclear current airway) in "clarifications" for the clinician to confirm.
+Identity: bed number only. NEVER output a patient's name; if no bed is written use null.
 ${rulesBlock}
 
 The EMR text below has been put in chronological order.
@@ -184,7 +202,7 @@ REQUIRED OUTPUT STRUCTURE — STRICT JSON
 
 {
   "patientLabel": {
-    "name": "string (PROPER NAME only e.g. Selvarani, Varghese KC, or Bed X)",
+    "name": "string (\"Bed X\" only — NEVER a patient name)",
     "ageSex": "string (e.g. 57F, 48M)",
     "bed": "string | null",
     "currentLocation": "string | null (e.g. ER Bay 3, OT, SICU Bed 2, Ward 4B - track physical location NOW)",
@@ -346,7 +364,12 @@ REQUIRED OUTPUT STRUCTURE — STRICT JSON
   "toBeDone": ["string (List of pending items)"],
   "vitalsNow": "string | null (Formatted string of latest vitals with timestamp)",
   "criticalAlerts": ["string (Array of abnormal values)"],
-  "bystander": "string | null (Bystander update)",
+  "bystander": "string | null (Bystander update — counselling / consent only; history from a bystander is NOT consent)",
+  "differentials": ["string (Documented differential diagnoses, exactly as dictated; never promoted to diagnosis)"],
+  "outsideHospitalTreatment": ["string (Treatment given BEFORE arrival at an outside/referring hospital, in order, as dictated)"],
+  "timeline": [{ "when": "string (e.g. 'yesterday evening', '05:00', '09:00 · outside')", "what": "string" }],
+  "investigationsAwaited": ["string (Tests listed/sent with no result documented)"],
+  "clarifications": [{ "label": "string (what to confirm, e.g. 'Heart rate \"1017\" — implausible')", "source": "string (the dictated words)", "severity": "high | check" }],
   "alertRow": "string (LAST LINE of handover card: ⚠ [critical values] · [pending] · [diagnosis] OR ✓ Stable · For discharge · [diagnosis])"
 }
 
@@ -561,15 +584,39 @@ export function extractTreatingPhysicianFromSource(rawText: string, handoverAuth
 }
 
 // ── Heuristic Fallback Handover Data ──────────────────────────
-function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable"): any {
-  const extracted = extractPatientNameAndTimestamp(rawText);
-  let presentingComplaint = "Not documented";
+/**
+ * Acceptance V3: the clinician-facing "check before acting" list = what the AI flagged + ErMate's own
+ * deterministic checks on the source text. An AI that misses a doubtful item can never hide it.
+ */
+export function mergeHandoverChecks(aiChecks: unknown, sourceText: string): HandoverCheck[] {
+  const out: HandoverCheck[] = [];
+  const key = (l: string) => l.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().slice(0, 40);
+  const push = (c: HandoverCheck) => { if (c.label && !out.some((o) => key(o.label) === key(c.label))) out.push(c); };
+  for (const c of detectHandoverChecks(sourceText)) push(c);
+  if (Array.isArray(aiChecks)) for (const a of aiChecks) {
+    const label = typeof a === 'string' ? a : String(a?.label || a?.item || a?.issue || '').trim();
+    if (!label) continue;
+    // Same item already flagged by the rules (e.g. both mention "1017") → keep one.
+    const nums = label.match(/\d+(?:\.\d+)?/g) || [];
+    if (nums.length && out.some((o) => nums.every((n) => o.label.includes(n)))) continue;
+    push({ label, source: String(a?.source || a?.quote || ''), severity: a?.severity === 'high' ? 'high' : 'check' });
+  }
+  return out;
+}
 
-  if (rawText) {
+export function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable"): any {
+  const extracted = extractPatientNameAndTimestamp(rawText);
+  // Acceptance V3: one deterministic pass gives every section; nothing corrected, nothing invented.
+  const facts = buildHandoverFacts(rawText);
+  let presentingComplaint = facts.presentingComplaint || "Not documented";
+
+  if (rawText && presentingComplaint === "Not documented") {
     const complaintMatch = rawText.match(/(?:presenting\s+complaint|chief\s+complaint|complaints?\s+of|c\/o|complaining\s+of)\s*[:=-]?\s*([^\n\r]+)/i);
     // Needs real words — never a stray "S:" label.
     if (complaintMatch && complaintMatch[1] && /[A-Za-z]{3,}/.test(complaintMatch[1])) {
-      presentingComplaint = complaintMatch[1].trim();
+      // Dictation is often one long paragraph: keep the first sentence only, not the whole note.
+      const first = complaintMatch[1].split(/(?<=[a-z0-9)])\.\s+(?=[A-Z])/)[0].trim();
+      presentingComplaint = first.length > 220 ? first.slice(0, 220).replace(/\s+\S*$/, '') + '…' : first;
     }
   }
 
@@ -603,10 +650,15 @@ function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable
     presentingComplaint,
     courseInERDayWise: [],
     activeProblemList: [],
-    story: "",
+    // Clinical course (time-ordered), outside-hospital events marked.
+    story: facts.timeline.map((e) => `${e.when}: ${e.what}`).join("\n"),
+    timeline: facts.timeline,
+    referredFrom: facts.referredFrom,
     pmh: null,
     pastMedicalHistory: null,
-    diagnosis: "",
+    // Rule: a differential is never promoted to a diagnosis.
+    diagnosis: facts.provisionalDiagnosis || "",
+    differentials: facts.differentials,
     crossConsultations: crossConsults,
     investigations: {
       trends: [],
@@ -616,8 +668,10 @@ function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable
       echo: null,
       vbg: null,
       cultures: null,
-      other: null
+      other: facts.results.length ? facts.results.map((r) => `${r.testName} ${r.result}`).join(" · ") : null
     },
+    investigationResults: facts.results,
+    investigationsAwaited: facts.investigationsAwaited,
     currentMedications: [],
     adjuncts: {
       ivAccess: null,
@@ -627,9 +681,17 @@ function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable
       other: null
     },
     // No invented task: an AI failure is shown in the alert row, never as a to-do item.
+    // Rule 4: ER "Treatment:" lines are ORDERS — shown as ordered, never as given. Rule 5: outside-hospital
+    // treatment is kept in its own list.
     managementPlan: { done: [], pending: [] },
-    done: [],
-    toBeDone: [],
+    done: facts.erTreatment.map((x) => `Ordered: ${x}`),
+    outsideHospitalTreatment: facts.outsideTreatment,
+    toBeDone: [
+      ...facts.plan,
+      ...(facts.investigationsAwaited.length ? [`Await: ${facts.investigationsAwaited.join(", ")}`] : []),
+    ],
+    disposition: facts.disposition,
+    pupils: facts.pupils,
     erBoardingStatus: {
       reasonForERRetention: null,
       whoTrackingBed: null,
@@ -648,9 +710,10 @@ function buildHeuristicFallback(rawText: string, failureReason = "AI unavailable
       grbs: null,
       trend: "→"
     },
-      vitalsNow: vitalsOnly(rawText) || null,
+    vitalsNow: [facts.arrivalVitals, facts.pupils].filter(Boolean).join(" · ") || null,
     criticalAlerts: [],
-    bystander: null,
+    bystander: facts.bystander,
+    clarifications: facts.checks,
     alertRow: `⚠ UNVERIFIED DRAFT — AI summary not available (${failureReason}). Sections are copied from the notes; review before handover.`,
     extractionStatus: "failed",
     aiFailureReason: failureReason,
@@ -812,7 +875,7 @@ const alertBanner = parsed.alertBanner || {
   };
 
   const initialPresentation = parsed.initialPresentation || {
-    chiefComplaint: parsed.presentingComplaint || "Presenting complaint recorded.",
+    chiefComplaint: parsed.presentingComplaint || "Not documented",
     initialVitals: parsed.vitalsNow || null,
     abcdeArrival: null,
     initialImpression: parsed.diagnosis || null,
@@ -910,7 +973,7 @@ const alertBanner = parsed.alertBanner || {
     alertBanner,
     initialPresentation,
     adjunctsAtArrival,
-    presentingComplaint: initialPresentation.chiefComplaint || parsed.presentingComplaint || "Presenting complaint recorded.",
+    presentingComplaint: initialPresentation.chiefComplaint || parsed.presentingComplaint || "Not documented",
     courseInERDayWise,
     activeProblemList,
     story,
@@ -935,6 +998,12 @@ const alertBanner = parsed.alertBanner || {
     criticalAlerts,
     bystander: parsed.bystander || parsed.bystanderUpdate || parsed.bystanderConsent || null,
     alertRow,
+    // Acceptance V3 fields (AI schema) — the checks always include ErMate's own deterministic ones.
+    differentials: Array.isArray(parsed.differentials) ? parsed.differentials.map(String) : (buildHandoverFacts(rawText).differentials),
+    outsideHospitalTreatment: Array.isArray(parsed.outsideHospitalTreatment) ? parsed.outsideHospitalTreatment.map(String) : [],
+    timeline: Array.isArray(parsed.timeline) ? parsed.timeline : [],
+    investigationsAwaited: Array.isArray(parsed.investigationsAwaited) ? parsed.investigationsAwaited.map(String) : [],
+    clarifications: mergeHandoverChecks(parsed.clarifications, rawText),
 
     // Compatibility fields for QuickPastePatient & SBAR
     id: `qp-pat-${Date.now()}`,
