@@ -71,6 +71,36 @@ export async function authenticateGoogleWorkspace(): Promise<string> {
   return token;
 }
 
+/**
+ * 4 Dec 2026: Calendar sync asks Google for CALENDAR ONLY (calendar.events). Asking for Drive at the same time
+ * (a "restricted" scope) made Google show "Google hasn't verified this app" and would need a paid yearly
+ * security assessment to verify. Calendar alone is a "sensitive" scope: verifiable without that assessment.
+ * Same account as ErMate's sign-in; never switches account.
+ */
+let cachedCalendarOnlyToken: string | null = null;
+export async function authenticateCalendarOnly(): Promise<string> {
+  if (cachedCalendarOnlyToken) return cachedCalendarOnlyToken;
+  const user = auth.currentUser;
+  if (!user) throw new WorkspaceError("You are signed out.", "Sign in to ErMate and try again.");
+  const provider = new GoogleAuthProvider();
+  if (user.email) provider.setCustomParameters({ login_hint: user.email });
+  provider.addScope("https://www.googleapis.com/auth/calendar.events");
+  let token: string | undefined;
+  try {
+    const hasGoogle = user.providerData.some((p) => p.providerId === "google.com");
+    const result = hasGoogle ? await reauthenticateWithPopup(user, provider) : await linkWithPopup(user, provider);
+    token = GoogleAuthProvider.credentialFromResult(result)?.accessToken || undefined;
+  } catch (err: any) {
+    const t = describeAuthError(String(err?.code || ""));
+    if (t) throw new WorkspaceError(t.title, t.body);
+    throw new WorkspaceError("Could not connect to Google Calendar.", "Tap Try again. If it keeps happening, sign out and sign in to ErMate again.");
+  }
+  if (!token) throw new WorkspaceError("Google did not return access.", "Tap Try again and allow Calendar on the Google screen.");
+  cachedCalendarOnlyToken = token;
+  return token;
+}
+export function clearCalendarOnlyToken() { cachedCalendarOnlyToken = null; }
+
 export function clearWorkspaceToken() {
   cachedWorkspaceToken = null;
 }

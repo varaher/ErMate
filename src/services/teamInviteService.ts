@@ -1,6 +1,6 @@
 import { doc, getDoc, setDoc, updateDoc, increment } from "firebase/firestore";
 import { db } from "../firebase";
-
+ 
 export interface TeamInvite {
   id: string; // Unique token string
   hospital: string;
@@ -15,18 +15,19 @@ export interface TeamInvite {
   usedCount: number;
   revoked: boolean;
 }
-
+ 
 export function generateInviteToken(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID().replace(/-/g, "");
   }
   return "inv_" + Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
 }
-
-
+ 
+ 
 import { auth } from "../firebase";
 import { getPublicAppUrl } from "../utils/publicUrl";
-
+import { authenticatedFetch } from "./authenticatedFetch";
+ 
 export interface CreateTeamInviteParams {
   hospitalId?: string;
   hospitalName?: string;
@@ -35,7 +36,7 @@ export interface CreateTeamInviteParams {
   maxUses?: number;
   expiresHours?: number;
 }
-
+ 
 export async function createTeamInvite(
   paramsOrHospital?: CreateTeamInviteParams | string,
   hodUid?: string,
@@ -46,7 +47,7 @@ export async function createTeamInvite(
   const origin = getPublicAppUrl();
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
-
+ 
   let params: CreateTeamInviteParams = {};
   if (typeof paramsOrHospital === "object" && paramsOrHospital !== null) {
     params = paramsOrHospital;
@@ -56,10 +57,10 @@ export async function createTeamInvite(
       maxUses: maxUses
     };
   }
-
+ 
   const userEmail = (user.email || "").trim().toLowerCase();
   const isPlatformAdmin = userEmail === "varahgrp@gmail.com";
-
+ 
   if (isPlatformAdmin) {
     if (!params.hospitalId || !params.hospitalName) {
       // Defensively attempt canonical resolution from team_members/{uid} or users/{uid}
@@ -81,25 +82,25 @@ export async function createTeamInvite(
       } catch (e) {
         // resolution failed, check below
       }
-
+ 
       if (!params.hospitalId || !params.hospitalName) {
         throw new Error("Platform admin invites require a valid hospital workspace.");
       }
     }
   }
-
+ 
   const idToken = await user.getIdToken();
-
+ 
   const body: any = {
     maxUses: typeof params.maxUses === "number" && params.maxUses > 0 ? params.maxUses : 10,
     role: params.role || "resident"
   };
-
+ 
   if (params.hospitalId) body.hospitalId = params.hospitalId;
   if (params.hospitalName) body.hospitalName = params.hospitalName;
   if (params.invitedEmail) body.invitedEmail = params.invitedEmail;
   body.expiresHours = 6; // Requirement A.5 & G.4: Invitation link valid for exactly six hours
-
+ 
   const res = await fetch("/api/team/create-invite", {
     method: "POST",
     headers: {
@@ -108,32 +109,32 @@ export async function createTeamInvite(
     },
     body: JSON.stringify(body)
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to create invitation link.");
   }
-
+ 
   const link = `${origin}/join/${data.token}`;
   return { token: data.token, link };
 }
-
+ 
 export async function validateTeamInvite(
   token: string
 ): Promise<{ valid: boolean; hospital?: string; invite?: TeamInvite; error?: string }> {
   if (!token || !token.trim()) {
     return { valid: false, error: "Missing invitation token." };
   }
-
+ 
   const cleanToken = token.trim();
-
+ 
   try {
     const res = await fetch(`/api/team/invite-preview/${encodeURIComponent(cleanToken)}`);
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       return { valid: false, error: errData.error || "Invalid or expired invitation link." };
     }
-
+ 
     const data = await res.json();
     return {
       valid: true,
@@ -152,12 +153,12 @@ export async function validateTeamInvite(
     return { valid: false, error: "Could not validate invitation link. Please try again or request a new link." };
   }
 }
-
+ 
 export async function incrementInviteUsage(token: string): Promise<void> {
   // Deprecated: invite consumption is now handled atomically by the backend accept-invite API
   return;
 }
-
+ 
 /**
  * OPTION 1: Transitions an authenticated user from Individual -> Team workspace
  * by creating a new hospital team workspace.
@@ -172,7 +173,7 @@ export async function createHospitalWorkspace(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const payload: any = {
     hospitalName,
     department,
@@ -184,7 +185,7 @@ export async function createHospitalWorkspace(
   if (professionalRole) {
     payload.professionalRole = professionalRole;
   }
-
+ 
   const res = await fetch("/api/team/create-team", {
     method: "POST",
     headers: {
@@ -193,17 +194,17 @@ export async function createHospitalWorkspace(
     },
     body: JSON.stringify(payload)
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to create hospital workspace.");
   }
-
+ 
   return data;
 }
-
+ 
 export const createTeamWorkspace = createHospitalWorkspace;
-
+ 
 /**
  * Fetches the caller's team workspace details, members, and pending requests from trusted backend.
  */
@@ -234,7 +235,7 @@ export async function getMyTeam(): Promise<{
     return { hasTeam: false, loadError: true };
   }
 }
-
+ 
 /**
  * Updates team workspace display configuration.
  */
@@ -259,7 +260,7 @@ export async function updateTeamWorkspace(
   }
   return data;
 }
-
+ 
 /**
  * Platform Admin action (varahgrp@gmail.com): Institutionally verifies a team.
  */
@@ -284,7 +285,7 @@ export async function verifyTeamInstitution(
   }
   return data;
 }
-
+ 
 /**
  * Platform admin only: counts (dry run) or activates members of teams saved before the Teams launch.
  */
@@ -314,9 +315,9 @@ export async function requestToJoinTeam(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const cleanToken = token.trim().replace(/^.*\/join\//, "");
-
+ 
   const res = await fetch("/api/team/request-join", {
     method: "POST",
     headers: {
@@ -328,15 +329,15 @@ export async function requestToJoinTeam(
       role
     })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to submit join request.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * OPTION 2: Transitions an authenticated user from Individual -> Team workspace
  * by submitting a join request for admin approval.
@@ -347,9 +348,9 @@ export async function acceptSecureTeamInvite(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const cleanToken = token.trim().replace(/^.*\/join\//, "");
-
+ 
   const res = await fetch("/api/team/accept-invite", {
     method: "POST",
     headers: {
@@ -360,15 +361,15 @@ export async function acceptSecureTeamInvite(
       token: cleanToken
     })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to accept team invitation.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Approve a pending membership request and assign professional role.
  */
@@ -380,7 +381,7 @@ export async function approveTeamMember(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/approve-member", {
     method: "POST",
     headers: {
@@ -393,15 +394,15 @@ export async function approveTeamMember(
       isTeamAdmin
     })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to approve member.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Decline a pending membership request.
  */
@@ -409,7 +410,7 @@ export async function declineTeamMember(memberId: string): Promise<{ success: bo
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/decline-member", {
     method: "POST",
     headers: {
@@ -418,15 +419,15 @@ export async function declineTeamMember(memberId: string): Promise<{ success: bo
     },
     body: JSON.stringify({ memberId })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to decline member.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Remove an existing team member.
  */
@@ -434,7 +435,7 @@ export async function removeTeamMember(memberId: string): Promise<{ success: boo
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/remove-member", {
     method: "POST",
     headers: {
@@ -443,15 +444,15 @@ export async function removeTeamMember(memberId: string): Promise<{ success: boo
     },
     body: JSON.stringify({ memberId })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to remove member.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Appoint or revoke Team Admin status for a member.
  */
@@ -462,7 +463,7 @@ export async function setTeamAdminRole(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/set-team-admin", {
     method: "POST",
     headers: {
@@ -471,15 +472,15 @@ export async function setTeamAdminRole(
     },
     body: JSON.stringify({ memberId, isTeamAdmin })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to update admin role.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Revoke an active team invite link.
  */
@@ -487,7 +488,7 @@ export async function revokeTeamInvite(token: string): Promise<{ success: boolea
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/revoke-invite", {
     method: "POST",
     headers: {
@@ -496,15 +497,15 @@ export async function revokeTeamInvite(token: string): Promise<{ success: boolea
     },
     body: JSON.stringify({ token })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to revoke invitation.");
   }
-
+ 
   return data;
 }
-
+ 
 /**
  * Team Admin action: Regenerate the active team invite link (revoking the prior one and issuing a new 7-day token).
  */
@@ -517,7 +518,7 @@ export async function regenerateTeamInvite(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/regenerate-invite", {
     method: "POST",
     headers: {
@@ -530,16 +531,16 @@ export async function regenerateTeamInvite(
       expiresHours: 6 // Requirement A.5 & G.4: Six-hour expiry
     })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to regenerate invitation link.");
   }
-
+ 
   const link = `${origin}/join/${data.token}`;
   return { ...data, link };
 }
-
+ 
 /**
  * Team Admin or HOD action: Appoint or revoke a team member as Rota Manager.
  */
@@ -550,7 +551,7 @@ export async function setTeamRotaManagerRole(
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
-
+ 
   const res = await fetch("/api/team/set-rota-manager", {
     method: "POST",
     headers: {
@@ -559,17 +560,17 @@ export async function setTeamRotaManagerRole(
     },
     body: JSON.stringify({ memberId, isRotaManager })
   });
-
+ 
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || "Failed to update Rota Manager role.");
   }
-
+ 
   return data;
 }
-
+ 
 // ── One team per hospital + role-change requests (20 Nov 2026) ──────────────
-
+ 
 async function teamApi<T = any>(path: string, body?: any): Promise<T> {
   const user = auth.currentUser;
   if (!user) throw new Error("Not authenticated");
@@ -588,24 +589,24 @@ async function teamApi<T = any>(path: string, body?: any): Promise<T> {
   }
   return data as T;
 }
-
+ 
 export interface ExistingHospitalTeam {
   teamId: string;
   teamName: string;
   hospitalName: string;
   activeMembers: number;
 }
-
+ 
 /** Does the doctor's hospital (from their profile) already have a team? */
 export function getMyHospitalTeam(): Promise<{ existingTeam: ExistingHospitalTeam | null; alreadyMember: boolean; pendingForThisTeam: boolean }> {
   return teamApi("hospital-team");
 }
-
+ 
 /** Ask to join the team found for the doctor's hospital. That team's admin approves. */
 export function requestJoinHospitalTeam(teamId: string, role?: string): Promise<{ success: boolean }> {
   return teamApi("request-join", { hospitalId: teamId, role });
 }
-
+ 
 export interface RoleChangeRequest {
   id: string;
   requestedBy: string;
@@ -618,7 +619,7 @@ export interface RoleChangeRequest {
   createdAt: string;
   teamId?: string;
 }
-
+ 
 export function listRoleRequests(): Promise<{ mine: RoleChangeRequest | null; toReview: RoleChangeRequest[]; canReview: boolean; inTeam: boolean; myRole?: string }> {
   return teamApi("role-requests");
 }
@@ -631,3 +632,51 @@ export function cancelRoleRequest(requestId: string): Promise<{ success: boolean
 export function decideRoleRequest(requestId: string, decision: "approve" | "reject"): Promise<{ success: boolean; newRole?: string }> {
   return teamApi("role-requests/decide", { requestId, decision });
 }
+ 
+// ─────────────── Join screen (4 Dec 2026) — simple, WhatsApp-style ───────────────
+export interface InviteCard {
+  teamId: string; teamName: string; hospitalName: string; department: string;
+  memberCount: number; adminName: string; expiresAt: string | null; usesLeft: number | null; emailOnly: boolean;
+}
+/** "invalid" = the server says the link is no good (safe to forget it); "network" = try again (keep it). */
+export async function previewInvite(token: string): Promise<{ ok: true; card: InviteCard } | { ok: false; kind: "invalid" | "network"; error: string }> {
+  try {
+    const res = await fetch(`/api/team/invite-preview/${encodeURIComponent(String(token).trim())}`);
+    const d = await res.json().catch(() => ({}));
+    if (res.status >= 500) return { ok: false, kind: "network", error: "ErMate could not check the link. Try again." };
+    if (!res.ok || !d?.valid) return { ok: false, kind: "invalid", error: d?.error || "This invite link is not valid any more." };
+    return { ok: true, card: {
+      teamId: String(d.teamId || ""), teamName: String(d.teamName || d.hospitalName || "Team"), hospitalName: String(d.hospitalName || ""),
+      department: String(d.department || ""), memberCount: Number(d.memberCount) || 0, adminName: String(d.adminName || ""),
+      expiresAt: d.expiresAt || null, usesLeft: typeof d.usesLeft === "number" ? d.usesLeft : null, emailOnly: !!d.emailOnly,
+    } };
+  } catch {
+    return { ok: false, kind: "network", error: "No connection. Check your internet and try again." };
+  }
+}
+ 
+export type JoinStatus = "none" | "pending_here" | "member_here" | "pending_other" | "member_other";
+export async function getJoinStatus(token: string): Promise<{ status: JoinStatus; myTeamName: string; requestedRole: string }> {
+  const res = await authenticatedFetch(`/api/team/join-status/${encodeURIComponent(String(token).trim())}`);
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(d?.error || "Could not check your team status.");
+  return { status: d.status || "none", myTeamName: String(d.myTeamName || ""), requestedRole: String(d.requestedRole || "") };
+}
+ 
+/** Sends the join request with the doctor's designation. Success only when the server confirms THIS team's record. */
+export async function requestToJoin(token: string, role: string, teamId: string): Promise<{ outcome: string; status: string }> {
+  const res = await authenticatedFetch("/api/team/accept-invite", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: String(token).trim(), role }),
+  });
+  const d = await res.json().catch(() => ({}));
+  if (!res.ok) { const e: any = new Error(d?.error || "Could not send the request."); e.code = d?.code; e.otherTeam = d?.otherTeam; throw e; }
+  if (teamId && d?.teamId && d.teamId !== teamId) throw new Error("The request was saved for a different team. Please contact support.");
+  if (d?.outcome !== "already_member" && d?.status !== "pending_approval") throw new Error("ErMate could not confirm your request. Try again.");
+  return { outcome: String(d.outcome || "requested"), status: String(d.status || "") };
+}
+ 
+export async function cancelJoinRequest(): Promise<void> {
+  const res = await authenticatedFetch("/api/team/cancel-request", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d?.error || "Could not cancel the request."); }
+}
+ 

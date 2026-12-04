@@ -70,7 +70,9 @@ import { AccessBanner, PaywallModal, TrialReminderModal, ProUpgradeHost } from "
 import { publishAccess } from "./lib/entitlements";
 import CoachMarks from "./components/CoachMarks";
 import NewPatientEntryMenu, { type EntryMethod, isTriageCategoryPending } from "./components/NewPatientEntryMenu";
-import { validateTeamInvite } from "./services/teamInviteService";
+import { validateTeamInvite, previewInvite } from "./services/teamInviteService";
+import JoinTeamSheet from "./components/JoinTeamSheet";
+import { savePendingInvite, loadPendingInvite, clearPendingInvite } from "./lib/pendingInvite";
 import { createQuickDischargeCase } from "./components/QuickDischargeIntake";
 import ConsentModal from "./components/ConsentModal";
 import { BoundChatModal } from "./components/BoundChatModal";
@@ -333,22 +335,23 @@ useEffect(() => {
     if (path.includes("/join/") || path.includes("/invite/")) {
       const token = (path.includes("/join/") ? path.split("/join/")[1] : path.split("/invite/")[1])?.split("?")[0]?.replace(/\/+$/, "");
       if (token) {
-        validateTeamInvite(token).then(result => {
-          if (result.valid && result.hospital) {
-            setInitialHospital(result.hospital);
+        // JOIN fix (4 Dec 2026): keep the link for 7 days (survives WhatsApp's browser → app, email
+        // verification in another tab). Forget it only when the server says it is no good.
+        previewInvite(token).then(result => {
+          if (result.ok) {
+            setInitialHospital(result.card.hospitalName || result.card.teamName);
             setActiveInviteToken(token);
             setInviteValidationError("");
-            if (typeof sessionStorage !== "undefined") {
-              sessionStorage.setItem("ermate_pending_invite_token", token);
-              sessionStorage.setItem("ermate_pending_invite_hospital", result.hospital);
-            }
-            setLoginScreenMode("signup");
+            savePendingInvite(token, result.card.hospitalName || result.card.teamName);
+          } else if (result.ok === false && result.kind === "invalid") {
+            clearPendingInvite();
+            setInviteValidationError((result as any).error || "Invalid or expired invitation link.");
           } else {
-            setInviteValidationError(result.error || "Invalid or expired invitation link.");
-            setLoginScreenMode("signup");
+            setActiveInviteToken(token); // offline: keep it, the join screen offers Try again
+            savePendingInvite(token);
           }
+          if (!auth.currentUser) setLoginScreenMode("signup");
         });
-      }
     } else if (path.endsWith("/join") || path.endsWith("/invite")) {
       setLoginScreenMode("signup");
     }
@@ -1614,27 +1617,26 @@ useEffect(() => {
   useEffect(() => {
     if (!isLoggedIn || !auth.currentUser) return;
     if (typeof sessionStorage === "undefined") return;
-
-    const storedToken = sessionStorage.getItem("ermate_pending_invite_token");
-    const storedHospital = sessionStorage.getItem("ermate_pending_invite_hospital");
-
-    if (storedToken && storedToken.trim()) {
-      const cleanToken = storedToken.trim();
-      validateTeamInvite(cleanToken)
+const stored = loadPendingInvite();
+ 
+    if (stored && stored.token.trim()) {
+      const cleanToken = stored.token.trim();
+      previewInvite(cleanToken)
         .then((result) => {
-          if (result.valid && result.hospital) {
+          if (result.ok) {
             setActiveInviteToken(cleanToken);
-            setInitialHospital(result.hospital);
-          } else {
-            // Invalid, expired, revoked, or max uses exceeded
-            sessionStorage.removeItem("ermate_pending_invite_token");
-            sessionStorage.removeItem("ermate_pending_invite_hospital");
+            setInitialHospital(result.card.hospitalName || result.card.teamName);
+          } else if (result.ok === false && result.kind === "invalid") {
+            // Invalid, expired, revoked, or used up — the server said so
+            clearPendingInvite();
             setActiveInviteToken("");
             setInitialHospital("");
+          } else {
+            setActiveInviteToken(cleanToken); // network trouble: keep the link; the join screen retries
           }
         })
         .catch((err) => {
-          console.warn("Could not revalidate pending invite on login:", err);
+          console.warn("Could not revalidate pending invite on login:", err?.message || err);
         });
     }
   }, [isLoggedIn]);
@@ -7493,8 +7495,29 @@ const handleSignOut = async () => {
           {(() => {
             return (
               <>
-                {/* Pending Joining Offer Invite Banner */}
-          {initialHospital && profile?.hospital?.trim().toLowerCase() !== initialHospital.trim().toLowerCase() && (
+                {/* JOIN fix (4 Dec 2026): an invite link opens the join screen (by TEAM ID). The old banner
+                    compared hospital NAMES and stayed hidden when the doctor's profile already named the same
+                    hospital — so the doctor never got to "Request to join". */}
+          {isLoggedIn && activeInviteToken && (
+            <JoinTeamSheet
+              token={activeInviteToken}
+              defaultRole={String((profile as any)?.displayRole || "")}
+              onClose={(forget) => {
+                if (forget) clearPendingInvite();
+                setActiveInviteToken("");
+                setInitialHospital("");
+              }}
+              onOpenTeam={() => navigateToTab("team")}
+              onChanged={async () => {
+                if (!auth.currentUser) return;
+                try {
+                  const fresh = await getDoc(doc(db, "users", auth.currentUser.uid));
+                  if (fresh.exists()) setProfile(fresh.data() as UserProfile);
+                } catch { /* the live listener catches up */ }
+              }}
+            />
+          )}
+          {false && initialHospital && (
             <div className="mb-6 bg-gradient-to-r from-indigo-50 to-blue-50 dark:from-indigo-950/20 dark:to-blue-950/20 border border-indigo-200 dark:border-indigo-900 rounded-2xl p-4 md:p-6 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-sm animate-fade-in no-print">
               <div className="space-y-1.5 flex-1">
                 <div className="flex items-center gap-2">

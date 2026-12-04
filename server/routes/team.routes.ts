@@ -211,14 +211,30 @@ router.get("/invite-preview/:token", async (req, res) => {
       return res.status(400).json({ error: "Invite usage limit exceeded." });
     }
 
+    // Join screen card (4 Dec 2026): like a group invite — name, how many members, who runs it, link limits.
+    const teamId = String(data.teamId || data.hospitalId || "");
+    let memberCount = 0, adminName = "";
+    try {
+      const ms = teamId ? await db.collection("team_members").where("hospitalId", "==", teamId).get() : null;
+      for (const d of ms?.docs || []) {
+        const m = d.data();
+        if (!isActiveStatus(m.status) || m.membershipVerified !== true) continue;
+        memberCount++;
+        if (!adminName && isTeamAdmin(m)) adminName = String(m.name || "").slice(0, 80);
+      }
+    } catch { /* card still shows without counts */ }
     return res.json({
       valid: true,
-      teamId: data.teamId || data.hospitalId || "",
+      teamId,
       teamName: data.teamName || data.hospitalName || "",
       hospitalName: data.hospitalName || "",
       department: data.department || "Emergency Medicine",
       role: data.role || "resident",
-      expiresAt: data.expiresAt
+      expiresAt: data.expiresAt,
+      usesLeft: typeof data.maxUses === "number" ? Math.max(0, data.maxUses - (data.usedCount || 0)) : null,
+      emailOnly: !!data.invitedEmail,
+      memberCount,
+      adminName,
     });
   } catch (error: any) {
     console.error("Error previewing invite:", error);
@@ -564,6 +580,32 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
 // in a transaction). Admin approval is still always required.
 router.post("/accept-invite", (req: AuthRequest, res) => handleAcceptInvite(req, res));
 
+/**
+ * Join screen (4 Dec 2026): the signed-in doctor's standing for an invite link, by TEAM ID — never by
+ * hospital name. none | pending_here | member_here | pending_other | member_other.
+ */
+router.get("/join-status/:token", async (req: AuthRequest, res) => {
+  try {
+    const raw = String(req.params.token || "").trim();
+    let inv = await db.collection("teamInvites").doc(hashInviteToken(raw)).get();
+    if (!inv.exists) inv = await db.collection("teamInvites").doc(raw).get();
+    if (!inv.exists) return res.status(404).json({ error: "Invite not found." });
+    const d = inv.data()!;
+    const inviteTeam = String(d.teamId || d.hospitalId || "");
+    const me = await db.collection("team_members").doc(req.user!.uid).get();
+    const m = me.exists ? me.data()! : null;
+    const myTeam = m ? String(m.teamId || m.hospitalId || "") : "";
+    const myTeamName = m ? String(m.teamName || m.hospitalName || m.hospital || "") : "";
+    let status = "none";
+    if (m && isActiveStatus(m.status) && m.membershipVerified === true) status = myTeam === inviteTeam ? "member_here" : "member_other";
+    else if (m && m.status === "pending_approval") status = myTeam === inviteTeam ? "pending_here" : "pending_other";
+    return res.json({ status, myTeamName, requestedRole: m?.status === "pending_approval" ? String(m.role || "") : "" });
+  } catch (error: any) {
+    console.error("Error checking join status:", error);
+    return res.status(500).json({ error: "Could not check your team status." });
+  }
+});
+
 /** Join request alert (4 Dec 2026): tell every active, verified Team Admin / HOD. Never blocks the request. */
 async function notifyAdminsOfJoinRequest(teamId: string, teamName: string, applicant: { uid: string; name: string; role: string }) {
   try {
@@ -673,6 +715,7 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
     }
 
     let joinInfo: { teamId: string; teamName: string; name: string; role: string } | null = null;
+    let outcome: "requested" | "already_pending" | "already_member" = "requested";
     await db.runTransaction(async (tx) => {
       const invTx = await tx.get(inviteRef);
       if (!invTx.exists) throw new Error("Invite does not exist.");
@@ -705,11 +748,17 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
 
       if (existingMemberSnap.exists) {
         const existingMember = existingMemberSnap.data()!;
+        const existingTeam = String(existingMember.teamId || existingMember.hospitalId || "");
+        const thisTeam = String(currentInv.teamId || currentInv.hospitalId || "");
         if (isActiveStatus(existingMember.status)) {
-          throw new Error("You already have an active hospital membership. Leave your current team before requesting to join another team.");
+          if (existingTeam === thisTeam) { outcome = "already_member"; return; }
+          throw Object.assign(new Error(`You are already in ${existingMember.teamName || existingMember.hospitalName || "another team"}. Leave that team first to join this one.`), { code: "MEMBER_OTHER" });
         }
         if (existingMember.status === "pending_approval") {
-          return;
+          // JOIN fix (4 Dec 2026): before, a pending request for a DIFFERENT team returned "success" and
+          // nothing was created here — the admin never saw the doctor.
+          if (existingTeam === thisTeam) { outcome = "already_pending"; return; }
+          throw Object.assign(new Error(`You already asked to join ${existingMember.teamName || existingMember.hospitalName || "another team"}. Cancel that request first.`), { code: "PENDING_OTHER", otherTeam: String(existingMember.teamName || existingMember.hospitalName || "") });
         }
 
         const historyRef = memberRef.collection("history").doc();
@@ -778,14 +827,21 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
     const ji = joinInfo as { teamId: string; teamName: string; name: string; role: string } | null;
     if (ji) await notifyAdminsOfJoinRequest(ji.teamId, ji.teamName, { uid, name: ji.name, role: ji.role });
 
+    // the doctor's membership record as now saved — the join screen shows success only from this
+    const saved = await db.collection("team_members").doc(uid).get();
+    const sm = saved.exists ? saved.data()! : {};
     return res.json({
       success: true,
-      message: "Join request submitted. Waiting for Admin approval.",
-      status: "pending_approval"
+      outcome,
+      message: (outcome as string) === "already_member" ? "You are already in this team." : "Join request submitted. Waiting for Admin approval.",
+      status: String(sm.status || ""),
+      teamId: String(sm.teamId || sm.hospitalId || ""),
+      teamName: String(sm.teamName || sm.hospitalName || ""),
     });
   } catch (error: any) {
-    console.error("Error accepting invite:", error);
-    return res.status(400).json({ error: error.message || "Failed to submit join request." });
+    console.error("Error accepting invite:", error?.code || "", error?.message || error);
+    const code = error?.code === "PENDING_OTHER" || error?.code === "MEMBER_OTHER" ? error.code : undefined;
+    return res.status(code ? 409 : 400).json({ error: error.message || "Failed to submit join request.", code, otherTeam: error?.otherTeam });
   }
 }
 
@@ -3554,6 +3610,61 @@ router.post("/rota/calendar-links", async (req: AuthRequest, res) => {
   }
 });
 
+/**
+ * 4 Dec 2026 — universal rota reading: what this team's rota short forms mean (beyond the short forms kept on
+ * each shift) and which rota name is which team member. Saved by the Team Admin / HOD / Rota Manager on the
+ * upload check screen so next month's rota reads the same way. Any active verified member can read it.
+ */
+const ROTA_CODE_RE = /^[A-Z0-9]{1,12}$/;
+router.get("/rota/settings", async (req: AuthRequest, res) => {
+  try {
+    const snap = await db.collection("team_members").doc(req.user!.uid).get();
+    const me = snap.exists ? snap.data() || {} : null;
+    const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+    if (!teamId) return res.status(403).json({ error: "Join a team first." });
+    const doc = await db.collection("rota_settings").doc(teamId).get();
+    const d: any = doc.exists ? doc.data() : {};
+    return res.json({ codes: d.codes || {}, aliases: d.aliases || {} });
+  } catch (error: any) {
+    console.error("Error loading rota settings:", error);
+    return res.status(500).json({ error: "Could not load rota settings." });
+  }
+});
+
+router.post("/rota/settings", async (req: AuthRequest, res) => {
+  try {
+    const teamId = await rotaEditor(req.user!.uid);
+    if (!teamId) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can change this." });
+    const inCodes = req.body?.codes && typeof req.body.codes === "object" ? req.body.codes : {};
+    const inAliases = req.body?.aliases && typeof req.body.aliases === "object" ? req.body.aliases : {};
+    const codes: Record<string, string> = {};
+    for (const [k, v] of Object.entries(inCodes).slice(0, 200)) {
+      const code = String(k).toUpperCase().replace(/[\s.]/g, "");
+      const val = String(v ?? "").slice(0, 60);
+      if (ROTA_CODE_RE.test(code) && /^[A-Za-z0-9_-]{1,60}$/.test(val)) codes[code] = val; // a shift id, or "off"
+    }
+    // a name can only point at an active verified member of THIS team ("" = not in team)
+    const membersSnap = await db.collection("team_members").where("hospitalId", "==", teamId).get();
+    const emails = new Set(membersSnap.docs.map((d) => d.data()).filter((m) => isActiveStatus(m.status) && m.membershipVerified === true && m.email).map((m) => String(m.email).toLowerCase()));
+    const aliases: Record<string, string> = {};
+    for (const [k, v] of Object.entries(inAliases).slice(0, 300)) {
+      const key = String(k).toLowerCase().replace(/[^a-z\s]/g, " ").replace(/\s+/g, " ").trim().slice(0, 60);
+      const email = String(v ?? "").toLowerCase().trim();
+      if (key && (email === "" || emails.has(email))) aliases[key] = email;
+    }
+    const ref = db.collection("rota_settings").doc(teamId);
+    await db.runTransaction(async (tx) => {
+      const cur = await tx.get(ref);
+      const d: any = cur.exists ? cur.data() : {};
+      tx.set(ref, { teamId, codes: { ...(d.codes || {}), ...codes }, aliases: { ...(d.aliases || {}), ...aliases }, updatedAt: nowIso(), updatedBy: req.user!.uid }, { merge: true });
+    });
+    return res.json({ success: true, saved: { codes: Object.keys(codes).length, aliases: Object.keys(aliases).length } });
+  } catch (error: any) {
+    console.error("Error saving rota settings:", error);
+    return res.status(500).json({ error: "Could not save." });
+  }
+});
+
 router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;
@@ -3744,6 +3855,25 @@ router.post("/notifications/prefs", async (req: AuthRequest, res) => {
   } catch (error: any) {
     console.error("Error saving notification settings:", error);
     return res.status(500).json({ error: "Could not save." });
+  }
+});
+
+/** Teams Beta (4 Dec 2026): "Report an issue" → platform admin's Activity feed. Text only, capped, no clinical data asked. */
+router.post("/report-issue", async (req: AuthRequest, res) => {
+  try {
+    const text = String(req.body?.text || "").trim().slice(0, 1000);
+    if (text.length < 5) return res.status(400).json({ error: "Tell us a little more." });
+    const me = await db.collection("team_members").doc(req.user!.uid).get();
+    const m = me.exists ? me.data()! : {};
+    await db.collection("teamAuditLog").doc().set({
+      eventType: "TEAM_ISSUE_REPORTED", actorUid: req.user!.uid, actorEmail: (req.user!.email || "").toLowerCase(),
+      teamId: String(m.teamId || m.hospitalId || ""), teamName: String(m.teamName || m.hospitalName || ""),
+      text, page: String(req.body?.page || "").slice(0, 40), createdAt: nowIso(),
+    });
+    return res.json({ success: true });
+  } catch (error: any) {
+    console.error("Error saving issue report:", error?.message || error);
+    return res.status(500).json({ error: "Could not send." });
   }
 });
 

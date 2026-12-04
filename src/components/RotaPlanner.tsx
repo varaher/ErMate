@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { fetchTeamDuties, previewRota, publishRota, TeamDuty, RotaPreview } from "../services/rotashifts";
 import { normalizeShiftSlot } from "./ShiftTimingsEditor";
-import { authenticateGoogleWorkspace } from "../services/googleWorkspace";
+import { authenticateCalendarOnly, clearCalendarOnlyToken } from "../services/googleWorkspace";
 import { syncRotaCalendar, RotaCalendarResult } from "../services/rotaCalendarSync";
 import {
   Draft, PlannerRow, PlannerView, draftSize, draftToSend, dutyTimes, emptyDraft, findOverlaps, istDate, istTime,
@@ -45,8 +45,9 @@ export default function RotaPlanner({ members, shifts, canEdit, onSent }: Props)
   const syncCalendar = async () => {
     setCal({ running: true, done: 0, total: 0 });
     try {
-      const token = await authenticateGoogleWorkspace();
+      const token = await authenticateCalendarOnly(); // Calendar permission only (no Drive)
       const result = await syncRotaCalendar(token, from, to, nameOf, (d, t) => setCal({ running: true, done: d, total: t }));
+      if (result.authExpired) clearCalendarOnlyToken(); // next Retry asks Google again
       setCal({ result });
     } catch (e: any) {
       setCal({ error: e?.message || "Could not reach Google Calendar." });

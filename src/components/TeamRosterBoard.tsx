@@ -6,6 +6,7 @@ import { HowTeamsWorks, HowRotaWorks, MyUpcomingDuties } from "./TeamGuides";
 import { DutyBoard } from "./DutyBoard";
 import RotaPlanner from "./RotaPlanner";
 import { TeamNotifications } from "./TeamNotifications";
+import { TeamsBetaNote } from "./TeamsBeta";
 import { WorkspaceRotaSyncModal } from "./shared/WorkspaceRotaSyncModal";
 import React, { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { TEAM_ROLE_OPTIONS, teamRoleLabel, teamRoleOptionsFor } from "../lib/teamRoles";
@@ -23,14 +24,14 @@ import { auth, db } from "../firebase";
 import { doc, getDoc } from "firebase/firestore";
 
 export const ROTA_SHIFTS = [
-  { id: "morning", name: "Morning", time: "08:00 - 14:00", color: "text-amber-600 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-400/10 dark:border-amber-400/20" },
-  { id: "evening", name: "Evening", time: "14:00 - 20:00", color: "text-orange-600 bg-orange-50 border-orange-200 dark:text-orange-400 dark:bg-orange-400/10 dark:border-orange-400/20" },
-  { id: "night", name: "Night", time: "20:00 - 08:00", color: "text-indigo-600 bg-indigo-50 border-indigo-200 dark:text-indigo-400 dark:bg-indigo-400/10 dark:border-indigo-400/20" },
-  { id: "off", name: "Off Shift", time: "Off Duty", color: "text-slate-500 bg-slate-50 border-slate-200 dark:text-slate-400 dark:bg-slate-400/10 dark:border-slate-400/20" },
-  { id: "d1", name: "D1 Shift", time: "08:00 - 18:00", color: "text-teal-600 bg-teal-50 border-teal-200 dark:text-teal-400 dark:bg-teal-400/10 dark:border-teal-400/20" },
-  { id: "d2", name: "D2 Shift", time: "18:00 - 08:00", color: "text-rose-600 bg-rose-50 border-rose-200 dark:text-rose-400 dark:bg-rose-400/10 dark:border-rose-400/20" },
-  { id: "g1", name: "G1 Shift", time: "08:00 - 16:00", color: "text-cyan-600 bg-cyan-50 border-cyan-200 dark:text-cyan-400 dark:bg-cyan-400/10 dark:border-cyan-400/20" },
-  { id: "g2", name: "G2 Shift", time: "12:00 - 20:00", color: "text-emerald-600 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-400/10 dark:border-emerald-400/20" },
+  { id: "morning", codes: ["M"], name: "Morning", time: "08:00 - 14:00", color: "text-amber-600 bg-amber-50 border-amber-200 dark:text-amber-400 dark:bg-amber-400/10 dark:border-amber-400/20" },
+  { id: "evening", codes: ["E"], name: "Evening", time: "14:00 - 20:00", color: "text-orange-600 bg-orange-50 border-orange-200 dark:text-orange-400 dark:bg-orange-400/10 dark:border-orange-400/20" },
+  { id: "night", codes: ["N"], name: "Night", time: "20:00 - 08:00", color: "text-indigo-600 bg-indigo-50 border-indigo-200 dark:text-indigo-400 dark:bg-indigo-400/10 dark:border-indigo-400/20" },
+  { id: "off", codes: ["O", "OFF", "L", "LEAVE"], name: "Off Shift", time: "Off Duty", color: "text-slate-500 bg-slate-50 border-slate-200 dark:text-slate-400 dark:bg-slate-400/10 dark:border-slate-400/20" },
+  { id: "d1", codes: ["D1"], name: "D1 Shift", time: "08:00 - 18:00", color: "text-teal-600 bg-teal-50 border-teal-200 dark:text-teal-400 dark:bg-teal-400/10 dark:border-teal-400/20" },
+  { id: "d2", codes: ["D2"], name: "D2 Shift", time: "18:00 - 08:00", color: "text-rose-600 bg-rose-50 border-rose-200 dark:text-rose-400 dark:bg-rose-400/10 dark:border-rose-400/20" },
+  { id: "g1", codes: ["G1"], name: "G1 Shift", time: "08:00 - 16:00", color: "text-cyan-600 bg-cyan-50 border-cyan-200 dark:text-cyan-400 dark:bg-cyan-400/10 dark:border-cyan-400/20" },
+  { id: "g2", codes: ["G2"], name: "G2 Shift", time: "12:00 - 20:00", color: "text-emerald-600 bg-emerald-50 border-emerald-200 dark:text-emerald-400 dark:bg-emerald-400/10 dark:border-emerald-400/20" },
 ];
 
 export const SHIFT_COLOR_OPTIONS = [
@@ -729,6 +730,7 @@ export default function TeamRosterBoard({
     };
     return (
       <div id="team-roster-board" className="max-w-4xl mx-auto text-left animate-fade-in">
+        <div className="mb-4"><TeamsBetaNote /></div>
         <div className="mb-4"><HowTeamsWorks stage="pending" /></div>
         <div data-testid="team-request-pending" className="bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-900/50 rounded-2xl p-5 space-y-3">
           <p className="text-sm font-bold text-slate-900 dark:text-white">Request sent — waiting for approval</p>
@@ -754,6 +756,7 @@ export default function TeamRosterBoard({
     return (
       <div id="team-roster-board" className="space-y-6 text-slate-800 dark:text-slate-100 max-w-4xl mx-auto text-left animate-fade-in">
              {/* Plain-words "Work as a team" (replaces the Individual Workspace + Transition cards) */}
+        <div className="mb-4"><TeamsBetaNote /></div>
         <HowTeamsWorks stage="independent" />
         <div data-testid="team-unlock-hint">
           <TeamStartCard role={profile?.displayRole || profile?.role} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
@@ -993,6 +996,7 @@ export default function TeamRosterBoard({
       {/* ======================================================== */}
       {activeTab === "home" ? (
         <>
+        <div className="mb-4"><TeamsBetaNote /></div>
         <div className="mb-4"><HowTeamsWorks stage={canEditShifts ? "admin" : "member"} /></div>
         <TeamHomeView
           teamName={myCanonicalMember?.teamName || profile.teamName || ""}
@@ -2008,6 +2012,18 @@ export default function TeamRosterBoard({
       {/* ======================================================== */}
       {activeTab === "rota" && (
         <div className="space-y-6 animate-fade-in">
+          {/* 4 Dec 2026: every hospital's rota uses its own short forms — ask for them before the first upload */}
+          {canEditShifts && !(shifts || []).some((s: any) => Array.isArray(s?.codes) && s.codes.length > 0) && (
+            <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/20 space-y-2" data-testid="rota-codes-setup">
+              <p className="text-sm font-bold text-amber-900 dark:text-amber-200">First, tell ErMate your rota's short forms</p>
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                Every hospital writes its rota differently (M, A, N1, G1, 12HR, O, L…). In Shift timings below, add each shift with its times and the short forms used for it,
+                and list the short forms that mean off or leave. ErMate then reads your Excel or photo exactly — nothing is guessed.
+              </p>
+              <button type="button" onClick={() => document.getElementById("shift-setup")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+                className="text-xs font-bold px-3 py-1.5 rounded-lg bg-amber-600 text-white">Set up short forms</button>
+            </div>
+          )}
           <HowRotaWorks canEdit={canEditShifts} />
           <MyUpcomingDuties />
           {/* Rota Part 2A: day / week / month rota; admins add, edit, transfer or cancel duties through the same send engine */}
@@ -2160,7 +2176,7 @@ export default function TeamRosterBoard({
           </div>
 
           {/* Universal Shift Setup (Shift Configuration for HOD) */}
-          <div className="bg-slate-50 dark:bg-slate-950/40 border border-slate-150 dark:border-slate-850 p-5 rounded-2xl space-y-4">
+          <div id="shift-setup" className="bg-slate-50 dark:bg-slate-950/40 border border-slate-150 dark:border-slate-850 p-5 rounded-2xl space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <span className="text-[10px] font-black uppercase tracking-wider text-purple-700 dark:text-purple-400 font-mono">
@@ -2753,7 +2769,9 @@ export default function TeamRosterBoard({
       onSuccess={() => {
             setShowWorkspaceSync(false);
           }} 
-          teamMembers={teamMembers.map(m => ({ email: m.email, name: m.name || m.email }))}
+          teamMembers={teamMembers.filter(m => isActiveMembershipStatus(m.status) && !!m.email).map(m => ({ email: m.email, name: m.name || m.email }))}
+          shifts={activeShifts}
+          canEditSettings={canEditShifts}
         />
       )}
 

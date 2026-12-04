@@ -3499,6 +3499,25 @@ app.post("/api/parse-rota", requireAuth, meterCredits("parse_rota", () => firest
     if (!csvData && !imageOk) return res.status(400).json({ error: "Missing spreadsheet data" });
 
     const ai = getAI();
+    // 4 Dec 2026 - universal grid rotas: for a photo / PDF, ErMate asks only for an exact TRANSCRIPTION of the
+    // table (names, dates, the short form in every cell). What each short form means is decided by the team's
+    // own settings in the app, never guessed here.
+    if (req.body?.mode === "table" && imageOk) {
+      const known = Array.isArray(req.body?.knownCodes) ? req.body.knownCodes.map((c: any) => String(c).slice(0, 12)).filter(Boolean).slice(0, 60) : [];
+      const tablePrompt = `Transcribe the duty rota table in this image exactly, as a grid of cell text.
+Return JSON: {"title": "month or title text if visible, else empty", "rows": [["cell", "cell", ...], ...]}.
+Include the header row with the dates exactly as written, the column of staff names, and EVERY cell's text exactly as written (short forms such as ${known.length ? known.join(", ") : "M, A, N1, G1, O, L"}). An empty cell is "". Keep each row's cells in column order so dates line up.
+Do not interpret, expand, translate or correct anything. Ignore cell colours. Do not add rows or people that are not in the image.`;
+      const tr = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [{ inlineData: { mimeType: String(mimeType), data: image } }, { text: tablePrompt }],
+        config: { responseMimeType: "application/json", temperature: 0 },
+      });
+      let tdata: any = {};
+      try { tdata = JSON.parse(tr.text || "{}"); } catch { tdata = JSON.parse(String(tr.text || "{}").replace(/```json/g, "").replace(/```/g, "")); }
+      const rows = Array.isArray(tdata.rows) ? tdata.rows.slice(0, 220).map((r: any) => (Array.isArray(r) ? r.slice(0, 45).map((c: any) => String(c ?? "").slice(0, 40)) : [])) : [];
+      return res.json({ success: true, table: rows, title: String(tdata.title || "").slice(0, 80) });
+    }
     const prompt = `
       You are an expert hospital administrator and scheduling AI.
       Below is a raw CSV/text dump of a doctor's shift Rota for the ER department for ${monthYear || "this month"}.

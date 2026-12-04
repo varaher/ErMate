@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { codesToText, textToCodes, duplicateCodes } from "../lib/rotaGrid";
 
 /**
  * Shift timings editor (Rota stabilization Part 1, 3 Dec 2026). NEW FILE.
@@ -23,6 +24,9 @@ export interface ShiftSlot {
   end?: string;
   overnight?: boolean;
   offDuty?: boolean;
+  /** 4 Dec 2026: the short forms this hospital's rota uses for this shift ("M", "MOR"). On the off-duty slot:
+   *  every "not a duty" form (O, OFF, L, CL, CO …). Read by the rota upload — never guessed. */
+  codes?: string[];
 }
 
 interface Props {
@@ -55,7 +59,9 @@ export function normalizeShiftSlot(s: any): ShiftSlot {
   }
   const offDuty = s?.offDuty === true || (!start && isOffText(time)) || String(s?.id || "") === "off";
   const valid = HHMM.test(start) && HHMM.test(end);
+  const codes = Array.isArray(s?.codes) ? textToCodes(s.codes.join(",")) : [];
   return {
+    codes,
     id: String(s?.id || ""),
     name: String(s?.name || ""),
     color: String(s?.color || ""),
@@ -94,14 +100,16 @@ export function validateShiftSlots(list: ShiftSlot[]): string[] {
       if (HHMM.test(String(s.start || "")) && s.start === s.end) errors.push(`${label}: start and end cannot be the same.`);
     }
   });
+  for (const c of duplicateCodes(list)) errors.push(`The short form "${c}" is used for two shifts. Keep it on one.`);
   return errors;
 }
 
 /** The stored form of a slot (keeps the old "time" text for older screens). */
 export function toStoredSlot(s: ShiftSlot): ShiftSlot {
-  if (s.offDuty) return { id: s.id, name: s.name.trim(), color: s.color, time: "Off Duty", offDuty: true };
+  const codes = textToCodes((s.codes || []).join(","));
+  if (s.offDuty) return { id: s.id, name: s.name.trim(), color: s.color, time: "Off Duty", offDuty: true, codes };
   return {
-    id: s.id, name: s.name.trim(), color: s.color,
+    id: s.id, name: s.name.trim(), color: s.color, codes,
     start: s.start, end: s.end, overnight: String(s.end) <= String(s.start),
     time: `${s.start} - ${s.end}`,
   };
@@ -250,6 +258,11 @@ export default function ShiftTimingsEditor({ shifts, defaultShifts, colorOptions
                 )}
                 {used > 0 && <span className="text-[10px] text-slate-400">{used} on this shift</span>}
               </div>
+              <label className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500" data-testid="shift-codes">
+                <span className="font-semibold">{s.offDuty ? "Short forms that mean no duty" : "Short forms in your rota"}</span>
+                <CodesInput value={s.codes} disabled={!canEdit} placeholder={s.offDuty ? "O, OFF, L, CL, CO" : "e.g. M, MOR"}
+                  onChange={(codes) => update(s.id, { codes })} className={`${input} font-mono flex-1 min-w-[140px]`} />
+              </label>
             </div>
           );
         })}
@@ -293,5 +306,18 @@ export default function ShiftTimingsEditor({ shifts, defaultShifts, colorOptions
         </p>
       )}
     </div>
+  );
+}
+/** Comma-separated short forms; keeps what the user typed until they leave the box. */
+function CodesInput({ value, onChange, disabled, placeholder, className }: { value?: string[]; onChange: (c: string[]) => void; disabled?: boolean; placeholder: string; className: string }) {
+  const [text, setText] = useState(codesToText(value));
+  const [focused, setFocused] = useState(false);
+  useEffect(() => { if (!focused) setText(codesToText(value)); }, [value, focused]);
+  return (
+    <input type="text" value={text} disabled={disabled} placeholder={placeholder} maxLength={80} aria-label="Short forms"
+      onFocus={() => setFocused(true)}
+      onChange={(e) => { setText(e.target.value); onChange(textToCodes(e.target.value)); }}
+      onBlur={() => { setFocused(false); setText(codesToText(textToCodes(text))); }}
+      className={className} />
   );
 }

@@ -11,7 +11,7 @@ import { getMyShiftsState, refreshMyShifts, subscribeMyShifts, MyShiftsState } f
  */
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
-const VERSION = "v6";
+const VERSION = "v7";
 
 function useGuide(name: string): [boolean, () => void, () => void] {
   const key = `ermate.guide.${name}.${VERSION}:${auth.currentUser?.uid || "anon"}`;
@@ -87,6 +87,7 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
   const steps: [string, string][] = canEdit
     ? [
         ["Shift timings", "Open Edit shift timings. Keep the default template or set your hospital's own hours. Night shifts that end the next morning are marked automatically."],
+        ["Short forms first", "In Shift timings, add each shift with its times and the short forms your rota uses (for example M, A, N1, G1, 12HR), and the short forms that mean off or leave (O, L, CL…). Done once; ErMate then reads your grid rota exactly."],
         ["Prepare", "Upload the monthly rota — Excel, CSV, PDF, photo or Google Sheets — or build it in the Rota planner (day, week or month view): Add duty from a hospital shift or custom times."],
         ["Edit a duty", "In the planner, Edit changes the time or gives the duty to another doctor (they are both told); Cancel duty removes just that one. Overlapping duties for one doctor are flagged and cannot be sent."],
         ["Review", "Check each doctor, date and time. ErMate shows what will be new, changed, moved or removed."],

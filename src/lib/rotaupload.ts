@@ -9,7 +9,7 @@
  */
 
 export const ROTA_MAX_ROWS = 200;
-export const ROTA_MAX_COLS = 26;
+export const ROTA_MAX_COLS = 40; // 4 Dec 2026: a month grid (name + 31 days + totals) needs more than 26
 export const ROTA_MAX_XLSX_BYTES = 3 * 1024 * 1024;
 export const ROTA_MAX_CSV_BYTES = 1024 * 1024;
 export const ROTA_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
@@ -201,7 +201,21 @@ export function excelSerialToText(serial: number): string {
   return frac > 0 ? `${date} ${hh}:${mm}` : date;
 }
 
-export async function xlsxToRows(bytes: Uint8Array): Promise<string[][]> {
+/** 4 Dec 2026: the workbook's tab names, in tab order (a rota file often has one tab per month). */
+export async function xlsxSheetNames(bytes: Uint8Array): Promise<string[]> {
+  let files: Map<string, () => Promise<Uint8Array>>;
+  try { files = await readZip(bytes); } catch { throw new Error("That does not look like a valid .xlsx file."); }
+  const f = files.get("xl/workbook.xml");
+  const wb = f ? new TextDecoder().decode(await f()) : "";
+  const out: string[] = [];
+  const re = /<sheet\b([^>]*)\/?>/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(wb))) out.push(unescapeXml(attr(m[1], "name")));
+  return out;
+}
+
+/** Reads one tab (default: the first) into rows of cell text. */
+export async function xlsxToRows(bytes: Uint8Array, sheetIndex = 0): Promise<string[][]> {
   let files: Map<string, () => Promise<Uint8Array>>;
   try { files = await readZip(bytes); } catch { throw new Error("That does not look like a valid .xlsx file."); }
   const text = async (name: string) => {
@@ -209,9 +223,10 @@ export async function xlsxToRows(bytes: Uint8Array): Promise<string[][]> {
     return f ? new TextDecoder().decode(await f()) : "";
   };
 
-  // First sheet in tab order.
+  // The chosen tab, in tab order.
   const wb = await text("xl/workbook.xml");
-  const first = /<sheet\b([^>]*)\/?>/.exec(wb);
+  const sheetTags = [...wb.matchAll(/<sheet\b([^>]*)\/?>/g)];
+  const first = sheetTags[Math.max(0, Math.min(sheetIndex, sheetTags.length - 1))] || null;
   let sheetPath = "xl/worksheets/sheet1.xml";
   if (first) {
     const rid = attr(first[1], "r:id");
@@ -227,7 +242,7 @@ export async function xlsxToRows(bytes: Uint8Array): Promise<string[][]> {
     }
   }
   const sheet = await text(sheetPath);
-  if (!sheet) throw new Error("The first sheet of that workbook could not be read.");
+  if (!sheet) throw new Error("That tab of the workbook could not be read.");
 
   const shared: string[] = [];
   const sst = await text("xl/sharedStrings.xml");

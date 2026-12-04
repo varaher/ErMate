@@ -138,4 +138,8 @@ t("send screen: Calendar only after ErMate saved, via reconciliation", modal.ind
 const planner = readFileSync("src/components/RotaPlanner.tsx", "utf8");
 t("planner: Sync / Retry button; blocked while changes are unsent; ErMate unaffected by Calendar errors", /Sync Google Calendar/.test(planner) && /"Retry"/.test(planner) && /disabled=\{!!cal\?\.running \|\| changes > 0\}/.test(planner) && /The rota in ErMate is not affected/.test(planner));
 
+const ws = readFileSync("src/services/googleWorkspace.ts", "utf8");
+const calOnly = ws.slice(ws.indexOf("export async function authenticateCalendarOnly"), ws.indexOf("export function clearCalendarOnlyToken"));
+t("planner Calendar sync asks Google for Calendar ONLY (no Drive — avoids the restricted-scope warning)", /authenticateCalendarOnly\(\)/.test(planner) && /calendar\.events/.test(calOnly) && !/drive|spreadsheets/.test(calOnly));
+
 main().then(() => { console.log(`${passed} passed, ${failed} failed`); if (failed) process.exit(1); }).catch((e) => { console.error(e); process.exit(1); });

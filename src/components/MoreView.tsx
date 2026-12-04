@@ -1,3 +1,4 @@
+import { BetaBadge } from "./TeamsBeta";
 import CreditsPlanCard from "./CreditsPlanCard";
 import LegalLinks from "./LegalLinks";
 import DeleteAccountCard from "./DeleteAccountCard";
@@ -351,7 +352,7 @@ export default function MoreView({
                       <Icon className="w-4 h-4" />
                     </span>
                     <span className="flex-1 min-w-0">
-                      <span className="block text-[15px] font-semibold text-slate-900 dark:text-white">{item.label}</span>
+                      <span className="block text-[15px] font-semibold text-slate-900 dark:text-white">{item.label}{item.id === "team" && <BetaBadge className="ml-1.5" />}</span>
                       <span className="block text-xs text-slate-500 dark:text-slate-400">{item.sub}</span>
                     </span>
                     <ChevronRight className="w-4 h-4 text-slate-300" />
@@ -805,6 +806,7 @@ export default function MoreView({
             >
               <Users className="w-3.5 h-3.5" />
               <span>Open Team Roster</span>
+              <BetaBadge />
             </button>
             )}
           </div>

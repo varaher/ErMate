@@ -6,15 +6,20 @@ import { publishRota, previewRota, RotaPublishCounts, RotaPreview } from "../../
 import { syncRotaCalendar } from "../../services/rotaCalendarSync";
 import { dateWindows, istDateKeyClient as istDateKey } from "../../lib/rotaPlanner";
 import { normalizeShift, ROTA_PING_LEAD_MIN, SAMPLE_ROTA_TSV, RotaShift } from "../../lib/rotasync";
-import { classifyRotaFile, rotaFileProblem, xlsxToRows, csvToRows, rowsToRotaText } from "../../lib/rotaupload";
+import { classifyRotaFile, rotaFileProblem, xlsxToRows, xlsxSheetNames, csvToRows, rowsToRotaText } from "../../lib/rotaupload";
+import { parseGrid, gridToShifts, monthHint, nameKey, normCode, ParsedGrid, GridSlot } from "../../lib/rotaGrid";
 
 interface Props {
   onClose: () => void;
   onSuccess: (count: number) => void;
   teamMembers: { email: string; name: string }[];
+  /** 4 Dec 2026: the team's shift timings with their short forms (universal grid rota reading). */
+  shifts?: any[];
+  /** Team Admin / HOD / Rota Manager: meanings of new short forms and names are saved for next month. */
+  canEditSettings?: boolean;
 }
 
-type Step = "choose" | "guide" | "auth" | "select" | "parsing" | "review" | "syncing" | "done";
+type Step = "choose" | "guide" | "auth" | "select" | "tab" | "parsing" | "review" | "syncing" | "done";
 interface Row { shift: any; matchedEmail: string | null; matchedName: string | null; clean: RotaShift | null }
 interface Problem { title: string; body: string }
 
@@ -23,7 +28,7 @@ function toProblem(err: any, fallbackTitle: string): Problem {
   return { title: fallbackTitle, body: err?.message || "Please try again." };
 }
 
-export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Props) {
+export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers, shifts = [], canEditSettings = false }: Props) {
   const [loading, setLoading] = useState(false);
   const [spreadsheets, setSpreadsheets] = useState<any[]>([]);
   const [problem, setProblem] = useState<Problem | null>(null);
@@ -44,6 +49,57 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   const [preview, setPreview] = useState<(RotaPreview & { key: string }) | { key: string; error: string } | null>(null);
   const [confirmReplace, setConfirmReplace] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
+
+  // ── Universal grid rota (4 Dec 2026): names × dates × the hospital's own short forms ──
+  const slots: GridSlot[] = React.useMemo(() => (shifts || []).map((s: any) => ({
+    id: String(s?.id || ""), name: String(s?.name || ""), offDuty: s?.offDuty === true || /off/i.test(String(s?.time || "")) && !s?.start,
+    start: s?.start || (String(s?.time || "").match(/(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/)?.[1] || ""),
+    end: s?.end || (String(s?.time || "").match(/(\d{2}:\d{2})\s*-\s*(\d{2}:\d{2})/)?.[2] || ""),
+    codes: Array.isArray(s?.codes) ? s.codes : [],
+  })), [shifts]);
+  const [grid, setGrid] = useState<ParsedGrid | null>(null);
+  const [rotaSettings, setRotaSettings] = useState<{ codes: Record<string, string>; aliases: Record<string, string> }>({ codes: {}, aliases: {} });
+  const [newCodes, setNewCodes] = useState<Record<string, string>>({});     // code -> slot id | "off" | "ignore"
+  const [newAliases, setNewAliases] = useState<Record<string, string>>({}); // name key -> email | "" (not in team)
+  const [tabs, setTabs] = useState<{ names: string[]; bytes: Uint8Array; pick: number } | null>(null);
+  useEffect(() => {
+    authenticatedFetch("/api/team/rota/settings").then(r => r.ok ? r.json() : null).then(d => { if (d) setRotaSettings({ codes: d.codes || {}, aliases: d.aliases || {} }); }).catch(() => {});
+  }, []);
+  const knownCodes = React.useMemo(() => [...new Set([...slots.flatMap(s => s.codes || []), ...Object.keys(rotaSettings.codes)].map(normCode))], [slots, rotaSettings]);
+  const gridResult = React.useMemo(() => {
+    if (!grid) return null;
+    const codes: Record<string, string> = { ...rotaSettings.codes };
+    for (const [c, v] of Object.entries(newCodes)) if (v && v !== "ignore") codes[c] = v;
+    return gridToShifts(grid, slots, teamMembers, { codes, aliases: { ...rotaSettings.aliases, ...newAliases } });
+  }, [grid, slots, teamMembers, rotaSettings, newCodes, newAliases]);
+  const unresolvedCodes = (gridResult?.unknownCodes || []).filter(u => !newCodes[u.code]);
+  const undecidedNames = (gridResult?.unmatchedNames || []).filter(n => newAliases[nameKey(n.name)] === undefined);
+  useEffect(() => {
+    if (!gridResult) return;
+    setValidatedRows(gridResult.shifts.map(s => {
+      const clean = normalizeShift({ doctorEmail: s.doctorEmail, shiftType: s.shiftType, startIso: s.startIso, endIso: s.endIso });
+      return { shift: { doctorName: s.doctorName, shiftType: `${s.shiftType} (${s.code}) · ${s.date}`, doctorEmail: s.doctorEmail }, matchedEmail: s.doctorEmail, matchedName: s.doctorName, clean };
+    }));
+  }, [gridResult]);
+  /** Rows from a sheet / photo: a grid is read with the team's short forms; anything else goes to the AI list reader. */
+  const readRows = async (rows: string[][], hint: string) => {
+    const g = parseGrid(rows, hint);
+    if (g && g.cells.length) { setGrid(g); return; }
+    setGrid(null);
+    await runParse({ csvData: rowsToRotaText(rows) });
+  };
+  const readTab = async (bytes: Uint8Array, index: number, name: string) => {
+    setStep("parsing"); setLoading(true); setProblem(null);
+    try {
+      const rows = await xlsxToRows(bytes, index);
+      if (rows.length === 0) throw new Error("That tab is empty. Choose the tab with this month's rota.");
+      await readRows(rows, name);
+      setStep("review");
+    } catch (err: any) {
+      setProblem(toProblem(err, "Could not read that tab."));
+      setStep("tab");
+    } finally { setLoading(false); }
+  };
 
   const connect = async () => {
     setSource("google");
@@ -104,7 +160,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       const token = await authenticateGoogleWorkspace();
       const rows = await getSpreadsheetData(token, fileId);
       if (!rows.length) throw new Error("That sheet is empty. Add your rota on the first tab and try again.");
-      await runParse({ csvData: rows.map((r: any[]) => r.join(",")).join("\n") });
+      await readRows(rows.map((r: any[]) => r.map((c: any) => String(c ?? ""))), String(spreadsheets.find(f => f.id === fileId)?.name || ""));
       setConfirmedToken(token);
       setStep("review");
     } catch (err: any) {
@@ -141,19 +197,39 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
     const bad = rotaFileProblem(kind, file.size);
     if (bad) { setProblem(bad); return; }
     setSource("upload");
+    setGrid(null); setNewCodes({}); setNewAliases({}); setTabs(null);
     setLoading(true);
     setStep("parsing");
     try {
-      if (kind === "xlsx" || kind === "csv") {
-        const rows = kind === "xlsx" ? await xlsxToRows(new Uint8Array(await file.arrayBuffer())) : csvToRows(await file.text());
-        if (rows.length === 0) throw new Error("No rows were found. Put the rota on the first tab, with the column names in the first row.");
-        await runParse({ csvData: rowsToRotaText(rows) });
-      } else if (kind === "pdf") {
-        await runParse({ image: await fileToBase64(file), mimeType: "application/pdf" });
+      if (kind === "xlsx") {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const names = await xlsxSheetNames(bytes).catch(() => [] as string[]);
+        if (names.length > 1) {
+          // one tab per month is common: suggest this month's (or next month's) tab, else the last tab
+          const now = new Date(); const next = new Date(now.getFullYear(), now.getMonth() + 1, 1);
+          const fits = (d: Date) => names.findIndex(n => { const h = monthHint(n); return h.month === d.getMonth() + 1 && (!h.year || h.year === d.getFullYear()); });
+          const pick = [fits(now), fits(next)].find(i => i >= 0) ?? names.length - 1;
+          setTabs({ names, bytes, pick });
+          setStep("tab");
+          return;
+        }
+        const rows = await xlsxToRows(bytes);
+        if (rows.length === 0) throw new Error("No rows were found in that file.");
+        await readRows(rows, `${names[0] || ""} ${file.name}`);
+      } else if (kind === "csv") {
+        const rows = csvToRows(await file.text());
+        if (rows.length === 0) throw new Error("No rows were found in that file.");
+        await readRows(rows, file.name);
       } else {
-        let b64 = "";
-        try { b64 = await photoToBase64(file); } catch { throw new Error("That photo could not be opened. Save it as a JPEG or PNG and try again."); }
-        await runParse({ image: b64, mimeType: "image/jpeg" });
+        // photo / PDF: the AI only TRANSCRIBES the table; the team's short forms decide what each cell means
+        const b64 = kind === "pdf" ? await fileToBase64(file) : await photoToBase64(file).catch(() => { throw new Error("That photo could not be opened. Save it as a JPEG or PNG and try again."); });
+        const mime = kind === "pdf" ? "application/pdf" : "image/jpeg";
+        const tr = await authenticatedFetch("/api/parse-rota", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ mode: "table", image: b64, mimeType: mime, knownCodes }) });
+        const td = await tr.json().catch(() => ({}));
+        const table: string[][] = Array.isArray(td?.table) ? td.table : [];
+        const g = table.length ? parseGrid(table, `${td?.title || ""} ${file.name}`) : null;
+        if (g && g.cells.length) setGrid(g);
+        else { setGrid(null); await runParse({ image: b64, mimeType: mime }); }
       }
       setStep("review");
     } catch (err: any) {
@@ -200,6 +276,13 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
     // admin's Google Calendar is reconciled with ErMate: new duty → invite; changed or given to another doctor
     // → the SAME event is updated; cancelled → its event is cancelled; unchanged → nothing; earlier failures
     // → retried. Rows the server rejected never get an invite.
+    // Remember new short forms and names for next month (never blocks: the rota is already saved).
+    if (canEditSettings && grid) {
+      const codes = Object.fromEntries(Object.entries(newCodes).filter(([, v]) => v && v !== "ignore"));
+      if (Object.keys(codes).length || Object.keys(newAliases).length) {
+        authenticatedFetch("/api/team/rota/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ codes, aliases: newAliases }) }).catch(() => {});
+      }
+    }
     if (source !== "google" || !confirmedToken) {
       // Upload path: ErMate only, never Google Calendar.
       setProgress(rowsToSync.length);
@@ -260,7 +343,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
   }, [previewKey, replaceRange, previewNonce]);
   const okPreview = preview && !("error" in preview) && preview.key === previewKey ? preview : null;
   const removing = okPreview ? okPreview.counts.cancelled + okPreview.counts.moved : 0;
-  const canSend = sendCount > 0 && !!okPreview && (!okPreview.replace || removing === 0 || confirmReplace);
+  const canSend = sendCount > 0 && !!okPreview && (!okPreview.replace || removing === 0 || confirmReplace) && unresolvedCodes.length === 0;
   const fmtDay = (d: string) => new Date(`${d}T00:00:00+05:30`).toLocaleDateString("en-IN", { day: "numeric", month: "short", timeZone: "Asia/Kolkata" });
 
   return (
@@ -413,6 +496,66 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
             </div>
           )}
 
+          {step === "tab" && tabs && (
+            <div className="space-y-3" data-testid="rota-tab-picker">
+              <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">This file has {tabs.names.length} tabs. Which one is the rota to send?</p>
+              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                {tabs.names.map((n, i) => (
+                  <button key={i} type="button" onClick={() => readTab(tabs.bytes, i, n)}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl border text-sm font-semibold ${i === tabs.pick ? "border-emerald-500 bg-emerald-50 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200" : "border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200"}`}>
+                    {n}{i === tabs.pick ? " · suggested" : ""}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {step === "review" && grid && gridResult && (
+            <div className="space-y-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800" data-testid="rota-grid-summary">
+              <p className="text-xs text-slate-700 dark:text-slate-200">
+                <b>Read as a grid:</b> {grid.names.length} names × {grid.dates.length} days ({grid.dates[0]} to {grid.dates[grid.dates.length - 1]}).
+                {" "}{gridResult.shifts.length} duties · {gridResult.offCells} off / leave cells skipped.
+              </p>
+              {gridResult.unknownCodes.length > 0 && (
+                <div className="space-y-1.5" data-testid="rota-unknown-codes">
+                  <p className="text-xs font-bold text-amber-700 dark:text-amber-300">What do these short forms mean? ({unresolvedCodes.length} left)</p>
+                  {gridResult.unknownCodes.map(u => (
+                    <div key={u.code} className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-mono font-bold px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800">{u.code}</span>
+                      <span className="text-slate-500">{u.count}× (e.g. {u.example})</span>
+                      <select value={newCodes[u.code] || ""} onChange={e => setNewCodes(p => ({ ...p, [u.code]: e.target.value }))}
+                        className="ml-auto text-xs px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                        <option value="">Choose…</option>
+                        {slots.filter(s => !s.offDuty && s.start && s.end).map(s => <option key={s.id} value={s.id}>{s.name} ({s.start}–{s.end})</option>)}
+                        <option value="off">Not a duty (off / leave)</option>
+                        <option value="ignore">Skip these cells this time</option>
+                      </select>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-slate-500">Missing a shift (for example a 12-hour duty)? Add it in Shift timings with its short form, then upload again.{canEditSettings ? " Your answers are remembered for next month." : ""}</p>
+                </div>
+              )}
+              {gridResult.unmatchedNames.length > 0 && (
+                <div className="space-y-1.5" data-testid="rota-unmatched-names">
+                  <p className="text-xs font-bold text-slate-700 dark:text-slate-200">Names not matched to your team</p>
+                  {gridResult.unmatchedNames.map(n => (
+                    <div key={n.name} className="flex flex-wrap items-center gap-2 text-xs">
+                      <span className="font-semibold">{n.name}</span>
+                      <span className="text-slate-500">{n.cells} duties</span>
+                      <select value={newAliases[nameKey(n.name)] ?? "?"} onChange={e => setNewAliases(p => ({ ...p, [nameKey(n.name)]: e.target.value }))}
+                        className="ml-auto text-xs px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                        <option value="?" disabled>Who is this?</option>
+                        {teamMembers.map(m => <option key={m.email} value={m.email.toLowerCase()}>{m.name}</option>)}
+                        <option value="">Not in the ErMate team (skip)</option>
+                      </select>
+                    </div>
+                  ))}
+                  <p className="text-[10px] text-slate-500">Their duties are not sent until you say who they are.</p>
+                </div>
+              )}
+            </div>
+          )}
+
           {step === "review" && (
             <div className="space-y-4">
               <p className="text-sm font-semibold text-slate-600 dark:text-slate-300">
@@ -468,7 +611,7 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                   <p className="text-xs text-slate-400">Checking what changes…</p>
                 )}
                 <label className="flex items-start gap-2 text-[11px] text-slate-600 dark:text-slate-300">
-                  <input type="checkbox" checked={replaceRange} disabled={skipped > 0} onChange={e => {
+                  <input type="checkbox" checked={replaceRange} disabled={skipped > 0 || undecidedNames.length > 0} onChange={e => {
                     setReplaceRange(e.target.checked);
                     if (e.target.checked && !rangeFrom && okPreview?.fileRange) { setRangeFrom(okPreview.fileRange.from); setRangeTo(okPreview.fileRange.to); }
                   }} className="mt-0.5" />

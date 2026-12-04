@@ -26,6 +26,7 @@ const TEAM_EVENTS: Record<string, { t: string; cat: ActivityCategory; important:
   TEAM_INVITE_REVOKED: { t: "Invite link revoked", cat: "teams", important: false },
   TEAM_UPDATED: { t: "Team updated", cat: "teams", important: false },
   SWITCH_TO_TEAM_PLAN: { t: "Switched to Team plan", cat: "payments", important: true },
+  TEAM_ISSUE_REPORTED: { t: "Teams issue reported", cat: "teams", important: true },
   ROTA_PUBLISHED: { t: "Rota sent", cat: "rota", important: false },
   DUTY_OVERRIDE_SET: { t: "Duty board marked", cat: "rota", important: false },
   DUTY_OVERRIDE_CLEARED: { t: "Duty board mark removed", cat: "rota", important: false },
@@ -58,6 +59,7 @@ export function buildActivity(input: {
     let detail = team;
     if (type === "TEAM_JOIN_REQUESTED") detail = `${s(e.actorEmail) || nameOf(s(e.actorUid))} → ${team}${role ? ` (${role})` : ""}`;
     else if (target) detail = `${target}${team ? ` · ${team}` : ""}${role ? ` (${role})` : ""}`;
+    else if (type === "TEAM_ISSUE_REPORTED") detail = `${team ? `${team}: ` : ""}${s(e.text)}`;
     else if (type === "ROTA_PUBLISHED") detail = `${team || s(e.teamId)} · ${Number(e.saved) || 0} saved, ${Number(e.cancelled) || 0} cancelled`;
     out.push({ id: `team:${s(e.id) || `${type}:${when}:${s(e.actorUid)}`}`, at: when, category: meta.cat, title: meta.t, detail, who: s(e.actorEmail) || nameOf(s(e.actorUid)), important: meta.important });
   }
