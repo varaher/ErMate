@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight, Plus } from "lucide-react";
 import { fetchTeamDuties, previewRota, publishRota, TeamDuty, RotaPreview } from "../services/rotashifts";
 import { normalizeShiftSlot } from "./ShiftTimingsEditor";
+import { authenticateGoogleWorkspace } from "../services/googleWorkspace";
+import { syncRotaCalendar, RotaCalendarResult } from "../services/rotaCalendarSync";
 import {
   Draft, PlannerRow, PlannerView, draftSize, draftToSend, dutyTimes, emptyDraft, findOverlaps, istDate, istTime,
   mergeDraft, rowsForDate, shiftAnchor, viewDates,
@@ -38,6 +40,18 @@ export default function RotaPlanner({ members, shifts, canEdit, onSent }: Props)
   const [error, setError] = useState("");
   const [draft, setDraft] = useState<Draft>(emptyDraft());
   const [form, setForm] = useState<FormState | null>(null);
+  // Part 2C: optional Google Calendar sync for the dates on screen (create / update / cancel / retry).
+  const [cal, setCal] = useState<{ running?: boolean; done?: number; total?: number; result?: RotaCalendarResult; error?: string } | null>(null);
+  const syncCalendar = async () => {
+    setCal({ running: true, done: 0, total: 0 });
+    try {
+      const token = await authenticateGoogleWorkspace();
+      const result = await syncRotaCalendar(token, from, to, nameOf, (d, t) => setCal({ running: true, done: d, total: t }));
+      setCal({ result });
+    } catch (e: any) {
+      setCal({ error: e?.message || "Could not reach Google Calendar." });
+    }
+  };
   const [review, setReview] = useState<{ preview?: RotaPreview; error?: string; conflicts?: string[]; sending?: boolean; done?: string } | null>(null);
 
   const slots = useMemo(() => (shifts || []).map(normalizeShiftSlot).filter((s) => !s.offDuty && s.start && s.end), [shifts]);
@@ -255,6 +269,26 @@ export default function RotaPlanner({ members, shifts, canEdit, onSent }: Props)
               <button type="button" onClick={() => setReview(null)} className="text-[11px] text-slate-500">OK</button>
             </div>
           )}
+        </div>
+      )}
+      {canEdit && (
+        <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 space-y-1.5" data-testid="rota-calendar-sync">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[11px] font-bold text-slate-700 dark:text-slate-200">Google Calendar (optional)</p>
+            <button type="button" onClick={syncCalendar} disabled={!!cal?.running || changes > 0} className="text-[11px] font-bold px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-200 disabled:opacity-50">
+              {cal?.running ? `Syncing… ${cal.total ? `${cal.done}/${cal.total}` : ""}` : cal?.result?.failed ? "Retry" : "Sync Google Calendar"}
+            </button>
+          </div>
+          <p className="text-[10px] text-slate-500">Makes your Google Calendar match this rota for the dates shown: new duties are invited, changed or reassigned duties update the same event, cancelled duties are cancelled. No repeat invites.{changes > 0 ? " Send your changes first." : ""}</p>
+          {cal?.result && (
+            <p className="text-[11px] text-slate-700 dark:text-slate-200">
+              {cal.result.created} invited · {cal.result.updated} updated · {cal.result.cancelled} cancelled · {cal.result.unchanged} already up to date{cal.result.failed ? ` · ${cal.result.failed} failed` : ""}
+            </p>
+          )}
+          {cal?.result?.failed ? <p className="text-[10px] text-rose-600">{cal.result.authExpired ? "Google sign-in expired. Tap Retry to connect again." : `Some changes did not go: ${cal.result.firstError}. Tap Retry.`}</p> : null}
+          {cal?.result?.linkSaveError && <p className="text-[10px] text-amber-600">{cal.result.linkSaveError}</p>}
+          {cal?.result && cal.result.otherOwners.length > 0 && <p className="text-[10px] text-amber-600">Another Google account ({cal.result.otherOwners.join(", ")}) also syncs this team's rota. Use one account, or doctors may get two invites.</p>}
+          {cal?.error && <p className="text-[10px] text-rose-600">{cal.error} The rota in ErMate is not affected.</p>}
         </div>
       )}
       <p className="text-[10px] text-slate-400">The rota shows who is scheduled. It does not mark anyone present — doctors check in themselves.</p>

@@ -1,9 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import { X, FileSpreadsheet, Loader2, CalendarCheck, AlertCircle, CheckCircle2, Copy, Upload } from "lucide-react";
 import { authenticateGoogleWorkspace, getRecentSpreadsheets, getSpreadsheetData, WorkspaceError } from "../../services/googleWorkspace";
-import { createGoogleCalendarEvent } from "../../services/googleCalendar";
 import { authenticatedFetch } from "../../services/authenticatedFetch";
 import { publishRota, previewRota, RotaPublishCounts, RotaPreview } from "../../services/rotashifts";
+import { syncRotaCalendar } from "../../services/rotaCalendarSync";
+import { dateWindows, istDateKeyClient as istDateKey } from "../../lib/rotaPlanner";
 import { normalizeShift, ROTA_PING_LEAD_MIN, SAMPLE_ROTA_TSV, RotaShift } from "../../lib/rotasync";
 import { classifyRotaFile, rotaFileProblem, xlsxToRows, csvToRows, rowsToRotaText } from "../../lib/rotaupload";
 
@@ -195,9 +196,10 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       return;
     }
 
-    // ROTA-18: Calendar invites only for duties the SERVER confirmed, and only new or changed ones
-    // (re-sending the same rota does not invite again). Rows the server rejected never get an invite.
-    const toInvite = pub.assignments.filter(a => a.change !== "unchanged");
+    // ROTA-18 + Part 2C: Calendar follows only what the SERVER saved. For the dates this send touched, the
+    // admin's Google Calendar is reconciled with ErMate: new duty → invite; changed or given to another doctor
+    // → the SAME event is updated; cancelled → its event is cancelled; unchanged → nothing; earlier failures
+    // → retried. Rows the server rejected never get an invite.
     if (source !== "google" || !confirmedToken) {
       // Upload path: ErMate only, never Google Calendar.
       setProgress(rowsToSync.length);
@@ -205,26 +207,26 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
       setStep("done");
       return;
     }
-    setTotal(toInvite.length);
-    setProgress(0);
+    const days = [
+      ...pub.assignments.map(a => istDateKey(a.startIso)),
+      ...(preview.toCancel || []).map(c => istDateKey(c.startIso)),
+    ].filter(Boolean).sort();
     const nameOf = (email: string) => teamMembers.find(m => m.email.toLowerCase().trim() === email)?.name || email;
-    let invites = 0;
-    let firstCalendarError = "";
-    for (const clean of toInvite) {
-      const out = await createGoogleCalendarEvent(confirmedToken, {
-        summary: `ER Shift: ${clean.shiftType} - ${nameOf(clean.doctorEmail)}`,
-        description: `Rota sent from ErMate\nShift: ${clean.shiftType}`,
-        startDateTime: clean.startIso,
-        endDateTime: clean.endIso,
-        attendeesEmails: [clean.doctorEmail],
-        reminderMinutes: ROTA_PING_LEAD_MIN,
-      });
-      if (out.success) invites++;
-      else if (!firstCalendarError) firstCalendarError = out.error || "Google Calendar refused the invite.";
-      setProgress(p => p + 1);
+    let invites = 0, attempted = 0, firstCalendarError = "";
+    if (days.length) {
+      for (const win of dateWindows(days[0], days[days.length - 1], 60)) {
+        try {
+          const r = await syncRotaCalendar(confirmedToken, win.from, win.to, nameOf, (d, t) => { setTotal(t); setProgress(d); });
+          invites += r.created + r.updated + r.cancelled;
+          attempted += r.created + r.updated + r.cancelled + r.failed;
+          if (!firstCalendarError) firstCalendarError = r.authExpired ? "Google sign-in expired — use Sync Google Calendar in the Rota planner to finish." : (r.firstError || r.linkSaveError);
+        } catch (e: any) {
+          if (!firstCalendarError) firstCalendarError = e?.message || "Could not reach Google Calendar.";
+        }
+      }
     }
 
-    setResult({ invites, attempted: toInvite.length, saved: pub.saved, doctors: pub.doctors, calendarNote: firstCalendarError, saveNote: "", counts: pub.counts });
+    setResult({ invites, attempted, saved: pub.saved, doctors: pub.doctors, calendarNote: firstCalendarError, saveNote: "", counts: pub.counts });
     setStep("done");
   };
 
@@ -554,18 +556,18 @@ export function WorkspaceRotaSyncModal({ onClose, onSuccess, teamMembers }: Prop
                       {result.counts.new} new · {result.counts.changed} changed · {result.counts.moved} moved · {result.counts.cancelled} removed · {result.counts.unchanged} unchanged
                     </p>
                   )}
-                  {source === "google" && !result.saveNote && <p className="mt-1">Google Calendar invites: {result.invites} of {result.attempted} sent.</p>}
+                  {source === "google" && !result.saveNote && <p className="mt-1">Google Calendar: {result.invites} of {result.attempted} event{result.attempted === 1 ? "" : "s"} created, updated or cancelled.</p>}
                 </div>
               </div>
               {result.calendarNote && (
-                <p className="text-xs text-rose-700 dark:text-rose-300">Some invites did not go: {result.calendarNote}</p>
+                <p className="text-xs text-rose-700 dark:text-rose-300">Some Calendar changes did not go: {result.calendarNote} The rota in ErMate is saved. Use "Sync Google Calendar" in the Rota planner to retry.</p>
               )}
               {result.saveNote && (
                 <p className="text-xs text-rose-700 dark:text-rose-300">{result.saveNote}</p>
               )}
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {source === "google"
-                  ? "If you change the rota later, send it again — ErMate updates it without duplicates. To remove duties, tick Replace and choose the dates. Google Calendar sends a new invite for each changed shift, so delete the old Calendar events yourself."
+                  ? "If you change the rota later, send it again — ErMate updates it without duplicates, and the same Calendar events are updated or cancelled (no repeat invites). To remove duties, tick Replace and choose the dates."
                   : "If you change the rota later, upload it again — ErMate updates it without duplicates. To remove duties, tick Replace and choose the dates."}
               </p>
               <button onClick={finish} className="w-full px-4 py-2.5 text-sm font-bold border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 rounded-xl hover:bg-slate-50 dark:hover:bg-slate-800">

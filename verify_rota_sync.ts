@@ -56,9 +56,9 @@ t("old vague error gone", !ws.includes('throw new Error("Failed to fetch spreads
 const modal = read("src/components/shared/WorkspaceRotaSyncModal.tsx");
 ("guide first step", modal.includes('useState<Step>("choose")') && modal.includes('setStep("guide")') && !modal.includes("useEffect"));
 t("sample copy button", modal.includes("copySample"));
-t("counts only real invites", modal.includes("if (out.success) invites++"));
+t("counts only real invites", modal.includes("invites += r.created + r.updated + r.cancelled")); // Part 2C: only successful Calendar changes
 t("publishes to ErMate", modal.includes("publishRota("));
-t("30 min reminder on invite", modal.includes("reminderMinutes: ROTA_PING_LEAD_MIN"));
+t("30 min reminder on invite", read("src/services/rotaCalendarSync.ts").includes("reminderMinutes: ROTA_PING_LEAD_MIN")); // Part 2C: payload moved to the sync service
 t("calendar payload supports reminders", read("src/services/googleCalendar.ts").includes("payload.reminders"));
 const team = read("server/routes/team.routes.ts");
 t("publish route exists", team.includes('router.post("/rota/publish"'));

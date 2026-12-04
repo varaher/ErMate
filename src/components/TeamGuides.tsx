@@ -11,7 +11,7 @@ import { getMyShiftsState, refreshMyShifts, subscribeMyShifts, MyShiftsState } f
  */
 
 const card = "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl";
-const VERSION = "v4";
+const VERSION = "v5";
 
 function useGuide(name: string): [boolean, () => void, () => void] {
   const key = `ermate.guide.${name}.${VERSION}:${auth.currentUser?.uid || "anon"}`;
@@ -91,7 +91,8 @@ export function HowRotaWorks({ canEdit }: { canEdit: boolean }) {
         ["Review", "Check each doctor, date and time. ErMate shows what will be new, changed, moved or removed."],
         ["Send", "Send to your team. ErMate adds new duties and updates changed ones — nothing else is removed."],
         ["Change later", "To redo a period, tick Replace and choose the dates. Duties on those dates that are not in the new file are cancelled, so old reminders stop."],
-        ["Reminders", "Doctors are reminded 30 minutes before each duty while ErMate is open. Google Calendar invites are optional."],
+        ["Reminders", "Doctors are reminded before each duty while ErMate is open (30 minutes by default; each doctor can change it)."],
+        ["Google Calendar (optional)", "Sync Google Calendar in the Rota planner makes your Google Calendar match the rota: new duties are invited, changed or reassigned duties update the same event, cancelled duties are cancelled. Re-syncing never sends repeat invites; if something fails, tap Retry."],
         ["Duty board", "Overview shows who is scheduled now (from the sent rota) and who has checked in. Being on the rota does not mark anyone present. You can mark a doctor present, absent or off duty for a set time with a reason — the rota is not changed."],
       ]
     : [

@@ -128,15 +128,17 @@ t("ROTA-04/03: cancelled duties never remind", /s\.status !== "cancelled"/.test(
 t("ROTA-15: my-shifts skips duties stamped for another uid", /!s\.doctorUid \|\| s\.doctorUid === uid/.test(my));
 t("ROTA-10: separate preview route", /router\.post\("\/rota\/preview"/.test(routes) && /runRotaPreview\(/.test(routes));
 const modal = readFileSync("src/components/shared/WorkspaceRotaSyncModal.tsx", "utf8");
-t("ErMate rota saved BEFORE Google Calendar", modal.indexOf("publishRota(rowsToSync") < modal.indexOf("createGoogleCalendarEvent(confirmedToken"));
+t("ErMate rota saved BEFORE Google Calendar", modal.indexOf("publishRota(rowsToSync") < modal.indexOf("syncRotaCalendar(confirmedToken"));
 {
-  const send = modal.slice(modal.indexOf("const handleConfirmSync"), modal.indexOf("createGoogleCalendarEvent(confirmedToken"));
+  const send = modal.slice(modal.indexOf("const handleConfirmSync"), modal.indexOf("syncRotaCalendar(confirmedToken"));
   const catchBlock = send.slice(send.indexOf("} catch (e: any) {"));
   t("ROTA-14: failed ErMate save → returns before any Calendar invite", /setStep\("done"\);\s*return;\s*\}/.test(catchBlock));
   t("ROTA-10: Send only with a valid preview for the exact rows", /preview\.key !== previewKey\) return/.test(send) && /disabled=\{!canSend\}/.test(modal));
   t("ROTA-15: send carries the preview revision", /expectedRevision: preview\.revision/.test(send));
   t("ROTA-15: 'rota changed' sends the admin back to a fresh check", /ROTA_CHANGED/.test(send) && /setPreviewNonce/.test(send));
-  t("ROTA-18: Calendar loop uses only server-confirmed new/changed duties", /pub\.assignments\.filter\(a => a\.change !== "unchanged"\)/.test(modal) && !/for \(const row of rowsToSync\)/.test(modal));
+  // Part 2C: Calendar now reconciles against the duties the SERVER holds (fetchTeamDuties), for the dates of the
+  // server-confirmed assignments — never from local upload rows.
+  t("ROTA-18: Calendar uses only server-confirmed duties", /pub\.assignments\.map\(a => istDateKey\(a\.startIso\)\)/.test(modal) && !/for \(const row of rowsToSync\)/.test(modal) && /fetchTeamDuties\(from, to\)/.test(readFileSync("src/services/rotaCalendarSync.ts", "utf8")));
 }
 t("ROTA-11: replace is OFF by default", /useState\(false\);\s*const \[rangeFrom/.test(modal));
 t("ROTA-11: replace needs both dates and lists every duty to cancel", /rota-replace-range/.test(modal) && /rota-cancel-list/.test(modal) && /Yes, cancel these duties/.test(modal));

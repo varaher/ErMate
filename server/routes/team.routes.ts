@@ -3451,6 +3451,88 @@ router.get("/rota/duties", async (req: AuthRequest, res) => {
   }
 });
 
+/**
+ * Part 2C — optional Google Calendar links. ErMate's rota stays the source of truth; for each duty we remember
+ * which Google Calendar event (in whose calendar) belongs to it, which version of the duty it shows, and whether
+ * the last sync worked — so a re-send UPDATES or CANCELS that event instead of inviting again, and failed
+ * invites can be retried. Team Admin / HOD / Rota Manager only. Calendar calls themselves run in the admin's
+ * browser with their own Google sign-in; the server only keeps the links.
+ */
+const calLinkId = (teamId: string, assignmentId: string, owner: string) => createHash("sha256").update(`${teamId}|${assignmentId}|${owner}`).digest("hex").slice(0, 40);
+async function rotaEditor(uid: string) {
+  const snap = await db.collection("team_members").doc(uid).get();
+  const me = snap.exists ? snap.data() || {} : null;
+  const ok = !!me && isActiveStatus(me.status) && me.membershipVerified === true && (isTeamAdmin(me) || me.isRotaManager === true || me.rotaManager === true);
+  return ok ? memberTeamId(me) : "";
+}
+
+router.get("/rota/calendar-links", async (req: AuthRequest, res) => {
+  try {
+    const teamId = await rotaEditor(req.user!.uid);
+    if (!teamId) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can sync Google Calendar." });
+    const owner = String(req.query.owner || "").trim().toLowerCase();
+    const from = String(req.query.from || ""), to = String(req.query.to || "");
+    if (!owner || !/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || from > to) return res.status(400).json({ error: "Choose valid dates." });
+    const startMs = Date.parse(`${from}T00:00:00+05:30`) - 86400000, endMs = Date.parse(`${to}T00:00:00+05:30`) + 2 * 86400000;
+    const snap = await db.collection("rota_calendar_links").where("teamId", "==", teamId).get();
+    const all = snap.docs.map((d) => d.data() as any);
+    const otherOwners = [...new Set(all.filter((l) => l.calendarOwner !== owner && l.status === "ok").map((l) => String(l.calendarOwner)))];
+    const mine = all.filter((l) => l.calendarOwner === owner && Date.parse(String(l.startIso)) >= startMs && Date.parse(String(l.startIso)) < endMs);
+    // the duty's CURRENT state for each link (it may have been moved out of these dates, given away or cancelled)
+    const dutySnaps = mine.length ? await db.getAll(...mine.map((l) => db.collection("rota_shifts").doc(String(l.assignmentId)))) : [];
+    const links = mine.map((l, i) => {
+      const d = dutySnaps[i]?.exists ? (dutySnaps[i].data() as any) : null;
+      const active = !!d && d.teamId === teamId && d.status !== "cancelled";
+      return {
+        assignmentId: l.assignmentId, eventId: l.eventId || "", version: l.version || "", status: l.status || "",
+        duty: active ? { id: String(d.id), doctorEmail: String(d.doctorEmail || ""), shiftType: String(d.shiftType || ""), startIso: String(d.startIso), endIso: String(d.endIso) } : null,
+      };
+    });
+    return res.json({ links, otherOwners });
+  } catch (error: any) {
+    console.error("Error loading calendar links:", error);
+    return res.status(500).json({ error: "Could not load Calendar links." });
+  }
+});
+
+router.post("/rota/calendar-links", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const teamId = await rotaEditor(uid);
+    if (!teamId) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can sync Google Calendar." });
+    const owner = String(req.body?.owner || "").trim().toLowerCase();
+    const links = Array.isArray(req.body?.links) ? req.body.links.slice(0, 400) : [];
+    if (!owner || owner.length > 200) return res.status(400).json({ error: "Calendar account missing." });
+    const ids = [...new Set(links.map((l: any) => String(l?.assignmentId || "")).filter((x: string) => /^[a-f0-9]{8,64}$/i.test(x)))] as string[];
+    const snaps = ids.length ? await db.getAll(...ids.map((id) => db.collection("rota_shifts").doc(id))) : [];
+    const mineTeam = new Map<string, any>();
+    snaps.forEach((s) => { if (s.exists && (s.data() as any).teamId === teamId) mineTeam.set(s.id, s.data()); });
+    const at = nowIso();
+    const batch = db.batch();
+    let saved = 0;
+    for (const l of links) {
+      const aid = String(l?.assignmentId || "");
+      const duty = mineTeam.get(aid);
+      if (!duty) continue; // only this team's duties
+      const status = ["ok", "failed", "deleted"].includes(String(l?.status)) ? String(l.status) : "failed";
+      batch.set(db.collection("rota_calendar_links").doc(calLinkId(teamId, aid, owner)), {
+        teamId, assignmentId: aid, calendarOwner: owner, calendarId: "primary",
+        eventId: String(l?.eventId || "").slice(0, 1024),
+        version: String(l?.version || "").slice(0, 300),
+        status, error: String(l?.error || "").slice(0, 300),
+        startIso: String(l?.startIso || duty.startIso || ""),
+        updatedAt: at, updatedBy: uid,
+      }, { merge: true });
+      saved++;
+    }
+    if (saved) await batch.commit();
+    return res.json({ success: true, saved });
+  } catch (error: any) {
+    console.error("Error saving calendar links:", error);
+    return res.status(500).json({ error: "Could not save Calendar links." });
+  }
+});
+
 router.get("/rota/my-shifts", async (req: AuthRequest, res) => {
   try {
     const uid = req.user!.uid;

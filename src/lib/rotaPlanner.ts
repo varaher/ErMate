@@ -99,3 +99,14 @@ export function draftToSend(draft: Draft): { shifts: { doctorEmail: string; shif
   ];
   return { shifts, cancelIds: [...draft.cancels] };
 }
+/** IST date of an ISO instant (alias for screens that also import the server-named helper). */
+export const istDateKeyClient = (iso: string) => (Number.isFinite(Date.parse(iso)) ? istDate(iso) : "");
+/** Split from..to (IST dates) into windows of at most `maxDays` days (the server reads ≤ 62 days at a time). */
+export function dateWindows(from: string, to: string, maxDays: number): { from: string; to: string }[] {
+  const out: { from: string; to: string }[] = [];
+  for (let f = from; f <= to; f = addDays(f, maxDays)) {
+    const end = addDays(f, maxDays - 1);
+    out.push({ from: f, to: end < to ? end : to });
+  }
+  return out;
+}

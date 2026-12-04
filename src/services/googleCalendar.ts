@@ -47,6 +47,8 @@ export interface GoogleCalendarEventPayload {
   timeZone?: string;
   attendeesEmails?: string[];
     reminderMinutes?: number;
+  /** Part 2C: private tags stored on the event (e.g. the ErMate duty id) so ErMate can find it again. */
+  privateProps?: Record<string, string>;
 }
 
 /**
@@ -77,6 +79,7 @@ export async function createGoogleCalendarEvent(
     if (event.attendeesEmails && event.attendeesEmails.length > 0) {
       payload.attendees = event.attendeesEmails.map(email => ({ email }));
     }
+    if (event.privateProps) payload.extendedProperties = { private: event.privateProps };
 
     const response = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary/events?sendUpdates=all", {
       method: "POST",
@@ -110,6 +113,71 @@ export async function createGoogleCalendarEvent(
       error: err?.message || "Failed to reach Google Calendar API.",
     };
   }
+}
+
+/** Part 2C: update an existing event (time, title, attendees). 404/410 → { gone: true } so the caller can recreate. */
+export async function updateGoogleCalendarEvent(
+  accessToken: string, eventId: string, event: GoogleCalendarEventPayload,
+): Promise<{ success: boolean; gone?: boolean; error?: string; authExpired?: boolean }> {
+  try {
+    const payload: any = {
+      summary: event.summary,
+      description: event.description || "Created via ErMate Emergency Medicine System",
+      location: event.location || "Emergency Department",
+      start: { dateTime: event.startDateTime, timeZone: event.timeZone || "Asia/Kolkata" },
+      end: { dateTime: event.endDateTime, timeZone: event.timeZone || "Asia/Kolkata" },
+      attendees: (event.attendeesEmails || []).map((email) => ({ email })),
+      status: "confirmed",
+    };
+    if (event.reminderMinutes && event.reminderMinutes > 0) payload.reminders = { useDefault: false, overrides: [{ method: "popup", minutes: event.reminderMinutes }] };
+    const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}?sendUpdates=all`, {
+      method: "PATCH", headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    });
+    if (r.status === 404 || r.status === 410) return { success: false, gone: true };
+    if (!r.ok) {
+      if (r.status === 401) clearCachedCalendarToken();
+      const e = await r.json().catch(() => ({}));
+      return { success: false, error: e?.error?.message || `Google Calendar returned ${r.status}`, authExpired: r.status === 401 };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || "Failed to reach Google Calendar." };
+  }
+}
+
+/** Part 2C: find an event this calendar already has for an ErMate duty (safety net against duplicates). */
+export async function findEventByPrivateProp(accessToken: string, key: string, value: string): Promise<string> {
+  try {
+    const q = new URLSearchParams({ privateExtendedProperty: `${key}=${value}`, showDeleted: "false", maxResults: "5", singleEvents: "true" });
+    const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events?${q}`, { headers: { Authorization: `Bearer ${accessToken}` } });
+    if (!r.ok) return "";
+    const d = await r.json().catch(() => ({}));
+    const ev = (Array.isArray(d?.items) ? d.items : []).find((e: any) => e?.status !== "cancelled");
+    return ev?.id ? String(ev.id) : "";
+  } catch { return ""; }
+}
+
+/** Part 2C: cancel (delete) an event and tell its attendees. Already gone (404/410) counts as done. */
+export async function deleteGoogleCalendarEvent(accessToken: string, eventId: string): Promise<{ success: boolean; error?: string; authExpired?: boolean }> {
+  try {
+    const r = await fetch(`https://www.googleapis.com/calendar/v3/calendars/primary/events/${encodeURIComponent(eventId)}?sendUpdates=all`, {
+      method: "DELETE", headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (r.ok || r.status === 404 || r.status === 410) return { success: true };
+    if (r.status === 401) clearCachedCalendarToken();
+    const e = await r.json().catch(() => ({}));
+    return { success: false, error: e?.error?.message || `Google Calendar returned ${r.status}`, authExpired: r.status === 401 };
+  } catch (err: any) {
+    return { success: false, error: err?.message || "Failed to reach Google Calendar." };
+  }
+}
+
+/** Part 2C: which Google account's calendar this token writes to (the primary calendar id is its email). */
+export async function getCalendarOwner(accessToken: string): Promise<string> {
+  const r = await fetch("https://www.googleapis.com/calendar/v3/calendars/primary", { headers: { Authorization: `Bearer ${accessToken}` } });
+  if (!r.ok) { if (r.status === 401) clearCachedCalendarToken(); throw new Error(r.status === 401 ? "Google sign-in expired. Connect Google again." : "Could not reach Google Calendar."); }
+  const d = await r.json().catch(() => ({}));
+  return String(d?.id || "").toLowerCase();
 }
 
 /**
