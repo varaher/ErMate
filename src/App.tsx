@@ -4094,7 +4094,7 @@ const handleDeleteAllCases = async () => {
         })(),
         pastHistory: extracted.sampleHistory?.pastHistory || extracted.pastMedicalHistory || extracted.pastHistory || existingMatch?.sampleHistory.pastHistory || "",
         lastMeal: extracted.sampleHistory?.lastMeal || extracted.lastMeal || existingMatch?.sampleHistory.lastMeal || "",
-        events: extracted.sampleHistory?.events || extracted.events || existingMatch?.sampleHistory.events || "",
+        events: existingMatch?.sampleHistory.events || extracted.sampleHistory?.events || extracted.events || "",
         socialHistory: extracted.sampleHistory?.socialHistory || extracted.socialHistory || existingMatch?.sampleHistory?.socialHistory || "",
         familyHistory: extracted.sampleHistory?.familyHistory || extracted.familyHistory || existingMatch?.sampleHistory?.familyHistory || "",
         // The extraction and the pasted-sheet reader name this field "psychologicalAssessment" (text, or an object with notes).
@@ -4109,7 +4109,7 @@ const handleDeleteAllCases = async () => {
           existingHpi: existingMatch?.sampleHistory?.hpi,
           extractedHpi: extracted.sampleHistory?.hpi || extracted.hpi,
           symptoms: extracted.sampleHistory?.symptoms || (Array.isArray(extracted.symptoms) ? extracted.symptoms.join(", ") : extracted.symptoms) || existingMatch?.sampleHistory?.symptoms,
-          events: extracted.sampleHistory?.events || extracted.events || existingMatch?.sampleHistory?.events,
+          events: existingMatch?.sampleHistory?.events || extracted.sampleHistory?.events || extracted.events,
         }),
         // Keep who wrote the HPI, so a doctor-written HPI is never replaced by the case-summary writer.
         ...((existingMatch?.sampleHistory as any)?.hpiSource ? { hpiSource: (existingMatch!.sampleHistory as any).hpiSource } : {}),

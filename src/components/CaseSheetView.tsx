@@ -1371,7 +1371,7 @@ export default function CaseSheetView({
           courseInHospital: existingDischarge.courseInHospital || resData.data.courseInHospital || caseToSync.progressNotes || "",
           investigationsResults: existingDischarge.investigationsResults || (caseToSync.investigations && caseToSync.investigations.length > 0 ? caseToSync.investigations.map(i => `${i.testName}: ${i.result || "Done"}`).join("\n") : ""),
           presentingComplaints: existingDischarge.presentingComplaints || caseToSync.patient.presentingComplaint || "",
-          historyOfPresentIllness: existingDischarge.historyOfPresentIllness || caseToSync.sampleHistory?.events || caseToSync.sampleHistory?.symptoms || "",
+          historyOfPresentIllness: existingDischarge.historyOfPresentIllness || caseToSync.sampleHistory?.hpi || caseToSync.sampleHistory?.symptoms || "",
           pastMedicalHistory: existingDischarge.pastMedicalHistory || caseToSync.sampleHistory?.pastHistory || "",
           allergies: existingDischarge.allergies || caseToSync.sampleHistory?.allergies || "",
           arrivalHr: existingDischarge.arrivalHr || caseToSync.vitals.hr || "",
@@ -2193,7 +2193,7 @@ export default function CaseSheetView({
             allergies: parsed.allergies || currentCase.sampleHistory.allergies,
             medications: parsed.medications || currentCase.sampleHistory.medications,
             pastHistory: parsed.pastHistory || currentCase.sampleHistory.pastHistory,
-            events: parsed.extractedSummary || currentCase.sampleHistory.events
+            events: currentCase.sampleHistory.events // a scan summary is never an event
           }
         };
 

@@ -11,6 +11,7 @@ import { detectClinicalNormalcy, NORMAL_EXAM_TEMPLATES, isNormalOnlySectionValue
 // ── Model Config ──────────────────────────────────────────────
 
 import { getChecklistForKind, buildChecklistPromptSection } from "./caseSheetChecklist.ts";
+import { EVENTS_FIELD_RULE, isPrecedingEventOrDenial, isExplicitDenial, isHistoricalMention } from "./precedingEvent.ts";
 
  
 
@@ -776,13 +777,7 @@ symptoms:
 
  
 
-events:
-
-  Preceding trauma, mechanism of injury, accident, or precipitants ONLY if explicitly dictated by doctor.
-
-  If the doctor did NOT mention preceding events or trauma, return null or empty string!
-
-  NEVER generate hallucinated filler text like "Acute symptom onset prior to arrival" or "progressive discomfort prompted emergency evaluation".
+${EVENTS_FIELD_RULE}
 
  
 
@@ -2023,88 +2018,53 @@ export function refineSymptomsText(
  */
 
 export function refineEventsText(
-
   eventRaw: string | null | undefined,
-
   hpiRaw: string | null | undefined,
-
   symptomsText: string,
-
   rawText: string
-
 ): string {
-
   let cleanEvent = (eventRaw && eventRaw.trim().length > 3) ? eventRaw.trim() : "";
 
- 
-
   // Filter out hallucinated boilerplate phrases if present in raw
-
   cleanEvent = cleanEvent
-
     .replace(/Acute symptom onset prior to arrival[^\.]*/gi, "")
-
     .replace(/patient presented to ED for urgent evaluation[^\.]*/gi, "")
-
     .replace(/progressive discomfort\/escalation prompted emergency department evaluation[^\.]*/gi, "")
-
     .trim();
 
- 
-
-  if (cleanEvent && cleanEvent.toLowerCase() !== (symptomsText || "").toLowerCase()) {
-
+  if (cleanEvent) {
     cleanEvent = cleanEvent
-
       .replace(/(?:A|An)\s+\d+[- ](?:year|yr|yr-old|year-old|y\.?o\.?)\s*(?:old\s+)?(?:male|female|man|woman|boy|girl|patient|child)\s+(?:presented\s+with\s+)?(?:complaints?\s+of\s+)?/gi, "")
-
       .replace(/(?:Patient|Pt)\s+(?:presented|presents)\s+with\s+(?:complaints?\s+of\s+)?/gi, "")
-
       .trim();
-
-    if (cleanEvent) {
-
+    // Kept only if it is a stated pre-onset event (trigger, mechanism, or the activity/circumstance just before onset).
+    // A symptom, a duration or an examination dump returned by mistake is dropped.
+    // Decided by validity, never by overlap with the symptom text. A documented explicit denial is kept as said.
+    if (cleanEvent && isPrecedingEventOrDenial(cleanEvent)) {
       return cleanEvent.charAt(0).toUpperCase() + cleanEvent.slice(1);
-
     }
-
   }
-
- 
 
   const sourceText = hpiRaw || rawText || "";
 
- 
-
-  // If text explicitly denies trauma or injury, return empty string
-
-  if (/(?:no|nil|denies|denied|without)\s+(?:h\/o|history of|reported|known)?\s*(?:trauma|injury|fall|accident|RTA)/i.test(sourceText)) {
-
-    return "";
-
+  // The doctor explicitly denied trauma/injury: record the denial as said (a documented negative), never an injury.
+  const denial = sourceText.match(/\b(?:no|nil|denies|denied|without)\s+(?:any\s+)?(?:h\/o|history\s+of|reported|known)?\s*(?:trauma|injury|fall|accident|RTA)\b[^,\.;]*/i);
+  if (denial) {
+    const d = denial[0].trim();
+    return isExplicitDenial(d) ? d.charAt(0).toUpperCase() + d.slice(1) : "";
   }
 
- 
-
-  // Check trauma/injury explicit events only
-
-  const traumaMatch = sourceText.match(/(?:fall|injury|trauma|accident|hit|collision|wound|burn|bite|RTA|road traffic accident)[^,\.]*/i);
-
-  if (traumaMatch) {
-
-    return `Acute ${traumaMatch[0].trim()} prior to ER arrival.`;
-
+  // Trauma/injury stated in the dictation. Whole words only ("white" is not "hit"), and the doctor's own words are kept:
+  // nothing is added around them.
+  const traumaMatch = sourceText.match(/\b(?:fall|fell|injury|trauma|accident|collision|wound|burn|bite|RTA|road traffic accident)\b[^,\.]*/i);
+  if (traumaMatch && !isHistoricalMention(sourceText.slice(Math.max(0, traumaMatch.index! - 20), traumaMatch.index! + traumaMatch[0].length + 30))) {
+    const text = traumaMatch[0].trim();
+    return text.charAt(0).toUpperCase() + text.slice(1);
   }
-
- 
 
   // If doctor did not dictate explicit preceding trauma or events — leave BLANK.
-
   return "";
-
 }
-
- 
 
 /**
 

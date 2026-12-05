@@ -11,6 +11,7 @@
 export interface PastedSheetSections {
   presentingComplaint?: string;
   hpi?: string;
+  events?: string;
   vitals?: Record<string, string>;
   airway?: string;
   breathing?: string;
@@ -38,7 +39,7 @@ export interface PastedSheetSections {
 }
 
 type Key =
-  | "complaint" | "primary" | "adjuvants" | "hpi" | "secondary" | "signs" | "pmh" | "psh" | "family" | "lmp"
+  | "complaint" | "primary" | "adjuvants" | "hpi" | "events" | "secondary" | "signs" | "pmh" | "psh" | "family" | "lmp"
   | "allergies" | "general" | "systemic" | "psych" | "inv" | "plan" | "dispo" | "ddx" | "resident" | "consultant" | "agesex";
 
 const LABELS: { key: Key; re: string }[] = [
@@ -46,6 +47,7 @@ const LABELS: { key: Key; re: string }[] = [
   { key: "primary", re: String.raw`primary\s+(?:assessment|survey)` },
   { key: "adjuvants", re: String.raw`adjuvants?\s+to\s+primary(?:\s+(?:assessment|survey))?` },
   { key: "hpi", re: String.raw`(?:history\s+of\s+present(?:ing)?\s+illness|hpi)` },
+  { key: "events", re: String.raw`(?:events?\s+leading\s+(?:up|to)(?:\s+(?:to\s+)?(?:the\s+)?(?:presentation|illness|injury|onset))?|precipitating\s+(?:event|factor)s?|preceding\s+events?)` },
   { key: "secondary", re: String.raw`secondary\s+(?:survey|assessment)` },
   { key: "signs", re: String.raw`signs\s+and\s+symptoms` },
   { key: "pmh", re: String.raw`past\s+(?:medical\s+)?history` },
@@ -194,6 +196,7 @@ export function parsePastedSheetSections(text: string): PastedSheetSections {
 
   if (s.complaint) out.presentingComplaint = bulletsToLine(s.complaint);
   if (s.hpi) out.hpi = clean(s.hpi);
+  if (s.events && !NIL.test(clean(s.events))) out.events = bulletsToLine(s.events);
 
   if (s.primary) {
     Object.assign(out, parsePrimary(s.primary));
@@ -289,6 +292,8 @@ export function applyPastedSheetSections(extraction: Record<string, any>, text: 
     if (p.allergies) out.sampleHistory.allergies = p.allergies;
   }
   if (p.hpi && out.sampleHistory) out.sampleHistory.hpi = p.hpi;
+  // The sheet's own Events line, kept word for word and separate from the HPI.
+  if (p.events) out.sampleHistory = { ...(out.sampleHistory || {}), events: p.events };
 
   if (p.vitals) out.vitals = { ...(out.vitals || {}), ...p.vitals };
   // A tube / non-numeric V (e.g. "E1 VT M1") has no honest total: never keep a computed "3/15".

@@ -1,4 +1,3 @@
-
 import { parsePastedSheetSections } from "./pastedsheetsections";
 
 export function buildQuickCaseFieldsFromSheet(text: string) {
@@ -56,6 +55,7 @@ export function buildQuickCaseFieldsFromSheet(text: string) {
     sampleHistory: {
       ...(p.hpi ? { hpi: p.hpi } : {}),
       ...(p.symptoms ? { symptoms: p.symptoms } : {}),
+      ...(p.events ? { events: p.events } : {}),
       ...(p.pastMedicalHistory
         ? { pastHistory: p.pastMedicalHistory }
         : {}),

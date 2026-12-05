@@ -945,7 +945,7 @@ app.post("/api/voice-dictation", requireAuth, meterCredits("voice_dictation", ()
 FIELD MAPPING — STRICT:
 presentingComplaint / chiefComplaint: The main reason patient came (1-2 lines directly from dictation). NEVER generate generic boilerplate text.
 sampleHistory.symptoms: Signs and symptoms described by doctor. Use ONLY what doctor dictated. Do NOT add preambles or narrative boilerplate.
-sampleHistory.events: Preceding trauma, mechanism of injury, accident, or precipitants ONLY if explicitly dictated. If the doctor did NOT dictate preceding trauma or specific events — return an empty string ""! NEVER generate hallucinated filler text like "Acute symptom onset prior to arrival", "Patient presented to ED for urgent evaluation", or "Events leading up to presentation".
+sampleHistory.events: What the patient was doing, or what happened, right before the illness or injury started: the activity, circumstance, trigger or mechanism of injury, ONLY if the doctor said it (medical cases too: "was climbing stairs when the chest pain started", "woke from sleep with chest pain", "after missing dialysis"; trauma: "fell from a ladder", "two-wheeler hit by a car"). NOT symptoms, NOT how long they lasted, NOT "presented to the ED". Do not repeat it inside the HPI. If the doctor did not say it — return an empty string ""! NEVER generate filler like "Acute symptom onset prior to arrival", "Patient presented to ED for urgent evaluation", or "Events leading up to presentation".
 If a field is not mentioned or cannot be reasonably inferred, return null or an empty array/string. Do not hallucinate or guess any physiological numbers.
 
 NEVER GENERATE:

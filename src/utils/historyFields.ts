@@ -11,17 +11,12 @@ export function isLmpApplicable(patient?: { gender?: string | null; age?: number
   return Number(age) >= 10 && Number(age) <= 55;
 }
 
-/** HPI shown in discharge: explicit hpi, else the recorded symptoms + preceding events joined. Never invented. */
+/** HPI shown in discharge: the explicit hpi, else the recorded symptoms. Never invented. The preceding event is NOT mixed in: it has its own field. */
 export function resolveHpi(sh?: Partial<SampleHistory> | null): string {
   if (!sh) return "";
   const hpi = (sh.hpi || "").trim();
   if (hpi) return hpi;
-  const parts: string[] = [];
-  const sym = (sh.symptoms || "").trim();
-  const ev = (sh.events || "").trim();
-  if (sym) parts.push(sym);
-  if (ev && !sym.toLowerCase().includes(ev.toLowerCase())) parts.push(ev);
-  return parts.join(". ");
+  return (sh.symptoms || "").trim();
 }
 
 /** Past medical + surgical, without repeating surgical text already present in past history. */
@@ -37,7 +32,7 @@ export function resolvePastMedicalSurgical(sh?: Partial<SampleHistory> | null): 
 /**
  * HPI for a case-sheet DRAFT (the MATE / Voice Scribe preview and the Apply that saves it).
  * Precedence: HPI already on the sheet (typed or applied) is never replaced > HPI the extraction returned >
- * composed from the clinician-stated symptoms + preceding events. Nothing is invented.
+ * composed from the clinician-stated symptoms only (the preceding event stays in its own field). Nothing is invented.
  * The preview and Apply use the same draft, so what the doctor reviews is exactly what is saved.
  */
 export function resolveDraftHpi(input: {

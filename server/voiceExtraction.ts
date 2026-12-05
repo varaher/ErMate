@@ -3,6 +3,7 @@ import OpenAI from 'openai';
 import Anthropic from '@anthropic-ai/sdk';
 
 import { deidentifyText } from './deidentify.ts';
+import { EVENTS_FIELD_RULE } from './precedingEvent.ts';
 
 import { buildChecklistPromptSection } from './caseSheetChecklist.ts';
 
@@ -210,6 +211,8 @@ symptoms (History of Present Illness):
 
   If objective findings are dictated, put them in their respective ABCDE, vitals, or examination fields.
 
+  Do NOT put the pre-onset activity, trigger or mechanism of injury here: it goes in "events" only.
+
   NEVER generate:
 
   "Acute symptom onset prior to arrival"
@@ -226,27 +229,7 @@ symptoms (History of Present Illness):
 
  
 
-events (Preceding Events / Precipitating Event):
-
-  ONLY for explicit precipitating events:
-
-  Road traffic accidents, falls, physical trauma/injuries, assault, burns, drowning,
-
-  snake bite, animal bite, insect sting, poisoning, ingestion, overdose, exertional onset,
-
-  or recent surgical procedure when clearly stated.
-
-  
-
-  For medical cases (e.g. fever, pediatric fever, cough, cold, viral illness, non-traumatic chest/abdominal pain)
-
-  with NO explicit precipitating event:
-
-  events MUST BE "" (empty string) or null.
-
-  NEVER invent an Event.
-
-  Do NOT put fever duration, symptoms, or presentation details into events.
+${EVENTS_FIELD_RULE}
 
  
 
@@ -1700,4 +1683,3 @@ export async function extractFromTranscript(
   };
 
 }
-

@@ -74,6 +74,7 @@ import {
   isRedactedOrPlaceholderClinician,
   type ProtectedCliniciansResult,
 } from "./deidentify.ts";
+import { isPrecedingEventOrDenial, isHistoricalMention, stripEventsFromHpi } from "./precedingEvent.ts";
 import { cleanExtractionOutput, isGenericInvestigationPhrase, type RawExtractionFields } from "./extractionCleanup.ts";
 import type { CaseSheetData } from "./caseSheetTypes.ts";
 import { generateDischargeSummary } from "./dischargeSummary.ts";
@@ -848,7 +849,12 @@ function extractAbnormalFlags(cleaned: ReturnType<typeof cleanExtractionOutput>)
     .filter(Boolean);
 }
 
+/** Kept for existing callers: now the shared rule (trigger, mechanism, or the activity/circumstance just before onset). */
 export function isExplicitPrecipitatingEvent(text: string): boolean {
+  return isPrecedingEventOrDenial(text);
+}
+
+function isExplicitPrecipitatingEventLegacy(text: string): boolean {
   if (!text || typeof text !== "string") return false;
   const t = text.trim().toLowerCase();
   if (["unknown", "not specified", "not documented", "n/a", "none", "nil", "no", "no event", "no trauma"].includes(t)) {
@@ -951,34 +957,34 @@ export function deriveExplicitEvents(raw: any, rawInputText?: string): string | 
   for (const text of candidateTexts) {
     // Bites and Stings (e.g. "Snake bite while working in field")
     const biteMatch = text.match(/\b(?:alleged\s+history\s+of\s+|history\s+of\s+)?(snake\s+bite[^\.\n;,]*|scorpion\s+sting[^\.\n;,]*|dog\s+bite[^\.\n;,]*|animal\s+bite[^\.\n;,]*|insect\s+bite[^\.\n;,]*|monkey\s+bite[^\.\n;,]*)/i);
-    if (biteMatch) {
+    if (biteMatch && !isHistoricalMention(biteMatch[1])) {
       let matched = biteMatch[1].trim();
       return normalizeEventText(matched);
     }
 
     // RTA / Traffic accident (e.g. "RTA two-wheeler vs four-wheeler")
     const rtaMatch = text.match(/\b(?:alleged\s+history\s+of\s+|history\s+of\s+)?(rta\b[^\.\n;,]*|road\s+traffic\s+accident[^\.\n;,]*|motor\s+vehicle\s+accident[^\.\n;,]*|two-wheeler\s+vs\s+four-wheeler[^\.\n;,]*|hit\s+by[^\.\n;,]*|bike\s+skid[^\.\n;,]*)/i);
-    if (rtaMatch) {
+    if (rtaMatch && !isHistoricalMention(rtaMatch[1])) {
       let matched = rtaMatch[1].trim();
       return normalizeEventText(matched);
     }
 
     // Poisoning / Ingestion / Chemical / Overdose
     const poisonMatch = text.match(/\b(?:alleged\s+history\s+of\s+|history\s+of\s+)?(organophosphate\s+poisoning[^\.\n;,]*|consumption\s+of\s+[^\.\n;,]+|accidental\s+ingestion\s+of\s+[^\.\n;,]+|overdose\s+of\s+[^\.\n;,]+|drug\s+overdose[^\.\n;,]*|chemical\s+ingestion[^\.\n;,]*|rat\s+poison[^\.\n;,]*|kerosene\s+ingestion[^\.\n;,]*|acid\s+ingestion[^\.\n;,]*)/i);
-    if (poisonMatch) {
+    if (poisonMatch && !isHistoricalMention(poisonMatch[1])) {
       let matched = poisonMatch[1].trim();
       return normalizeEventText(matched);
     }
 
     // Fall / Collapse
     const fallMatch = text.match(/\b(?:alleged\s+history\s+of\s+|history\s+of\s+)?(fall\s+from\s+[^\.\n;,]+|slip\s+and\s+fall[^\.\n;,]*|fall\s+at\s+[^\.\n;,]+|fall\s+in\s+[^\.\n;,]+|sudden\s+collapse[^\.\n;,]*|loss\s+of\s+consciousness[^\.\n;,]*)/i);
-    if (fallMatch) {
+    if (fallMatch && !isHistoricalMention(fallMatch[1])) {
       return normalizeEventText(fallMatch[1].trim());
     }
 
     // Assault / Trauma / Burn / Electrocution / Drowning
     const traumaMatch = text.match(/\b(physical\s+assault[^\.\n;,]*|assaulted\s+by\s+[^\.\n;,]+|blunt\s+trauma[^\.\n;,]*|stab\s+injury[^\.\n;,]*|burn\s+injury[^\.\n;,]*|electrocution[^\.\n;,]*|electric\s+shock[^\.\n;,]*|near\s+drowning[^\.\n;,]*|drowning[^\.\n;,]*)/i);
-    if (traumaMatch) {
+    if (traumaMatch && !isHistoricalMention(traumaMatch[1])) {
       return normalizeEventText(traumaMatch[1].trim());
     }
   }
@@ -1465,14 +1471,9 @@ function extractExplicitPsychologicalAssessment(text: string): string | null {
     return null;
 }
 
-/** HPI composed only from clinician-stated symptoms + accepted preceding event. Never invented. */
+/** HPI composed only from the clinician-stated symptoms. Never invented. The preceding event is NOT mixed in: it has its own field. */
 export function composeHpiFromRecorded(sh: { symptoms?: unknown; events?: unknown }): string {
-  const sym = typeof sh.symptoms === "string" ? sh.symptoms.trim() : "";
-  const ev = typeof sh.events === "string" ? sh.events.trim() : "";
-  const parts: string[] = [];
-  if (sym) parts.push(sym);
-  if (ev && !sym.toLowerCase().includes(ev.toLowerCase())) parts.push(ev);
-  return parts.join(". ");
+  return typeof sh.symptoms === "string" ? sh.symptoms.trim() : "";
 }
 
 export function mapExtractionToCaseSheetFields(
@@ -2387,6 +2388,9 @@ export function mapExtractionToCaseSheetFields(
   // ═══════════════════════════════════════════════════════
   const existingHpi = String(existingCaseSheet?.sampleHistory?.hpi ?? existingCaseSheet?.hpi ?? "").trim();
   let hpiOut = typeof fields.hpi === "string" ? fields.hpi.trim() : "";
+  // The preceding event has its own field: if the model repeated it inside the HPI, take it back out of the HPI.
+  hpiOut = stripEventsFromHpi(hpiOut, fields.sampleHistory?.events ?? fields.events);
+  if (typeof fields.hpi === "string" && hpiOut) fields.hpi = hpiOut;
   if (!hpiOut && !existingHpi) {
     hpiOut = composeHpiFromRecorded({
       symptoms: fields.sampleHistory?.symptoms,
