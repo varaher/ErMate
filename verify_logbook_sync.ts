@@ -100,6 +100,15 @@ assert("Autosave never passes logbookCommit", !/autosave: true[^\n]*logbookCommi
 assert("firestore.rules: a clinician can only mark a case for their own uid", rules.includes("function logbookMarkersOwnOnly()") && /allow create: if isLoggedIn\(\) && logbookMarkersOwnOnly\(\)/.test(rules) && /allow update: if isLoggedIn\(\) && logbookMarkersOwnOnly\(\)/.test(rules));
 assert("App.tsx calls syncCaseToLogbookDirect in review handler", appCode.includes("syncCaseToLogbookDirect(finalSavedCase"));
 
+const psv = fs.readFileSync("./src/components/ProfileSettingsView.tsx", "utf-8");
+const ul = fs.readFileSync("./src/components/UniversalLogbook.tsx", "utf-8");
+assert("Log Book section mounts the V2 screen", /selectedSubSection === "log-book"\) \{\s*title = "My Logbook";\s*content = <UniversalLogbook/.test(psv));
+assert("V2 screen has a default export and the four tabs", /export default function UniversalLogbook/.test(ul) && ["overview","cases","procedures","reports"].every(k => ul.includes(`tabBtn("${k}"`)));
+assert("Exports and print stay behind the Pro guard", (ul.match(/guardPro\("logbook-export"\)/g) || []).length === 2);
+assert("Earlier (pre-V2) records are listed, not dropped", ul.includes("Earlier records") && ul.includes("unsynced"));
+assert("Personal edits use a transaction with a stale-edit check", ul.includes("runTransaction") && ul.includes("changed on another device"));
+assert("Screen never claims supervisor verification or accreditation", /not supervisor sign-off/.test(ul) && !/accredited by|verified by supervisor/i.test(ul.replace(/not an accredited portfolio/,"")));
+
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) {
   process.exit(1);

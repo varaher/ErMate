@@ -56,7 +56,7 @@ t("7. App mounts the sheet and publishes access", app.includes("<ProUpgradeHost"
 for (const [f, needle] of [
   ["src/components/ErGuideView.tsx", "canOpenGuideTab"], ["src/components/HandoverView.tsx", 'feature="handover"'],
   ["src/icu/IcuHomeView.tsx", 'guardPro("icu")'], ["src/components/LearnView.tsx", 'feature="simulations"'],
-  ["src/components/AnalyticsView.tsx", 'feature="analytics"'], ["src/components/ProfileSettingsView.tsx", 'guardPro("logbook-export")'],
+  ["src/components/AnalyticsView.tsx", 'feature="analytics"'], ["src/components/UniversalLogbook.tsx", 'guardPro("logbook-export")'],
   ["src/components/TeamStartCard.tsx", 'guardPro("teams-create")'], ["src/components/DashboardView.tsx", 'guardPro("handover")'],
 ] as const) t(`7. gate wired: ${f}`, read(f).includes(needle));
 

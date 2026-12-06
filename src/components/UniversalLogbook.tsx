@@ -72,7 +72,7 @@ function CaseDetail({entry,uid,onBack}: {entry:LogbookEntry;uid:string;onBack:()
   </div>;
 }
 
-function Portfolio({uid,cases,clinicianName}: {uid:string;cases:ClinicalCase[];clinicianName:string}) {
+function Portfolio({uid,cases,clinicianName,userEmail}: {uid:string;cases:ClinicalCase[];clinicianName:string;userEmail?:string}) {
   const [entries,setEntries]=useState<LogbookEntry[]>([]);const [state,setState]=useState<"loading"|"ready"|"offline"|"error">("loading");
   const [reload,setReload]=useState(0);const [syncMessage,setSyncMessage]=useState("");const [pending,setPending]=useState(()=>pendingLogbookIds(uid));
   const [tab,setTab]=useState<"overview"|"cases"|"procedures"|"reports">("overview");const [selected,setSelected]=useState("");
@@ -94,3 +94,86 @@ function Portfolio({uid,cases,clinicianName}: {uid:string;cases:ClinicalCase[];c
   const monthly=records.filter(e=>e.dateSeen?.startsWith(thisMonth)).length;
   const perConfirmed=procRows.reduce((n,p)=>n+p.observed+p.assisted+p.performed,0);
   const chosen=records.find(e=>e.entryId===selected);
+  // Cases of mine saved before the new format and never snapshotted: still shown (read-only), never migrated in bulk.
+  const unsynced=useMemo(()=>{const em=(userEmail||"").toLowerCase().trim();const known=new Set(entries.map(e=>e.sourceCaseId).filter(Boolean));return cases.filter(c=>!!c.id&&!c.id.startsWith("trial-")&&!known.has(c.id)&&!hasLogbookConfirmation(c,uid)&&(c.ownerUid===uid||(c as any).createdByUid===uid||(em&&String(c.doctorEmail||"").toLowerCase().trim()===em))).sort((a,b)=>String(b.patient?.dateOpened||"").localeCompare(String(a.patient?.dateOpened||"")));},[cases,entries,uid,userEmail]);
+  const hospitals=useMemo(()=>[...new Set(records.map(e=>e.hospitalNameAtTime||"Not documented"))].sort(),[records]);
+  const types=useMemo(()=>[...new Set(records.map(e=>e.caseCategory||"Not documented"))].sort(),[records]);
+  const triageCodes=useMemo(()=>[...new Set(records.map(triageCode))].sort(),[records]);
+  const target_pct=target>0?Math.min(100,Math.round((monthly/target)*100)):0;
+  function changeTarget(v:string){const n=Math.max(0,Math.min(999,Math.floor(Number(v)||0)));setTarget(n);try{localStorage.setItem(`ermate:logbook-target:${uid}`,String(n));}catch{/* optional convenience */}}
+
+  function exportCsv(){
+    if(!guardPro("logbook-export"))return;
+    const head=["Date","Hospital","Age group","Age band","Gender","Triage","Case type","Clinical system","Provisional diagnosis","Final diagnosis","Disposition","Clinical role","Procedures (participation / supervision)","Learning points"];
+    const rows=filtered.map(e=>[dateOf(e),e.hospitalNameAtTime||"",e.ageGroup||"",e.ageBand||"",e.gender||"",logbookTriageLabel(e),e.caseCategory||"",e.clinicalSystem||"",e.provisionalDiagnosis||"",e.finalDiagnosis||"",e.disposition||"",e.clinicalRole||"",(e.procedureEvents||[]).map(p=>`${p.name} (${participationFor(e,p.id)} / ${e.procedureParticipation?.[p.id]?.supervision||"Not documented"})`).join("; "),e.learningPoints||""]);
+    const csv="﻿"+[head,...rows].map(r=>r.map(csvCell).join(",")).join("\r\n");
+    const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+    const a=document.createElement("a");a.href=url;a.download=`ermate-logbook-${new Date().toISOString().slice(0,10)}.csv`;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),2000);
+  }
+  function printPortfolio(){
+    if(!guardPro("logbook-export"))return;
+    const w=window.open("","_blank");
+    if(!w){setSyncMessage("Allow pop-ups to print the portfolio, or use the CSV export.");return;}
+    const caseRows=filtered.map(e=>`<tr><td>${html(dateOf(e))}</td><td>${html(titleOf(e))}</td><td>${html(ageOf(e))} · ${html(e.gender||"Unknown")}</td><td>${html(logbookTriageLabel(e))}</td><td>${html(e.hospitalNameAtTime||"Not documented")}</td><td>${html(e.disposition||"Not documented")}</td></tr>`).join("");
+    const procTable=procRows.map(p=>`<tr><td>${html(p.name)}</td><td>${p.observed}</td><td>${p.assisted}</td><td>${p.performed}</td><td>${p.supervised}</td><td>${p.independent}</td><td>${p.unknown}</td></tr>`).join("");
+    const reflections=filtered.filter(e=>e.learningPoints).map(e=>`<li><b>${html(dateOf(e))} · ${html(titleOf(e))}</b><br>${html(e.learningPoints)}</li>`).join("");
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Clinical portfolio</title><style>body{font:13px system-ui,sans-serif;color:#0f172a;margin:24px}h1{font-size:20px;margin:0}h2{font-size:15px;margin:22px 0 6px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #cbd5e1;padding:4px 6px;text-align:left;vertical-align:top}th{background:#eef2ff}.m{color:#475569;font-size:12px}li{margin-bottom:8px}</style></head><body><h1>Clinical portfolio — ${html(clinicianName||"Clinician")}</h1><p class="m">Generated ${html(new Date().toLocaleDateString("en-GB"))} · ${stats.cases} case(s) in this selection · self-reported training record. Participation is not supervisor-verified and this is not an accredited portfolio.</p><h2>Cases</h2><table><tr><th>Date</th><th>Diagnosis / category</th><th>Age · sex</th><th>Triage</th><th>Hospital</th><th>Disposition</th></tr>${caseRows||"<tr><td colspan=6>No cases in this selection.</td></tr>"}</table><h2>Procedural exposure</h2><table><tr><th>Procedure</th><th>Observed</th><th>Assisted</th><th>Performed</th><th>Supervised</th><th>Independent</th><th>Not confirmed</th></tr>${procTable||"<tr><td colspan=7>No procedures documented.</td></tr>"}</table><h2>Learning reflections</h2><ul>${reflections||"<li>None recorded.</li>"}</ul></body></html>`);
+    w.document.close();w.focus();setTimeout(()=>{try{w.print();}catch{/* user can print manually */}},300);
+  }
+
+  if(chosen) return <CaseDetail key={chosen.entryId} entry={chosen} uid={uid} onBack={()=>setSelected("")}/>;
+  const tabBtn=(id:typeof tab,label:string,Icon:React.ElementType)=><button type="button" key={id} onClick={()=>setTab(id)} className={`flex-1 min-w-0 flex flex-col items-center gap-1 py-2 text-[11px] font-semibold rounded-xl ${tab===id?"bg-indigo-700 text-white":"text-slate-600 dark:text-slate-300"}`}><Icon className="w-4 h-4"/>{label}</button>;
+  return <div className="space-y-4">
+    <div className="flex items-start justify-between gap-3"><div><h2 className="text-2xl font-bold">My Logbook</h2><p className="text-xs text-slate-500 flex items-center gap-1"><Lock className="w-3 h-3"/> Private to you · built from your saved case sheets</p></div><button type="button" className={secondary} onClick={()=>{tried.current.clear();setReload(x=>x+1);setPending(pendingLogbookIds(uid));}} aria-label="Refresh logbook"><RefreshCw className="w-4 h-4"/></button></div>
+    {state==="loading"&&<p className="text-sm text-slate-500">Loading your logbook…</p>}
+    {state==="offline"&&<p role="status" className="text-xs rounded-xl bg-amber-50 dark:bg-amber-900/20 text-amber-800 dark:text-amber-200 p-3">Showing saved data. New entries will update when you are back online.</p>}
+    {state==="error"&&<p role="alert" className="text-xs rounded-xl bg-rose-50 dark:bg-rose-900/20 text-rose-700 dark:text-rose-200 p-3">Could not load the logbook. Your case sheets are unaffected. Tap refresh to retry.</p>}
+    {(syncMessage||pending.length>0)&&<p role="status" className="text-xs text-slate-500">{syncMessage||`${pending.length} case(s) waiting to synchronize.`}</p>}
+    <div className="flex gap-1 rounded-2xl bg-slate-100 dark:bg-slate-800 p-1">{tabBtn("overview","Overview",Activity)}{tabBtn("cases","Cases",ClipboardList)}{tabBtn("procedures","Procedures",Syringe)}{tabBtn("reports","Reports",FileText)}</div>
+    <section className={panel+" space-y-3"}>
+      <h3 className="flex gap-2 items-center text-sm font-bold"><Filter className="w-4 h-4 text-indigo-700"/> Filters</h3>
+      <div className="grid grid-cols-2 gap-2">
+        <Field label="Period"><select className={input} value={period} onChange={e=>setPeriod(e.target.value)}><option value="month">This month</option><option value="last">Last month</option><option value="custom">Custom dates</option><option value="all">All time</option></select></Field>
+        <Field label="Triage"><select className={input} value={triage} onChange={e=>setTriage(e.target.value)}><option value="all">All</option>{triageCodes.map(x=><option key={x}>{x}</option>)}</select></Field>
+        {period==="custom"&&<><Field label="From"><input type="date" className={input} value={from} onChange={e=>setFrom(e.target.value)}/></Field><Field label="To"><input type="date" className={input} value={to} onChange={e=>setTo(e.target.value)}/></Field></>}
+        <Field label="Hospital"><select className={input} value={hospital} onChange={e=>setHospital(e.target.value)}><option value="all">All</option>{hospitals.map(x=><option key={x}>{x}</option>)}</select></Field>
+        <Field label="Age group"><select className={input} value={age} onChange={e=>setAge(e.target.value)}><option value="all">All</option><option value="adult">Adult</option><option value="pediatric">Pediatric</option><option value="unknown">Unknown</option></select></Field>
+        <Field label="Case type"><select className={input} value={type} onChange={e=>setType(e.target.value)}><option value="all">All</option>{types.map(x=><option key={x}>{x}</option>)}</select></Field>
+        <Field label="Clinical system"><select className={input} value={system} onChange={e=>setSystem(e.target.value)}><option value="all">All</option>{systems.map(x=><option key={x}>{x}</option>)}</select></Field>
+      </div>
+      <div className="relative"><Search className="w-4 h-4 text-slate-400 absolute left-3 top-3"/><input className={input+" pl-9"} placeholder="Search diagnosis, procedure, reflection" value={search} onChange={e=>setSearch(e.target.value)}/></div>
+    </section>
+
+    {tab==="overview"&&<>
+      <div className="grid grid-cols-2 gap-3">
+        <Metric label="Cases" value={stats.cases} detail="in this selection" icon={Stethoscope} color="bg-indigo-100 text-indigo-700"/>
+        <Metric label="P1 cases" value={stats.p1} detail="highest triage" icon={HeartPulse} color="bg-rose-100 text-rose-700"/>
+        <Metric label="Pediatric" value={stats.peds} detail="age 16 or under" icon={Users} color="bg-sky-100 text-sky-700"/>
+        <Metric label="Procedure exposures" value={stats.events} detail={`${perConfirmed} confirmed by you`} icon={Syringe} color="bg-emerald-100 text-emerald-700"/>
+      </div>
+      <section className={panel+" space-y-2"}><h3 className="flex gap-2 items-center text-sm font-bold"><Target className="w-4 h-4 text-indigo-700"/> Monthly target (personal)</h3>
+        <div className="flex items-center gap-3"><input type="number" min={0} max={999} className={input+" max-w-[6rem]"} value={target||""} placeholder="0" onChange={e=>changeTarget(e.target.value)} aria-label="Monthly case target"/><div className="flex-1 min-w-0"><div className="h-2 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden"><div className="h-2 bg-indigo-700" style={{width:`${target_pct}%`}}/></div><p className="text-xs text-slate-500 mt-1">{monthly} case(s) this month{target>0?` of ${target}`:""}</p></div></div></section>
+      <section className={panel}><h3 className="flex gap-2 items-center text-sm font-bold mb-1"><CalendarDays className="w-4 h-4 text-indigo-700"/> Recent cases</h3><EntryList entries={filtered.slice(0,5)} onOpen={setSelected}/></section>
+    </>}
+
+    {tab==="cases"&&<>
+      <section className={panel}><h3 className="text-sm font-bold mb-1">{filtered.length} case(s)</h3><EntryList entries={filtered} onOpen={setSelected}/></section>
+      {(legacy.length>0||unsynced.length>0)&&<section className={panel+" space-y-2"}><h3 className="flex gap-2 items-center text-sm font-bold"><GraduationCap className="w-4 h-4 text-indigo-700"/> Earlier records ({legacy.length+unsynced.length})</h3><p className="text-xs text-slate-500">Saved before the new logbook format. Kept as they were; open and re-save the case sheet to bring a case into the new format.</p>
+        <div className="divide-y divide-slate-200 dark:divide-slate-700">{[...legacy].sort((a,b)=>(b.dateSeen||"").localeCompare(a.dateSeen||"")).map(e=><div key={e.entryId} className="py-2 text-xs"><div className="font-semibold">{e.caseCategory||"Case"} · {e.dateSeen||"Date not documented"}</div><div className="text-slate-500">{[e.ageGroup,e.gender,e.triageCategory,e.hospitalNameAtTime].filter(Boolean).join(" · ")||"Details not documented"}</div>{(e.proceduresPerformed||[]).length>0&&<div className="text-slate-500">Procedures recorded: {(e.proceduresPerformed||[]).join(", ")}</div>}{e.learningPoints&&<div className="text-slate-600 dark:text-slate-300">Reflection: {e.learningPoints}</div>}</div>)}{unsynced.map(c=><div key={c.id} className="py-2 text-xs"><div className="font-semibold">{c.patient?.caseType||c.provisionalPrimaryDiagnosis||"Case"} · {c.patient?.dateOpened||"Date not documented"}</div><div className="text-slate-500">{[c.patient?.gender,c.patient?.triageCategory,(c as any).hospital].filter(Boolean).join(" · ")||"Details not documented"}</div></div>)}</div></section>}
+    </>}
+
+    {tab==="procedures"&&<section className={panel+" space-y-3"}><h3 className="flex gap-2 items-center text-sm font-bold"><Syringe className="w-4 h-4 text-indigo-700"/> Procedural competency</h3>
+      {procRows.length===0?<p className="text-sm text-slate-500">No recognized procedures in this selection.</p>:<div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="text-left text-slate-500"><th className="py-1 pr-2">Procedure</th><th className="px-1">Obs</th><th className="px-1">Asst</th><th className="px-1">Perf</th><th className="px-1">Sup</th><th className="px-1">Ind</th><th className="px-1">Unconf</th></tr></thead><tbody>{procRows.map(p=><tr key={p.name} className="border-t border-slate-200 dark:border-slate-700"><td className="py-1.5 pr-2 font-semibold">{p.name}</td><td className="px-1 tabular-nums">{p.observed}</td><td className="px-1 tabular-nums">{p.assisted}</td><td className="px-1 tabular-nums">{p.performed}</td><td className="px-1 tabular-nums">{p.supervised}</td><td className="px-1 tabular-nums">{p.independent}</td><td className="px-1 tabular-nums">{p.unknown}</td></tr>)}</tbody></table></div>}
+      <p className="text-xs text-slate-500 flex gap-1 items-start"><CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5"/> A procedure documented in a case sheet counts as exposure only. Open a case and set your own participation. This is self-reported, not supervisor sign-off, and not formal accreditation.</p></section>}
+
+    {tab==="reports"&&<section className={panel+" space-y-3"}><h3 className="flex gap-2 items-center text-sm font-bold"><FileText className="w-4 h-4 text-indigo-700"/> Reports</h3><p className="text-xs text-slate-500">Exports use the filters above ({filtered.length} case(s)). They contain no patient names or hospital numbers.</p>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2"><button type="button" className={primary+" flex items-center justify-center gap-2"} onClick={exportCsv} disabled={!filtered.length}><Download className="w-4 h-4"/> Export CSV</button><button type="button" className={secondary+" flex items-center justify-center gap-2"} onClick={printPortfolio} disabled={!filtered.length}><Hospital className="w-4 h-4"/> Print portfolio</button></div></section>}
+  </div>;
+}
+
+export default function UniversalLogbook({cases,clinicianName,userEmail}: {cases:ClinicalCase[];clinicianName:string;userEmail?:string}) {
+  const [uid,setUid]=useState(()=>auth.currentUser?.uid||"");
+  useEffect(()=>onAuthStateChanged(auth,u=>setUid(u?.uid||"")),[]);
+  if(!uid) return <p className="text-sm text-slate-500">Sign in to view your logbook.</p>;
+  return <Portfolio key={uid} uid={uid} cases={cases} clinicianName={clinicianName} userEmail={userEmail}/>;
+}
