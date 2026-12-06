@@ -200,6 +200,20 @@ service cloud.firestore {
         && !userHasActiveHospitalMembership(uid());
     }
 
+    // Logbook activation marker on a case: a clinician may add or keep only THEIR OWN uid. Nobody can mark a case
+    // for a colleague's personal Logbook. (Platform admins are exempt.)
+    function logbookMarkersOwnOnly() {
+      return isPlatformAdmin()
+        || (
+          (!('logbookConfirmedBy' in incoming()) && (resource == null || !('logbookConfirmedBy' in existing())))
+          || (
+            incoming().get('logbookConfirmedBy', {}).diff(
+              resource == null ? {} : existing().get('logbookConfirmedBy', {})
+            ).affectedKeys().hasOnly([uid()])
+          )
+        );
+    }
+
     function canAccessCase(caseData) {
       return isLoggedIn() && (
         isPlatformAdmin()
@@ -301,13 +315,13 @@ service cloud.firestore {
     match /cases/{caseId} {
       allow read: if canAccessCase(resource.data);
 
-      allow create: if isLoggedIn() && (
+      allow create: if isLoggedIn() && logbookMarkersOwnOnly() && (
         isPlatformAdmin()
         || isValidHospitalCaseCreate(incoming())
         || isValidIndividualCaseCreate(incoming())
       );
 
-      allow update: if isLoggedIn() && (
+      allow update: if isLoggedIn() && logbookMarkersOwnOnly() && (
         isPlatformAdmin()
         ||
         (

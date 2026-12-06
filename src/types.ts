@@ -524,6 +524,7 @@ export interface VitalsRecord {
 }
 
 export interface ClinicalCase {
+  logbookConfirmedBy?: Record<string, true>;
   workspaceType?: "individual" | "hospital";
   ownerUid?: string | null;
   createdByUid?: string;
@@ -1090,7 +1091,42 @@ export interface QuickPastePatient {
 
 
 
+export type LogbookParticipation =
+  "Not confirmed" | "Observed" | "Assisted" | "Performed";
+
+export type LogbookSupervision =
+  "Not documented" |
+  "Directly supervised" |
+  "Indirectly supervised" |
+  "Independent";
+
+export interface LogbookProcedureEvent {
+  id: string;
+  name: string;
+  source: "note" | "checklist" | "other";
+  date: string | null;
+}
+
 export interface LogbookEntry {
+  schemaVersion?: number;
+  ageBand?: string;
+  triageLevel?: TriageLevel | null;
+  provisionalDiagnosis?: string | null;
+  finalDiagnosis?: string | null;
+  documentedDifferentials?: string | null;
+  disposition?: string | null;
+  procedureEvents?: LogbookProcedureEvent[];
+  procedureParticipation?: Record<
+    string,
+    {
+      participation: LogbookParticipation;
+      supervision: LogbookSupervision;
+    }
+  >;
+  otherProceduresNeedReview?: boolean;
+  clinicalRole?: string;
+  clinicalSystem?: string;
+  supervisorLabel?: string;
   entryId: string;
   ownerUid: string;
   sourceCaseId?: string;

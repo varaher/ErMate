@@ -280,7 +280,7 @@ interface CaseSheetViewProps {
   onBack: () => void;
   // Resolves "persisted" only after Firestore confirmed the write, "trial_only" when kept
   // on this device only; throws on failure. (Older callers may still return void.)
-  onSaveCase: (updatedCase: ClinicalCase, options?: { autosave?: boolean; baseCase?: ClinicalCase }) => Promise<"persisted" | "trial_only" | void> | void;
+  onSaveCase: (updatedCase: ClinicalCase, options?: { autosave?: boolean; baseCase?: ClinicalCase; logbookCommit?: boolean }) => Promise<"persisted" | "trial_only" | void> | void;
   onNavigateToDischarge: (caseId: string) => void;
   onStartNewTriage?: () => void;
   profile?: UserProfile;
@@ -2301,7 +2301,7 @@ export default function CaseSheetView({
 
       setCurrentCase(caseToSave);
       setPersistStatus("saving");
-      const outcome = await enqueueWrite(() => Promise.resolve(onSaveCaseRef.current(caseToSave)));
+      const outcome = await enqueueWrite(() => Promise.resolve(onSaveCaseRef.current(caseToSave, { logbookCommit: true })));
       if (outcome === "trial_only") {
         // Kept in app memory only — never reported as a dashboard save, and the
         // edits still count as unsaved (page-close warning stays on).

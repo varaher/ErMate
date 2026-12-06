@@ -1,121 +1,47 @@
-import { doc, setDoc } from "firebase/firestore";
-import { db } from "../firebase.ts";
-import { sanitizeForFirestore } from "./firestoreSanitizer.ts";
-import type { LogbookEntry } from "../types.ts";
-
-/**
- * Builds a valid, de-identified clinical logbook portfolio entry
- * conforming to LogbookEntry schema from a saved clinical case.
- */
-export function buildLogbookEntryFromCase(
-  caseData: any,
-  uid: string
-): LogbookEntry {
-  const entryId = `${uid}_${caseData.id}`;
-  let proceduresPerformed: string[] = [];
-  if (Array.isArray(caseData.proceduresChecked)) {
-    proceduresPerformed = [...caseData.proceduresChecked];
-  } else if (Array.isArray(caseData.procedures)) {
-    proceduresPerformed = [...caseData.procedures];
-  }
-
-  const now = new Date().toISOString();
-
-  // Extract date
-  const dateSeen = (() => {
-    const potentialDates = [caseData.dateSeen, caseData.createdAt, caseData.arrivalDateTime, caseData.savedTime];
-    for (const pd of potentialDates) {
-      if (typeof pd === "string") {
-        if (/^\d{4}-\d{2}-\d{2}$/.test(pd)) {
-          return pd;
-        }
-        if (pd.includes("T")) {
-          const datePart = pd.split("T")[0];
-          if (/^\d{4}-\d{2}-\d{2}$/.test(datePart)) {
-            return datePart;
-          }
-        }
-      }
-    }
-    return new Date().toISOString().split("T")[0];
-  })();
-
-  // Age group determination
-  const ageGroup = (() => {
-    const ageVal = caseData.patient?.age;
-    if (ageVal != null && ageVal !== "") {
-      const ageStr = String(ageVal).toLowerCase();
-      if (
-        ageStr.includes("month") ||
-        ageStr.includes("day") ||
-        ageStr.includes("week") ||
-        ageStr.includes("hr") ||
-        ageStr.includes("hour")
-      ) {
-        return "pediatric";
-      }
-      const age = parseInt(ageStr, 10);
-      if (!isNaN(age)) {
-        return age <= 16 ? "pediatric" : "adult";
-      }
-    }
-    if (caseData.isPediatric) return "pediatric";
-    return "adult";
-  })();
-
-  return {
-    entryId,
-    ownerUid: uid,
-    sourceCaseId: caseData.id,
-    sourceType: caseData.workspaceType || "hospital",
-    hospitalIdAtTime: caseData.hospitalId || caseData.hospital || null,
-    hospitalNameAtTime: caseData.hospitalName || caseData.hospitalLabel || caseData.workplaceName || null,
-    roleAtTime: caseData.lastEditedByRole || null,
-    dateSeen,
-    ageGroup,
-    gender: caseData.patient?.gender || null,
-    triageCategory: caseData.vitals?.triageCategory || caseData.triageCategory || null,
-    caseCategory: caseData.caseCategory || caseData.triageCategory || "General ER",
-    proceduresPerformed,
-    createdAt: caseData.createdAt || now,
-    updatedAt: now,
-  };
+import { doc, runTransaction } from "firebase/firestore";
+import { auth, db } from "../firebase";
+import { sanitizeForFirestore } from "./firestoreSanitizer";
+import type { LogbookEntry } from "../types";
+import { buildLogbookEntryFromCase, hasLogbookConfirmation } from "./logbookModel";
+export { buildLogbookEntryFromCase, shouldSyncCaseToUserLogbook } from "./logbookModel";
+export type LogbookSyncResult = "saved" | "not_eligible" | "pending";
+const key = (uid: string) => `ermate:logbook-retry:v2:${uid}`;
+export function pendingLogbookIds(uid: string): string[] {
+  try { const v = JSON.parse(localStorage.getItem(key(uid)) || "[]"); return Array.isArray(v) ? v.filter(x => typeof x === "string") : []; } catch { return []; }
 }
-
-/**
- * Validates attribution: doctor personal log book captures cases created,
- * owned, or explicitly attributed to the active doctor.
- */
-export function shouldSyncCaseToUserLogbook(
-  caseData: any,
-  uid: string,
-  userEmail?: string | null
-): boolean {
-  if (!caseData || !caseData.id || !uid) return false;
-  if (caseData.createdByUid === uid || caseData.ownerUid === uid) return true;
-  if (!caseData.createdByUid && caseData.doctorEmail && userEmail) {
-    return caseData.doctorEmail.toLowerCase().trim() === userEmail.toLowerCase().trim();
-  }
-  return true;
-}
-
-/**
- * Direct client-side logbook sync to Firestore.
- * Bypasses backend Admin SDK (which requires service-account IAM credentials
- * not available in client container environments) and writes directly to
- * /users/{uid}/logbook/{entryId} using the authenticated client session.
- */
-export async function syncCaseToLogbookDirect(
-  caseData: any,
-  uid: string,
-  userEmail?: string | null
-): Promise<void> {
-  if (!shouldSyncCaseToUserLogbook(caseData, uid, userEmail)) return;
+function pending(uid: string, id: string, add: boolean) {
   try {
-    const entry = buildLogbookEntryFromCase(caseData, uid);
-    const logbookRef = doc(db, "users", uid, "logbook", entry.entryId);
-    await setDoc(logbookRef, sanitizeForFirestore(entry), { merge: true });
-  } catch (err) {
-    console.warn("[LogbookSync] Direct client logbook sync error (non-fatal):", err);
+    const ids = new Set(pendingLogbookIds(uid));
+    if (add) ids.add(id); else ids.delete(id);
+    localStorage.setItem(key(uid), JSON.stringify([...ids]));
+  } catch { /* confirmed source marker supports recovery on a later authorized session */ }
+  if (typeof window !== "undefined") window.dispatchEvent(new Event("ermate:logbook-sync"));
+}
+/** Called only after clinical persistence; re-read authoritative case and check its explicit save marker. */
+export async function syncCaseToLogbookDirect(c: {id: string}, uid: string, _email?: string | null): Promise<LogbookSyncResult> {
+  if (!uid || auth.currentUser?.uid !== uid || !c?.id || c.id.startsWith("trial-")) return "not_eligible";
+  if (!/^[A-Za-z0-9_@.\-]+$/.test(c.id) || `${uid}_${c.id}`.length > 128) return "not_eligible";
+  pending(uid, c.id, true);
+  try {
+    const result = await runTransaction(db, async tx => {
+      if (auth.currentUser?.uid !== uid) throw new Error("Account changed");
+      const source = await tx.get(doc(db, "cases", c.id));
+      if (!source.exists()) return "not_eligible" as const;
+      const actual = {...source.data(), id: source.id};
+      if (!hasLogbookConfirmation(actual, uid)) return "not_eligible" as const;
+      const ref = doc(db, "users", uid, "logbook", `${uid}_${c.id}`);
+      const existing = await tx.get(ref);
+      const old = existing.exists() ? existing.data() as LogbookEntry : undefined;
+      const entry = buildLogbookEntryFromCase(actual, uid, old);
+      if (auth.currentUser?.uid !== uid) throw new Error("Account changed");
+      tx.set(ref, sanitizeForFirestore(entry)); // one stable entry, retain personal annotations via mapper
+      return "saved" as const;
+    });
+    pending(uid, c.id, false);
+    return result;
+  } catch {
+    // Never convert a successfully saved clinical case into a failed case save.
+    // Only case IDs are retained for retry; no patient narratives are cached here.
+    return "pending";
   }
 }

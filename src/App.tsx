@@ -3254,7 +3254,7 @@ const handleDeleteAllCases = async () => {
    */
   const saveCaseNow = async (
     updatedCase: ClinicalCase,
-    options?: { autosave?: boolean; baseCase?: ClinicalCase }
+    options?: { autosave?: boolean; baseCase?: ClinicalCase; logbookCommit?: boolean }
   ): Promise<"persisted" | "trial_only"> => {
     const isAutosave = Boolean(options?.autosave);
     const previousCase = latestCasesRef.current.find(c => c.id === updatedCase.id);
@@ -3511,7 +3511,11 @@ const handleDeleteAllCases = async () => {
       lastEditedBy: editUid,
       lastEditedByName: editName,
       lastEditedByRole: editRole,
-          lastEditedAt: new Date().toISOString()
+          lastEditedAt: new Date().toISOString(),
+      // Logbook: only a clinician-initiated save of a persisted case marks it for this clinician. Autosave never does.
+      ...(options?.logbookCommit && !isAutosave && editUid
+        ? { logbookConfirmedBy: { ...((previousCase as any)?.logbookConfirmedBy || {}), [editUid]: true as const } }
+        : {}),
     };
 
     const canDeltaWrite = Boolean(isAutosave && previousCase && options?.baseCase && options.baseCase.id === updatedCase.id);
@@ -3619,7 +3623,7 @@ const handleDeleteAllCases = async () => {
 
       // Trusted Logbook Snapshot Service
       // Direct client-side Firestore sync (UID-owned portfolio)
-      if (!isAutosave && auth.currentUser) {
+      if (options?.logbookCommit && !isAutosave && auth.currentUser) {
         void syncCaseToLogbookDirect(caseToSave, auth.currentUser.uid, auth.currentUser.email);
       }
 
@@ -3651,7 +3655,7 @@ const handleDeleteAllCases = async () => {
    const caseSaveQueuesRef = useRef<Map<string, Promise<unknown>>>(new Map());
   const handleSaveCase = (
     updatedCase: ClinicalCase,
-    options?: { autosave?: boolean; baseCase?: ClinicalCase }
+    options?: { autosave?: boolean; baseCase?: ClinicalCase; logbookCommit?: boolean }
   ): Promise<"persisted" | "trial_only"> => {
     const queues = caseSaveQueuesRef.current;
     const previous = queues.get(updatedCase.id) || Promise.resolve();
@@ -5487,7 +5491,11 @@ const handleDeleteAllCases = async () => {
       dischargeInfo: reviewedCase.dischargeInfo ? {
         ...reviewedCase.dischargeInfo,
         caseUpdatedAfterPreparation: true
-      } : null
+      } : null,
+      // The doctor reviewed this preview and applied it: an explicit save, so the Logbook may activate.
+      ...(auth.currentUser?.uid
+        ? { logbookConfirmedBy: { ...((existingCase as any)?.logbookConfirmedBy || {}), [auth.currentUser.uid]: true as const } }
+        : {}),
     };
 
     const isExistingPersistentCase = Boolean(existingCase && !existingCase.id.startsWith("trial-"));

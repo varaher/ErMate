@@ -31,48 +31,56 @@ assert("firestore.rules allows read, delete for logged in owner", rules.includes
 assert("firestore.rules enforces isValidId on entryId", rules.includes("isValidId(entryId)"));
 assert("firestore.rules enforces ownerUid matching userId", rules.includes("incoming().get('ownerUid', '') == userId"));
 
-// 3. buildLogbookEntryFromCase testing
+// 3. Logbook V2 mapping (pure; no AI)
+import { LOGBOOK_SCHEMA, hasLogbookConfirmation, logbookTriageLabel, csvCell, safeClinicalLabel } from "./src/utils/logbookModel";
 const mockAdultCase: any = {
   id: "case-123",
-  patient: { name: "John Doe", age: 45, gender: "male" },
-  vitals: { triageCategory: "Priority 2 (Yellow)" },
-  proceduresChecked: ["IV Cannulation", "12-Lead ECG"],
-  dateSeen: "2026-10-20",
+  patient: { name: "John Doe", uhid: "UH99887766", age: 45, gender: "male", caseType: "Medical", triageLevel: 2, dateOpened: "2026-10-20" },
+  proceduresChecked: ["IV Cannulation", "12-Lead ECG", "Some Rare Thing"],
+  otherProcedures: "Wound irrigation; mystery manoeuvre",
+  provisionalPrimaryDiagnosis: "Acute coronary syndrome",
+  dispositionDetails: { dispositionType: "Admit" },
   createdAt: "2026-10-20T10:00:00.000Z",
-  workspaceType: "hospital",
-  hospitalId: "hosp-alpha",
-  hospitalName: "Metro Emergency Hospital",
-  doctorEmail: "doctor@test.com",
-  createdByUid: "doc-uid-1"
+  workspaceType: "hospital", hospitalId: "hosp-alpha", hospitalName: "Metro Emergency Hospital",
+  createdByUid: "doc-uid-1", createdByRole: "Resident",
+  logbookConfirmedBy: { "doc-uid-1": true },
 };
+const e = buildLogbookEntryFromCase(mockAdultCase, "doc-uid-1");
+assert("Entry has composite entryId, owner and source", e.entryId === "doc-uid-1_case-123" && e.ownerUid === "doc-uid-1" && e.sourceCaseId === "case-123");
+assert("Schema version 2", e.schemaVersion === LOGBOOK_SCHEMA && LOGBOOK_SCHEMA === 2);
+assert("Adult classified", e.ageGroup === "adult");
+assert("Triage level kept (five-level)", e.triageLevel === 2);
+assert("Procedures are NEVER inferred as personally performed", Array.isArray(e.proceduresPerformed) && e.proceduresPerformed.length === 0);
+assert("Recognised procedures become exposure events, participation unconfirmed", (e.procedureEvents || []).some(p => p.name === "IV cannulation") && (e.procedureEvents || []).some(p => p.name === "12-lead ECG") && Object.keys(e.procedureParticipation || {}).length === 0);
+assert("Unrecognised procedure text is flagged, not copied", e.otherProceduresNeedReview === true && !JSON.stringify(e).includes("mystery") && !JSON.stringify(e).includes("Rare Thing"));
+assert("Known name inside 'other procedures' is usable", (e.procedureEvents || []).some(p => p.name === "Wound irrigation"));
+assert("Provisional diagnosis kept; final blank until finalized", e.provisionalDiagnosis === "Acute coronary syndrome" && e.finalDiagnosis === null);
+assert("Final diagnosis only from a FINALIZED discharge summary", buildLogbookEntryFromCase({ ...mockAdultCase, dischargeInfo: { summaryStatus: "DRAFT", primaryDiagnosis: "X" } }, "doc-uid-1").finalDiagnosis === null && buildLogbookEntryFromCase({ ...mockAdultCase, dischargeInfo: { summaryStatus: "FINALIZED", primaryDiagnosis: "NSTEMI" } }, "doc-uid-1").finalDiagnosis === "NSTEMI");
+assert("Disposition only from the allowed list", e.disposition === "Admit" && buildLogbookEntryFromCase({ ...mockAdultCase, dispositionDetails: { dispositionType: "free text here" } }, "doc-uid-1").disposition === null);
+assert("Hospital and date history kept", e.hospitalNameAtTime === "Metro Emergency Hospital" && e.dateSeen === "2026-10-20");
+assert("No patient name or UHID anywhere in the entry", !JSON.stringify(e).includes("John Doe") && !JSON.stringify(e).includes("UH99887766"));
+assert("Identifiers in a diagnosis are redacted", !String(safeClinicalLabel("Chest pain John Doe UHID: UH99887766", { patient: { name: "John Doe" } })).includes("John Doe") && !String(safeClinicalLabel("Chest pain John Doe UHID: UH99887766", { patient: { name: "John Doe" } })).includes("UH99887766"));
+assert("A narrative is never copied", safeClinicalLabel("x".repeat(300), {}) === null && safeClinicalLabel("line one\nline two", {}) === null);
+assert("Undocumented age/gender/triage stay unknown", (() => { const u = buildLogbookEntryFromCase({ id: "u1", patient: {}, workspaceType: "hospital", createdByUid: "a" }, "a"); return u.ageGroup === "unknown" && u.gender === undefined && u.triageLevel === null && u.dateSeen === "unknown" && u.caseCategory === "Not documented"; })());
+const peds = buildLogbookEntryFromCase({ id: "p1", patient: { age: "6 months", gender: "female" }, workspaceType: "hospital", createdByUid: "a" }, "a");
+assert("6 months classified pediatric", peds.ageGroup === "pediatric");
+const legacyTri = buildLogbookEntryFromCase({ id: "t1", patient: { triageCategory: "P1 (Red)" }, workspaceType: "hospital", createdByUid: "a" }, "a");
+assert("Legacy P1/P2/P3 triage preserved", /^P1/.test(legacyTri.triageCategory || "") && /legacy/.test(logbookTriageLabel(legacyTri)));
+// Personal annotations survive a source refresh
+const old: any = { ...e, schemaVersion: 2, clinicalRole: "Primary clinician", clinicalSystem: "Cardiovascular", learningPoints: "Check ECG early", skills: ["ECG"], supervisorLabel: "Dr A", procedureParticipation: { "check:iv_cannulation": { participation: "Performed", supervision: "Directly supervised" } }, hospitalNameAtTime: "Original Hospital", dateSeen: "2026-09-01", createdAt: "2026-09-01T00:00:00.000Z" };
+const re = buildLogbookEntryFromCase({ ...mockAdultCase, hospitalName: "Changed Hospital", dateOpened: "2026-12-01" }, "doc-uid-1", old);
+assert("Refresh keeps personal role, learning, skills, participation", re.clinicalRole === "Primary clinician" && re.learningPoints === "Check ECG early" && re.skills?.[0] === "ECG" && re.procedureParticipation?.["check:iv_cannulation"]?.participation === "Performed");
+assert("Refresh keeps original hospital, date and createdAt", re.hospitalNameAtTime === "Original Hospital" && re.dateSeen === "2026-09-01" && re.createdAt === "2026-09-01T00:00:00.000Z");
+// CSV formula injection
+assert("CSV cell neutralises formulas", csvCell("=SUM(A1)").startsWith("\"'=") && csvCell('a"b') === '"a""b"');
 
-const adultEntry = buildLogbookEntryFromCase(mockAdultCase, "doc-uid-1");
-assert("Entry has correct composite entryId", adultEntry.entryId === "doc-uid-1_case-123");
-assert("Entry has correct ownerUid", adultEntry.ownerUid === "doc-uid-1");
-assert("Entry has correct sourceCaseId", adultEntry.sourceCaseId === "case-123");
-assert("Entry classifies age 45 as adult", adultEntry.ageGroup === "adult");
-assert("Entry captures procedures performed", adultEntry.proceduresPerformed?.length === 2 && adultEntry.proceduresPerformed[0] === "IV Cannulation");
-assert("Entry captures triage category", adultEntry.triageCategory === "Priority 2 (Yellow)");
-assert("Entry captures hospital metadata", adultEntry.hospitalNameAtTime === "Metro Emergency Hospital");
-
-// 4. Pediatric case classification
-const mockPedsCase: any = {
-  id: "case-peds-456",
-  patient: { name: "Baby Jane", age: "6 months", gender: "female" },
-  vitals: { triageCategory: "Priority 1 (Red)" },
-  procedures: ["Bag-Valve-Mask Ventilation"],
-  createdAt: "2026-10-20T11:00:00.000Z",
-  workspaceType: "hospital",
-  createdByUid: "doc-uid-1"
-};
-
-const pedsEntry = buildLogbookEntryFromCase(mockPedsCase, "doc-uid-1");
-assert("Entry classifies 6 months as pediatric", pedsEntry.ageGroup === "pediatric");
-assert("Entry captures procedures from procedures array", pedsEntry.proceduresPerformed?.includes("Bag-Valve-Mask Ventilation") === true);
-
-// 5. Attribution logic testing
-assert("shouldSyncCaseToUserLogbook returns true if createdByUid matches", shouldSyncCaseToUserLogbook(mockAdultCase, "doc-uid-1", "doctor@test.com"));
-assert("shouldSyncCaseToUserLogbook returns true if doctorEmail matches", shouldSyncCaseToUserLogbook({ id: "case-x", doctorEmail: "doc@domain.com" }, "doc-other", "doc@domain.com"));
+// 4. Activation rules
+assert("Confirmed marker for this clinician activates", hasLogbookConfirmation(mockAdultCase, "doc-uid-1"));
+assert("Another clinician's marker does not activate me", !hasLogbookConfirmation(mockAdultCase, "doc-uid-2"));
+assert("No marker (draft / triage-only / autosave) does not activate", !hasLogbookConfirmation({ ...mockAdultCase, logbookConfirmedBy: undefined }, "doc-uid-1"));
+assert("Individual case needs ownership too", !hasLogbookConfirmation({ workspaceType: "individual", ownerUid: "someone-else", logbookConfirmedBy: { "doc-uid-1": true } }, "doc-uid-1") && hasLogbookConfirmation({ workspaceType: "individual", ownerUid: "doc-uid-1", logbookConfirmedBy: { "doc-uid-1": true } }, "doc-uid-1"));
+assert("Legacy case with only a doctorEmail never activates", !shouldSyncCaseToUserLogbook({ id: "case-x", doctorEmail: "doc@domain.com" }, "doc-other", "doc@domain.com"));
+assert("Trial cases never sync", !shouldSyncCaseToUserLogbook({ id: "trial-1", workspaceType: "hospital", createdByUid: "a" }, "a"));
 
 // 6. Server route graceful error handling check
 const logbookRouteCode = fs.readFileSync("./server/routes/logbook.routes.ts", "utf-8");
@@ -84,6 +92,12 @@ assert("server logbook route does not output fatal error for missing Admin crede
 const appCode = fs.readFileSync("./src/App.tsx", "utf-8");
 assert("App.tsx imports syncCaseToLogbookDirect", appCode.includes("syncCaseToLogbookDirect"));
 assert("App.tsx calls syncCaseToLogbookDirect in case save handler", appCode.includes("syncCaseToLogbookDirect(caseToSave"));
+assert("App.tsx syncs only for an explicit (logbookCommit) save, never autosave", /options\?\.logbookCommit && !isAutosave && auth\.currentUser\) \{\s*void syncCaseToLogbookDirect\(caseToSave/.test(appCode));
+assert("App.tsx writes the marker for the saving clinician only", /logbookConfirmedBy: \{ \.\.\.\(\(previousCase as any\)\?\.logbookConfirmedBy \|\| \{\}\), \[editUid\]: true/.test(appCode));
+const cvCode = fs.readFileSync("./src/components/CaseSheetView.tsx", "utf-8");
+assert("Case sheet explicit save passes logbookCommit", cvCode.includes("{ logbookCommit: true }"));
+assert("Autosave never passes logbookCommit", !/autosave: true[^\n]*logbookCommit/.test(cvCode));
+assert("firestore.rules: a clinician can only mark a case for their own uid", rules.includes("function logbookMarkersOwnOnly()") && /allow create: if isLoggedIn\(\) && logbookMarkersOwnOnly\(\)/.test(rules) && /allow update: if isLoggedIn\(\) && logbookMarkersOwnOnly\(\)/.test(rules));
 assert("App.tsx calls syncCaseToLogbookDirect in review handler", appCode.includes("syncCaseToLogbookDirect(finalSavedCase"));
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
