@@ -110,6 +110,41 @@ const raw = Array.isArray(c.proceduresChecked) ? c.proceduresChecked : (Array.is
   return result;
 }
 
+const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+/**
+ * Keeps a clinician's confirmed participation when a procedure's event id changes (a checklist tick later gets a detailed
+ * procedure note, or the reverse). Carried over ONLY when the name matches exactly one current event, so two genuinely
+ * separate procedures of the same name are never merged. Entries for events that no longer exist are kept untouched.
+ */
+export function reconcileParticipation(
+  events: LogbookProcedureEvent[],
+  previous?: LogbookEntry["procedureParticipation"]
+): NonNullable<LogbookEntry["procedureParticipation"]> {
+  const out: NonNullable<LogbookEntry["procedureParticipation"]> = { ...(previous || {}) };
+  const byName = new Map<string, LogbookProcedureEvent[]>();
+  for (const e of events) byName.set(e.name, [...(byName.get(e.name) || []), e]);
+  for (const [name, list] of byName) {
+    if (list.length !== 1) continue;
+    const ev = list[0];
+    if (out[ev.id]) continue;
+    const s = slug(name);
+    const prior = [`check:${s}`, `other:${s}`].map(k => out[k]).find(Boolean);
+    if (prior) out[ev.id] = prior;
+  }
+  return out;
+}
+
+/** Possible patient identifiers in free text a clinician types into a personal note. Advisory: it cannot prove anonymity. */
+export function findIdentifierRisk(v: unknown): string | null {
+  const s = typeof v === "string" ? v : "";
+  if (!s.trim()) return null;
+  if (/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/.test(s)) return "an email address";
+  if (/\b(?:MRD|MRN|UHID|IP\s*no|OP\s*no|patient\s*id|aadhaar|aadhar)\b/i.test(s)) return "a hospital or patient number";
+  if (/(?:\+?\d[\s-]?){7,}/.test(s.replace(/\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b/g, ""))) return "a long number (phone or record number)";
+  if (/\b(?:Mr|Mrs|Ms|Miss|Master|Baby|Smt|Shri|Sri)\.?\s+[A-Z][a-z]{2,}/.test(s)) return "a patient's name";
+  return null;
+}
+
 export function buildLogbookEntryFromCase(c: any, uid: string, old?: LogbookEntry): LogbookEntry {
   const now = new Date().toISOString();
   const age = ageYears(c);
@@ -128,6 +163,7 @@ export function buildLogbookEntryFromCase(c: any, uid: string, old?: LogbookEntr
   const history = old?.schemaVersion === LOGBOOK_SCHEMA ? old : undefined;
   const dateSeen = dateOnly(p.dateOpened) || dateOnly(c.dateSeen) || dateOnly(c.arrivalDateTime) || dateOnly(c.createdAt) || dateOnly(c.savedTime);
   const events = procedureEvents(c);
+  const participation = reconcileParticipation(events, old?.procedureParticipation);
   const keepGender = ["male", "female", "other", "intersex", "unknown", "not documented"].includes(text(p.gender).toLowerCase()) ? text(p.gender) : null;
   return {
     schemaVersion: LOGBOOK_SCHEMA, entryId: `${uid}_${c.id}`, ownerUid: uid, sourceCaseId: c.id,
@@ -149,7 +185,7 @@ export function buildLogbookEntryFromCase(c: any, uid: string, old?: LogbookEntr
     otherProceduresNeedReview: Boolean(text(c.otherProcedures) || (Array.isArray(c.proceduresChecked) && c.proceduresChecked.some((x: any) => typeof x !== "string" || !procedureNames[x]))),
     clinicalRole: old?.clinicalRole || "Not confirmed",
     clinicalSystem: old?.clinicalSystem || "Not classified",
-    procedureParticipation: old?.procedureParticipation || {},
+    procedureParticipation: participation,
     learningPoints: text(old?.learningPoints), skills: Array.isArray(old?.skills) ? old.skills.filter(x => typeof x === "string") : [],
     supervisorLabel: text(old?.supervisorLabel),
     createdAt: history?.createdAt || old?.createdAt || now, updatedAt: now,

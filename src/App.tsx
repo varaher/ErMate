@@ -3196,6 +3196,8 @@ const handleDeleteAllCases = async () => {
         createdByUid: user.uid,
         lastEditedBy: user.uid,
         lastEditedAt: new Date().toISOString(),
+        // Saving a trial case permanently is an explicit, clinician-initiated save: it activates this clinician's Logbook.
+        logbookConfirmedBy: { ...((currentTrial as any).logbookConfirmedBy || {}), [user.uid]: true as const },
       };
 
       // Remove trial and local-only markers so it becomes a canonical persisted case
@@ -3235,6 +3237,7 @@ const handleDeleteAllCases = async () => {
       setSelectedCaseId(realCaseId);
       setVoiceScribeCaseId(realCaseId);
       setActiveTrialCase(null);
+      void syncCaseToLogbookDirect({ id: realCaseId }, user.uid, user.email);
       triggerNotification("Case Saved", "Your trial case has been permanently saved.", "success");
     } catch (err: any) {
       console.error("Error saving active trial case to Firestore:", err);
@@ -3751,6 +3754,9 @@ const handleDeleteAllCases = async () => {
     // 4. Update in-memory cases state
     setCases(prev => prev.map(c => c.id === updated.id ? updated : c));
     checkConsentOnCaseSaved();
+
+    // A finalized summary updates the final diagnosis of an EXISTING, confirmed Logbook entry. Not eligible = no-op.
+    void syncCaseToLogbookDirect({ id: updated.id }, editUid);
 
     return updated;
   };

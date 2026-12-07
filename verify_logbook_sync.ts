@@ -29,7 +29,7 @@ assert("firestore.rules allows create for logged in owner", rules.includes("allo
 assert("firestore.rules allows update for logged in owner", rules.includes("allow update: if isLoggedIn() && isOwner(userId)"));
 assert("firestore.rules allows read, delete for logged in owner", rules.includes("allow read, delete: if isLoggedIn() && isOwner(userId)"));
 assert("firestore.rules enforces isValidId on entryId", rules.includes("isValidId(entryId)"));
-assert("firestore.rules enforces ownerUid matching userId", rules.includes("incoming().get('ownerUid', '') == userId"));
+assert("firestore.rules enforces ownerUid matching userId", rules.includes("d.get('ownerUid', '') == userId") && rules.includes("logbookEntryLinked(incoming())"));
 
 // 3. Logbook V2 mapping (pure; no AI)
 import { LOGBOOK_SCHEMA, hasLogbookConfirmation, logbookTriageLabel, csvCell, safeClinicalLabel } from "./src/utils/logbookModel";
@@ -108,6 +108,27 @@ assert("Exports and print stay behind the Pro guard", (ul.match(/guardPro\("logb
 assert("Earlier (pre-V2) records are listed, not dropped", ul.includes("Earlier records") && ul.includes("unsynced"));
 assert("Personal edits use a transaction with a stale-edit check", ul.includes("runTransaction") && ul.includes("changed on another device"));
 assert("Screen never claims supervisor verification or accreditation", /not supervisor sign-off/.test(ul) && !/accredited by|verified by supervisor/i.test(ul.replace(/not an accredited portfolio/,"")));
+
+// 8. Re-audit fixes (LOG-11..18)
+import { reconcileParticipation, findIdentifierRisk } from "./src/utils/logbookModel";
+assert("LOG-11 rules: entry id must be uid_sourceCase and fields allow-listed", rules.includes("function logbookEntryLinked(d)") && rules.includes("entryId == userId + '_' + d.get('sourceCaseId', '')") && rules.includes("function logbookFieldsAllowed(d)"));
+assert("LOG-11 rules: create needs this clinician's marker on the source case", /allow create: if isLoggedIn\(\) && isOwner\(userId\)\s*&& isValidId\(entryId\)\s*&& logbookEntryLinked\(incoming\(\)\)\s*&& get\(\/databases\/\$\(database\)\/documents\/cases\/\$\(incoming\(\)\.sourceCaseId\)\)\.data\s*\.get\('logbookConfirmedBy', \{\}\)\.get\(userId, false\) == true/.test(rules));
+assert("LOG-11 rules: update cannot re-point the source case", rules.includes("incoming().get('sourceCaseId', '') == existing().get('sourceCaseId'"));
+assert("LOG-12 discharge persistence refreshes the Logbook entry", /checkConsentOnCaseSaved\(\);\s*\/\/ A finalized summary[\s\S]{0,200}syncCaseToLogbookDirect\(\{ id: updated\.id \}, editUid\)/.test(appCode));
+assert("LOG-13 trial conversion writes the marker and syncs", /logbookConfirmedBy: \{ \.\.\.\(\(currentTrial as any\)\.logbookConfirmedBy \|\| \{\}\), \[user\.uid\]: true/.test(appCode) && appCode.includes("syncCaseToLogbookDirect({ id: realCaseId }, user.uid, user.email)"));
+assert("LOG-14 earlier records are labelled as not-yet-in-logbook", ul.includes("Not yet in your logbook") && ul.includes("Neither is counted in the statistics"));
+// LOG-15 reconciliation: checklist participation moves to a later procedure note of the same name; separate procedures are not merged
+const prev: any = { "check:endotracheal_intubation": { participation: "Performed", supervision: "Directly supervised" } };
+const rec1 = reconcileParticipation([{ id: "note:n1", name: "Endotracheal intubation", source: "note", date: null }], prev);
+assert("LOG-15 participation survives checklist -> note", rec1["note:n1"]?.participation === "Performed");
+const rec2 = reconcileParticipation([{ id: "note:n1", name: "Endotracheal intubation", source: "note", date: null }, { id: "note:n2", name: "Endotracheal intubation", source: "note", date: null }], prev);
+assert("LOG-15 two separate procedures of one name are not merged", !rec2["note:n1"] && !rec2["note:n2"]);
+assert("LOG-15 UI keeps participation and supervision consistent", ul.includes("const allowedSupervision") && ul.includes("if(!allowedSupervision(part).includes(sup)) sup=\"Not documented\""));
+assert("LOG-17 identifier check: email, MRN, phone, name flagged; clinical learning text passes", !!findIdentifierRisk("mail a@b.com") && !!findIdentifierRisk("UHID 1234") && !!findIdentifierRisk("call 9876543210") && !!findIdentifierRisk("Mr Kumar had") && findIdentifierRisk("Check ECG within 10 minutes of arrival") === null && findIdentifierRisk("Seen on 12/10/2026, BP 90/60") === null);
+assert("LOG-17 notes with identifiers are not saved and are withheld from exports", ul.includes("Not saved: your notes appear to contain") && ul.includes("safeNote(e.learningPoints)") && !ul.includes("They contain no patient names"));
+assert("LOG-18 reconnect clears the retry memory", /const online=\(\)=>\{tried\.current\.clear\(\);refresh\(\);\}/.test(ul));
+assert("Filters collapse behind a button", ul.includes("aria-expanded={showFilters}"));
+assert("Blueprint carries the V2 fields", !!blueprint.entities?.LogbookEntry?.properties?.procedureEvents && !!blueprint.entities?.LogbookEntry?.properties?.schemaVersion);
 
 console.log(`\nResults: ${passed} passed, ${failed} failed.`);
 if (failed > 0) {

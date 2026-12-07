@@ -173,7 +173,20 @@
         "skills": { "type": "array" },
         "learningPoints": { "type": "string" },
         "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "updatedAt": { "type": "string" },
+        "schemaVersion": { "type": "number" },
+        "ageBand": { "type": "string" },
+        "triageLevel": { "type": ["number", "null"] },
+        "provisionalDiagnosis": { "type": ["string", "null"] },
+        "finalDiagnosis": { "type": ["string", "null"] },
+        "documentedDifferentials": { "type": ["string", "null"] },
+        "disposition": { "type": ["string", "null"] },
+        "procedureEvents": { "type": "array" },
+        "procedureParticipation": { "type": "object" },
+        "otherProceduresNeedReview": { "type": "boolean" },
+        "clinicalRole": { "type": "string" },
+        "clinicalSystem": { "type": "string" },
+        "supervisorLabel": { "type": "string" }
       },
       "required": ["entryId", "ownerUid"]
     }

@@ -721,13 +721,39 @@ service cloud.firestore {
 
       // My Log Book — private to the owning doctor (UID-owned portfolio).
       match /logbook/{entryId} {
+        // Only the fields the Logbook actually uses. Free-form extra data cannot be stored here.
+        function logbookFieldsAllowed(d) {
+          return d.keys().hasOnly([
+            'entryId', 'ownerUid', 'sourceCaseId', 'sourceType', 'schemaVersion',
+            'hospitalIdAtTime', 'hospitalNameAtTime', 'roleAtTime', 'dateSeen',
+            'ageGroup', 'ageBand', 'gender', 'triageCategory', 'triageLevel', 'caseCategory',
+            'provisionalDiagnosis', 'finalDiagnosis', 'documentedDifferentials', 'disposition',
+            'procedureEvents', 'procedureParticipation', 'proceduresPerformed', 'otherProceduresNeedReview',
+            'clinicalRole', 'clinicalSystem', 'supervisorLabel', 'skills', 'learningPoints',
+            'createdAt', 'updatedAt'
+          ]);
+        }
+        // The entry is for one source case, under the owner's own id.
+        function logbookEntryLinked(d) {
+          return d.get('ownerUid', '') == userId
+            && d.get('sourceCaseId', '') is string
+            && d.get('sourceCaseId', '') != ''
+            && entryId == userId + '_' + d.get('sourceCaseId', '')
+            && d.get('entryId', entryId) == entryId
+            && logbookFieldsAllowed(d);
+        }
         allow read, delete: if isLoggedIn() && isOwner(userId);
+        // Created only for a case that carries THIS clinician's explicit-save marker.
         allow create: if isLoggedIn() && isOwner(userId)
           && isValidId(entryId)
-          && incoming().get('ownerUid', '') == userId;
+          && logbookEntryLinked(incoming())
+          && get(/databases/$(database)/documents/cases/$(incoming().sourceCaseId)).data
+               .get('logbookConfirmedBy', {}).get(userId, false) == true;
+        // Updates (refresh, personal notes) cannot re-point the entry at another case or owner.
         allow update: if isLoggedIn() && isOwner(userId)
           && isValidId(entryId)
-          && incoming().get('ownerUid', '') == userId;
+          && logbookEntryLinked(incoming())
+          && incoming().get('sourceCaseId', '') == existing().get('sourceCaseId', incoming().get('sourceCaseId', ''));
       }
     }
 
