@@ -11,7 +11,8 @@
  * (analytics, handover, server extraction) keeps reading unchanged:  I -> P1, II/III -> P2, IV/V -> P3.
  * Cases without a `triageLevel` simply keep showing their stored legacy category.
  */
-import { TriageCategory, TriageLevel } from "../types";
+// Type-only import: this file is also loaded by the Node server (via logbookModel), where enums from types.ts cannot be executed.
+import type { TriageCategory, TriageLevel } from "../types.ts";
 
 export type TriageTone = "rose" | "orange" | "yellow" | "emerald" | "sky" | "amber";
 
@@ -36,9 +37,9 @@ export const TRIAGE_LEVEL_LIST: TriageLevelInfo[] = [1, 2, 3, 4, 5].map((l) => T
 
 /** Legacy 3-bucket category for a level (what all pre-existing consumers expect). */
 export function levelToLegacyCategory(level: TriageLevel): TriageCategory {
-  if (level === 1) return TriageCategory.P1;
-  if (level === 2 || level === 3) return TriageCategory.P2;
-  return TriageCategory.P3;
+  if (level === 1) return "P1 (Immediate)" as TriageCategory;
+  if (level === 2 || level === 3) return "P2 (Urgent)" as TriageCategory;
+  return "P3 (Non-Urgent)" as TriageCategory;
 }
 
 function legacyBucket(cat?: string | null): "P1" | "P2" | "P3" | null {

@@ -24,17 +24,16 @@ const appTsx = fs.readFileSync("./src/App.tsx", "utf-8");
 const moreViewTsx = fs.readFileSync("./src/components/MoreView.tsx", "utf-8");
 
 // 1. Mobile Bottom Navigation: Clean 5 Visible Destinations
-test("1. Mobile Bottom Navigation: exactly 5 primary destinations (Dashboard, Cases, Scribe, Handover, More)", () => {
+test("1. Mobile Bottom Navigation: same destinations as desktop plus Scribe", () => {
   assert.ok(appTsx.includes('id: "dashboard", label: "Dashboard"'), "Must include Dashboard");
   assert.ok(appTsx.includes('id: "cases", label: "Cases"'), "Must include Cases");
   assert.ok(appTsx.includes('id: "scribe", label: "Scribe"'), "Must include Scribe");
   assert.ok(appTsx.includes('id: "handover", label: "Handover"'), "Must include Handover");
   assert.ok(appTsx.includes('id: "more", label: "More"'), "Must include More");
   
-  // Verify it uses grid grid-cols-5 with no horizontal overflow
-  assert.ok(appTsx.includes("grid grid-cols-5"), "Mobile nav must use grid-cols-5");
-  assert.ok(appTsx.includes("overflow-hidden"), "Mobile nav must not have scroll overflow");
-  assert.ok(!appTsx.includes("overflow-x-auto scrollbar-none\n        >{\n          {(() => {"), "Mobile nav must not be horizontally scrollable");
+  // 9 Dec 2026: mobile shows the same destinations as desktop (shared primaryNavTabs) and scrolls sideways.
+  assert.ok(appTsx.includes("primaryNavTabs"), "Mobile nav must use the shared tab list");
+  assert.ok(appTsx.includes("overflow-x-auto scrollbar-none px-1 gap-0.5"), "Mobile nav scrolls so every tab is reachable");
 });
 
 // 2. Mobile Touch Targets & Accessibility

@@ -877,7 +877,8 @@ router.get("/audit", async (_req, res) => {
 // The portal sends its team actions (badge, switch on, join requests, HOD approval) through /api/admin,
 // so they work on any address that reaches the admin API (admin.ermate.in forwards /api/admin only).
 // Each one runs the SAME existing /api/team handler, with its own checks; nothing is duplicated.
-const TEAM_ACTIONS = new Set(["verify-team", "activate-waiting-teams", "approve-member", "decline-member", "approve-hod-claim"]);
+// update-role and set-team-admin are the same handlers a Team Admin uses; they already accept a platform admin (Team health fixes, 8 Dec 2026).
+const TEAM_ACTIONS = new Set(["verify-team", "activate-waiting-teams", "approve-member", "decline-member", "approve-hod-claim", "update-role", "set-team-admin"]);
 router.post("/team/:action", (req: any, res, next) => {
   const action = String(req.params.action || "");
   if (!TEAM_ACTIONS.has(action)) return res.status(404).json({ error: "Unknown team action." });
@@ -1041,7 +1042,9 @@ router.get("/team-health", async (_req, res) => {
     for (const [teamId, list] of byTeam) {
       if (!list.some(effectiveAdmin)) {
         const t = teams.get(teamId) || {};
-        teamsWithoutAdmin.push({ teamId, teamName: t.teamName || list[0]?.teamName || "", hospitalName: t.hospitalName || list[0]?.hospitalName || "", activeMembers: list.length });
+        teamsWithoutAdmin.push({ teamId, teamName: t.teamName || list[0]?.teamName || "", hospitalName: t.hospitalName || list[0]?.hospitalName || "", activeMembers: list.length,
+          // Who could be appointed: active members only (the server re-checks).
+          candidates: list.map((m: any) => ({ uid: m.id, name: m.name || users.get(m.id)?.name || "", email: m.email || "", role: m.role || "" })).slice(0, 60) });
       }
     }
 

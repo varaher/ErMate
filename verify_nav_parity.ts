@@ -1,0 +1,10 @@
+import fs from "fs"; import assert from "assert";
+const a = fs.readFileSync("src/App.tsx","utf8");
+let n=0; const t=(m:string,f:()=>void)=>{try{f();console.log("  ✓",m);}catch(e:any){n++;console.log("  ✗ [FAIL]",m,e.message);}};
+t("one shared primaryNavTabs list",()=>assert.ok(a.includes("const primaryNavTabs")));
+t("desktop nav maps primaryNavTabs",()=>assert.ok(a.includes("{primaryNavTabs.map((tab) => {")));
+t("mobile nav derives from primaryNavTabs",()=>{const i=a.indexOf("md:hidden fixed bottom-0");assert.ok(a.slice(i,i+2500).includes("primaryNavTabs.filter"));});
+t("mobile bar scrolls, not clipped",()=>{const i=a.indexOf("md:hidden fixed bottom-0");const s=a.slice(i,i+1500);assert.ok(s.includes("overflow-x-auto")&&!s.includes("overflow-hidden\">"));});
+t("Log Book in every role list",()=>assert.ok((a.match(/id: "logbook", label: "Log Book"/g)||[]).length===4));
+t("Scribe kept on mobile",()=>assert.ok(a.includes('{ id: "scribe", label: "Scribe"')));
+process.exit(n?1:0);

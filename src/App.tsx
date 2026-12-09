@@ -7131,6 +7131,60 @@ setTeamRosterSyncMessage(null);
   const workAreaRoutedRef = useRef<string | null>(null);
   const isIcuUser = profile?.workArea === "ICU";
   const isOpdUser = profile?.workArea === "OPD";
+  // ONE list of primary destinations for desktop and mobile (9 Dec 2026): both show the same tabs in the same order.
+  const primaryNavTabs: Array<{ id: string; label: string; icon: any }> = (() => {
+    const isAdminUser = profile?.email?.toLowerCase().trim() === "varahgrp@gmail.com" || auth.currentUser?.email?.toLowerCase().trim() === "varahgrp@gmail.com";
+    const roleTabs = (() => {
+      switch (userNormalizedRole) {
+        case "resident":
+          return [
+            { id: "dashboard", label: "Dashboard", icon: Activity },
+            { id: "handover", label: "Handover", icon: Users },
+            { id: "logbook", label: "Log Book", icon: Award },
+            { id: "learn", label: "Learn", icon: BookOpen },
+            { id: "tools", label: "Tools", icon: Wrench },
+            { id: "more", label: "More", icon: MoreHorizontal },
+          ];
+        case "consultant":
+          return [
+            { id: "dashboard", label: "Dashboard", icon: Activity },
+            { id: "cases", label: "Cases", icon: ClipboardList },
+            { id: "handover", label: "Handover", icon: Users },
+            { id: "logbook", label: "Log Book", icon: Award },
+            { id: "learn", label: "Learn", icon: BookOpen },
+            { id: "tools", label: "Tools", icon: Wrench },
+            { id: "more", label: "More", icon: MoreHorizontal },
+          ];
+        case "hod":
+          return [
+            { id: "dashboard", label: "Dashboard", icon: Activity },
+            { id: "cases", label: "Cases", icon: ClipboardList },
+            { id: "handover", label: "Handover", icon: Users },
+            { id: "team", label: "Team", icon: Building2 },
+            { id: "analytics", label: "Analytics", icon: TrendingUp },
+            { id: "logbook", label: "Log Book", icon: Award },
+            { id: "learn", label: "Learn", icon: BookOpen },
+            { id: "more", label: "More", icon: MoreHorizontal },
+          ];
+        case "independent":
+        default:
+          return [
+            { id: "dashboard", label: "Dashboard", icon: Activity },
+            { id: "cases", label: "My Cases", icon: ClipboardList },
+            { id: "logbook", label: "Log Book", icon: Award },
+            { id: "learn", label: "Learn", icon: BookOpen },
+            { id: "tools", label: "Tools", icon: Wrench },
+            { id: "more", label: "More", icon: MoreHorizontal },
+          ];
+      }
+    })();
+    const base = isIcuUser
+      ? [{ id: "icu", label: "ICU", icon: HeartPulse }, ...roleTabs]
+      : isOpdUser
+      ? [{ id: "opd", label: "OPD", icon: Stethoscope }, ...roleTabs]
+      : roleTabs;
+    return isAdminUser ? [...base, { id: "admin", label: "Admin Panel", icon: ShieldCheck }] : base;
+  })();
   useEffect(() => {
     if (!isLoggedIn) {
       workAreaRoutedRef.current = null;
@@ -7549,65 +7603,7 @@ setTeamRosterSyncMessage(null);
       {/* Primary Tab Navigation bar (Desktop & Tablet) */}
       <nav className="hidden md:block bg-white dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 py-1.5 px-4 overflow-x-auto scrollbar-none no-print">
         <div className="max-w-7xl mx-auto flex items-center gap-1.5">
-          {(() => {
-            const isAdminUser = profile?.email?.toLowerCase().trim() === "varahgrp@gmail.com" || auth.currentUser?.email?.toLowerCase().trim() === "varahgrp@gmail.com";
-            
-            // Dynamic role-based navigation tabs with concise labels & ErMate design tokens
-            const getRoleNavTabs = () => {
-              switch (userNormalizedRole) {
-                case "resident":
-                  return [
-                    { id: "dashboard", label: "Dashboard", icon: Activity },
-                    { id: "handover", label: "Handover", icon: Users },
-                    { id: "logbook", label: "Log Book", icon: Award },
-                    { id: "learn", label: "Learn", icon: BookOpen },
-                    { id: "tools", label: "Tools", icon: Wrench },
-                    { id: "more", label: "More", icon: MoreHorizontal },
-                  ];
-                case "consultant":
-                  return [
-                    { id: "dashboard", label: "Dashboard", icon: Activity },
-                    { id: "cases", label: "Cases", icon: ClipboardList },
-                    { id: "handover", label: "Handover", icon: Users },
-                    { id: "logbook", label: "Log Book", icon: Award },
-                    { id: "learn", label: "Learn", icon: BookOpen },
-                    { id: "tools", label: "Tools", icon: Wrench },
-                    { id: "more", label: "More", icon: MoreHorizontal },
-                  ];
-                case "hod":
-                  return [
-                    { id: "dashboard", label: "Dashboard", icon: Activity },
-                    { id: "cases", label: "Cases", icon: ClipboardList },
-                    { id: "handover", label: "Handover", icon: Users },
-                    { id: "team", label: "Team", icon: Building2 },
-                    { id: "analytics", label: "Analytics", icon: TrendingUp },
-                    { id: "logbook", label: "Log Book", icon: Award },
-                    { id: "learn", label: "Learn", icon: BookOpen },
-                    { id: "more", label: "More", icon: MoreHorizontal },
-                  ];
-                case "independent":
-                default:
-                  return [
-                    { id: "dashboard", label: "Dashboard", icon: Activity },
-                    { id: "cases", label: "My Cases", icon: ClipboardList },
-                    { id: "logbook", label: "Log Book", icon: Award },
-                    { id: "learn", label: "Learn", icon: BookOpen },
-                    { id: "tools", label: "Tools", icon: Wrench },
-                    { id: "more", label: "More", icon: MoreHorizontal },
-                  ];
-              }
-            };
-
-                      const roleTabs = getRoleNavTabs();
-            const baseTabs = isIcuUser
-              ? [{ id: "icu", label: "ICU", icon: HeartPulse }, ...roleTabs]
-              : isOpdUser
-              ? [{ id: "opd", label: "OPD", icon: Stethoscope }, ...roleTabs]
-              : roleTabs;
-            return isAdminUser
-              ? [...baseTabs, { id: "admin", label: "Admin Panel", icon: ShieldCheck }]
-              : baseTabs;
-          })().map((tab) => {
+          {primaryNavTabs.map((tab) => {
             const Icon = tab.icon;
             const isAnyModalActive = Boolean(selectedCaseId || viewCaseSheetPrintId || activeFormMode || showDischargeSummaryId || showPediatricCalculator || showPocketMirror || showQuickDischarge);
             const active = !isAnyModalActive && (
@@ -7635,18 +7631,16 @@ setTeamRosterSyncMessage(null);
 
       {/* Mobile-Optimized Bottom Navigation Bar (5 Primary Clinical Destinations) */}
       <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800/80 pb-safe z-40 no-print shadow-lg">
-        <div className="grid grid-cols-5 items-stretch h-16 max-w-md mx-auto px-1 w-full overflow-hidden">
-                   {[
-            isIcuUser
-              ? { id: "icu", label: "ICU", icon: HeartPulse }
-              : isOpdUser
-              ? { id: "opd", label: "OPD", icon: Stethoscope }
-              : { id: "dashboard", label: "Dashboard", icon: Activity },
-            { id: "cases", label: "Cases", icon: ClipboardList },
-            { id: "scribe", label: "Scribe", icon: Sparkles },
-            { id: "handover", label: "Handover", icon: Users },
-            { id: "more", label: "More", icon: MoreHorizontal },
-          ].map((tab) => {
+        <div className="flex items-stretch h-16 w-full overflow-x-auto scrollbar-none px-1 gap-0.5">
+          {(() => {
+            // Same destinations as desktop (primaryNavTabs), plus Scribe right after the first tabs.
+            const list = primaryNavTabs.filter((x) => x.id !== "admin");
+            const adminTab = primaryNavTabs.filter((x) => x.id === "admin");
+            const scribe = { id: "scribe", label: "Scribe", icon: Sparkles };
+            const at = Math.min(list.findIndex((x) => x.id === "handover"), list.length);
+            const withScribe = at >= 0 ? [...list.slice(0, at), scribe, ...list.slice(at)] : [scribe, ...list];
+            return [...withScribe, ...adminTab];
+          })().map((tab) => {
             const Icon = tab.icon;
             const isAnyModalActive = Boolean(selectedCaseId || viewCaseSheetPrintId || activeFormMode || showDischargeSummaryId || showPediatricCalculator || showPocketMirror || showQuickDischarge);
             const isScribeActive = showVoiceScribeChat;
@@ -7654,15 +7648,12 @@ setTeamRosterSyncMessage(null);
               if (isAnyModalActive) return false;
               if (tab.id === "scribe") return isScribeActive;
               if (isScribeActive) return false;
-                            if (tab.id === "dashboard") return activeTab === "dashboard";
-              if (tab.id === "icu") return activeTab === "icu";
-              if (tab.id === "opd") return activeTab === "opd";
-              if (tab.id === "cases") return activeTab === "cases";
-              if (tab.id === "handover") return activeTab === "handover";
+                            if (tab.id === "tools") return ["tools", "emdrugs"].includes(activeTab);
               if (tab.id === "more") {
-                return activeTab === "more" || ["profile", "directory", "mlc", "team", "analytics", "logbook", "learn", "tools", "emdrugs", "admin"].includes(activeTab);
+                const listed = primaryNavTabs.map((x) => x.id);
+                return activeTab === "more" || ["profile", "directory", "mlc", "team", "analytics", "logbook", "learn", "tools", "emdrugs", "admin"].some((id) => id === activeTab && !listed.includes(id) );
               }
-              return false;
+              return activeTab === tab.id;
             })();
 
             return (
@@ -7682,7 +7673,7 @@ setTeamRosterSyncMessage(null);
                     navigateToTab(tab.id);
                   }
                 }}
-                className={`flex flex-col items-center justify-center min-w-[48px] min-h-[48px] py-1 px-0.5 rounded-xl transition-all relative select-none cursor-pointer active:scale-95 ${
+                className={`flex flex-col items-center justify-center shrink-0 w-[20%] min-w-[48px] min-h-[48px] py-1 px-0.5 rounded-xl transition-all relative select-none cursor-pointer active:scale-95 ${
                   active 
                     ? "text-indigo-600 dark:text-indigo-400 font-bold" 
                     : "text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200 font-medium"

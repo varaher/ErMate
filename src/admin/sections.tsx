@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  api, inr, count, day, dateTime, ago, place, featureLabel, providerLabel, PROVIDER_COLORS, go, downloadCsv,
+  adminAuthClient, api, inr, count, day, dateTime, ago, place, featureLabel, providerLabel, PROVIDER_COLORS, go, downloadCsv,
 } from "./api";
 
 // ───────────────────────── shared pieces ─────────────────────────
@@ -1127,8 +1127,47 @@ export function AuditPage() {
 
 // ───────────────────────── Team health (read-only, Step 6 Team fix, 2 Dec 2026) ─────────────────────────
 
+// Appoint a Team Admin for a team that has none: pick an active member, confirm, done. Uses the same server rules as the Team page.
+function AppointAdmin({ team, onDone }: { team: any; onDone: (m: string, ok: boolean) => void }) {
+  const [uid, setUid] = useState("");
+  const [busy, setBusy] = useState(false);
+  const people: any[] = team.candidates || [];
+  if (!people.length) return <span style={{ color: "var(--adm-muted)", fontSize: 12 }}>No active members</span>;
+  const run = async () => {
+    const p = people.find(x => x.uid === uid);
+    if (!p || busy) return;
+    if (!window.confirm(`Make ${p.name || p.email} the Team Admin of ${team.teamName || team.teamId}? They can then approve members and manage the team.`)) return;
+    setBusy(true);
+    try { await api("/team/set-team-admin", { body: { memberId: uid, isTeamAdmin: true } }); onDone(`${p.name || p.email} is now Team Admin of ${team.teamName || team.teamId}.`, true); }
+    catch (e: any) { onDone(e?.message || "Could not appoint the admin.", false); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+      <select className="adm-input" aria-label={`Admin for ${team.teamName || team.teamId}`} value={uid} onChange={e => setUid(e.target.value)}>
+        <option value="">Choose member…</option>
+        {people.map(p => <option key={p.uid} value={p.uid}>{(p.name || p.email || p.uid) + (p.role ? ` · ${p.role}` : "")}</option>)}
+      </select>
+      <button className="adm-btn" disabled={!uid || busy} onClick={run}>{busy ? "Saving…" : "Make Team Admin"}</button>
+    </div>
+  );
+}
+
 export function TeamHealthPage() {
   const { data, error, loading, reload } = useLoad<any>("/team-health");
+  const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
+  const [busyUid, setBusyUid] = useState("");
+  const done = (text: string, ok: boolean) => { setMsg({ text, ok }); if (ok) reload(); };
+  const myUid = adminAuthClient.currentUser?.uid || "";
+  // HOD means Team Admin, so this is confirmed first. The server refuses your own role and the last admin's removal.
+  const makeHod = async (r: any) => {
+    if (busyUid) return;
+    if (!window.confirm(`Set ${r.name || r.email} as HOD in ${r.teamName || r.teamId}? HOD also makes them a Team Admin. Only do this after you have checked they really are the HOD.`)) return;
+    setBusyUid(r.uid);
+    try { await api("/team/update-role", { body: { memberId: r.uid, role: "hod" } }); done(`${r.name || r.email} is now HOD of ${r.teamName || r.teamId}.`, true); }
+    catch (e: any) { done(e?.message || "Could not change the designation.", false); }
+    finally { setBusyUid(""); }
+  };
   const c = data?.counts || {};
   const list = (title: string, sub: string, rows: any[], cols: [string, (r: any) => React.ReactNode][]) => (
     <Card title={`${title} (${rows.length})`} style={{ marginBottom: 14 }}>
@@ -1149,13 +1188,17 @@ export function TeamHealthPage() {
   ];
   return (
     <>
-      <Header title="Team health" sub="Read-only check. Nothing here changes data — fix each row from the Team page." right={<button className="adm-btn adm-btn-ghost" onClick={reload}>Refresh</button>} />
+      <Header title="Team health" sub="Check team data. HOD and no-admin rows can be fixed here; payments and duplicate teams stay your decision." right={<button className="adm-btn adm-btn-ghost" onClick={reload}>Refresh</button>} />
       <State loading={loading && !data} error={error} onRetry={reload} />
       {data && (
         <>
-          {list("HOD shown as another role", "Profile says HOD, team says otherwise. Change designation to HOD after checking.", data.hodDowngraded, person)}
+          {msg && <div role="status" className="adm-card" style={{ padding: "10px 14px", marginBottom: 12, borderLeft: `4px solid ${msg.ok ? "var(--adm-green, #16a34a)" : "var(--adm-red, #dc2626)"}`, fontSize: 13 }}>{msg.text}</div>}
+          {list("HOD shown as another role", "Profile says HOD, team says otherwise. Check, then set the designation to HOD.", data.hodDowngraded,
+            [...person, ["Fix", r => r.uid === myUid
+              ? <span style={{ color: "var(--adm-muted)", fontSize: 12 }}>Your own role: have another admin change it</span>
+              : <button className="adm-btn" disabled={busyUid === r.uid} onClick={() => makeHod(r)}>{busyUid === r.uid ? "Saving…" : "Set as HOD"}</button>]])}
           {list("Teams with no admin", "Active team with no effective Team Admin. Appoint one.", data.teamsWithoutAdmin,
-            [["Team", r => r.teamName || r.teamId], ["Hospital", r => r.hospitalName], ["Active members", r => r.activeMembers]])}
+            [["Team", r => r.teamName || r.teamId], ["Hospital", r => r.hospitalName], ["Active members", r => r.activeMembers], ["Fix", r => <AppointAdmin team={r} onDone={done} />]])}
           {list("Same hospital, more than one team", "Do not merge automatically. Decide which team stays.", data.duplicateHospitalTeams,
             [["Teams", g => g.map((t: any) => `${t.teamName} (${t.activeMembers})`).join(" · ")], ["Hospital", g => g[0]?.hospitalName], ["District", g => g[0]?.district || "—"]])}
           {list("Admin flags disagree", "Old and new admin fields say different things.", data.adminFlagConflicts,

@@ -1,7 +1,7 @@
 /** Universal ER portfolio mapping. Pure, deterministic; never calls AI. */
-import type { LogbookEntry, LogbookProcedureEvent } from "../types";
-import { getAgeStage } from "./ageLabel";
-import { getTriageDisplay } from "./triageScale";
+import type { LogbookEntry, LogbookProcedureEvent } from "../types.ts";
+import { getAgeStage } from "./ageLabel.ts";
+import { getTriageDisplay } from "./triageScale.ts";
 
 export const LOGBOOK_SCHEMA = 2;
 const procedureNames: Record<string, string> = {
