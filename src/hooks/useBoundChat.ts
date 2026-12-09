@@ -1,4 +1,5 @@
 // FILE: src/hooks/useBoundChat.ts   (copy everything below this line — new file or replace whole file)
+import { sanitizeChatUpdate } from "../utils/chatUpdateGuard";
 import { useState, useEffect } from 'react';
 import {
   doc,
@@ -324,8 +325,15 @@ export function useBoundChat(context: ChatContext, initialModeOverride?: 'discus
   };
 
   const applyUpdate = async (overrideUpdate?: Record<string, any>) => {
-        const updatePayload = overrideUpdate || pendingUpdates;
-    if (!updatePayload || !context.id) return;
+        const rawPayload = overrideUpdate || pendingUpdates;
+    if (!rawPayload || !context.id) return;
+    // Only allow-listed fields of the right type are ever written (the model may suggest anything).
+    const updatePayload = sanitizeChatUpdate(String(context.type), rawPayload);
+    if (!updatePayload) {
+      setPendingUpdates(null);
+      setBannerNotice('That suggestion changes a field the chat is not allowed to edit, so nothing was written.');
+      return;
+    }
     // ICU notes change only through the doctor's own dictation — never from chat
     if (context.type === 'icu') { setPendingUpdates(null); return; }
     if (context.type === 'opd') { setPendingUpdates(null); return; } // OPD notes change only through the doctor's own dictation

@@ -77,6 +77,7 @@ import { deidentifyText } from "./server/deidentify.ts";
 import { stripDayMarkersDeep } from "./server/dayMarkers.ts";
 import { isIcuPayload, buildIcuRoundsPrompt, ICU_ROUNDS_SYSTEM, buildIcuDiscussSystem } from "./server/icuDiscussPrompt.ts";
 import { isOpdPayload, buildOpdDiscussSystem } from "./server/opdDiscussPrompt.ts";
+import { extractUpdateTag, sanitizeChatUpdate } from "./src/utils/chatUpdateGuard.ts";
 import { toSafeHandoverAiInput, getOriginalHandoverIdentity } from "./server/handoverAiInput.ts";
 import { GEMINI_PRO_MODEL } from "./server/handover.ts"; // one Gemini Pro name (gemini-2.5-pro was shut down 16 Oct 2026)
 import { convertAndChunkAudioToWav } from "./server/audioConvert.ts";
@@ -1488,7 +1489,7 @@ app.post("/api/rounds-debrief", requireAuth, meterCredits("rounds_debrief", () =
           reply: content,
           usedLenses: d.usedLenses || [],
           provider: icuResult.provider,
-          model: icuResult.provider === "openai" ? "gpt-4o" : "claude-3-5-sonnet",
+          model: "claude-sonnet-4-6",
         });
       }
       return res.json({ success: false, error: icuUnavailable, reply: icuUnavailable, response: icuUnavailable });
@@ -1499,7 +1500,6 @@ app.post("/api/rounds-debrief", requireAuth, meterCredits("rounds_debrief", () =
   }
 
   // DPDP Act 2023 Server-side De-identification (Rule 4)
-  const safeName = deidentifyText(caseData.patient?.name || "Anonymous Patient").deidentified;
   const age = caseData.patient?.age || "N/A";
   const gender = caseData.patient?.gender || "N/A";
   const safeComplaint = deidentifyText(caseData.patient?.presentingComplaint || "Acute presentation").deidentified;
@@ -1628,7 +1628,7 @@ Treat these details as tentative clinical context from the current encounter. Yo
   const prompt = `
     You are a world-class Emergency Medicine Clinical Educator leading Clinical Rounds for an attending physician or medical resident (Claude Sonnet).
     We are analyzing this active ER patient case:
-    - Name: ${safeName} (${age}y, ${gender})
+    - Patient: ${age}y, ${gender} (bed-only record, no name)
     - Chief Complaint: ${safeComplaint}
     - Triage Category: ${triageCategory} | Arrival Mode: ${arrivalMode} | Case Type: ${caseType}
     - Presentation Vitals: HR ${hr} bpm, BP ${bp} mmHg, RR ${rr} cpm, SpO2 ${spo2}%, Temp ${temp}, GRBS ${grbs} mg/dL, GCS ${gcs}
@@ -1717,7 +1717,7 @@ ${pendingPromptSection}
         reply: content,
         usedLenses: dataPayload.usedLenses || [],
         provider: failoverResult.provider,
-        model: failoverResult.provider === "openai" ? "gpt-4o" : "claude-3-5-sonnet"
+        model: "claude-sonnet-4-6"
       });
     }
 
@@ -2378,7 +2378,6 @@ app.post("/api/case-discussion", requireAuth, meterCredits("case_discussion", ()
 
       contextSummaryText = `
 === HANDOVER PATIENT RECORD ===
-Patient Name: ${deidentifyText(pl.name || rawData.name || "Bed Patient").deidentified}
 Age / Sex: ${pl.ageSex || "N/A"}
 Bed Number: ${pl.bed || "Unassigned"}
 In ER Since: ${pl.inERSince || "N/A"}
@@ -2417,7 +2416,6 @@ ${deidentifyText(rawData.alertRow || "No active alerts").deidentified}
 
       contextSummaryText = `
 === DISCHARGE SUMMARY RECORD ===
-Patient Name: ${deidentifyText(pi.name || rawData.patientName || "Patient").deidentified}
 Age / Sex: ${pi.ageSex || pi.age || "N/A"}
 Date of Admission: ${pi.dateAdmission || "N/A"}
 Date of Discharge: ${pi.dateDischarge || "N/A"}
@@ -2444,7 +2442,6 @@ ${deidentifyText(rawData.followUpAdvice || "Not documented").deidentified}
 
       contextSummaryText = `
 === CONFIDENTIAL M&M MORTALITY REVIEW RECORD ===
-Patient Name: ${deidentifyText(pi.name || rawData.patientName || "Deceased Patient").deidentified}
 Age / Sex: ${pi.ageSex || "N/A"}
 Date & Time of Admission: ${pi.dateAdmission || "N/A"}
 Date & Time of Death: ${pi.dateDeath || "N/A"}
@@ -2584,7 +2581,6 @@ RULES FOR PENDING DICTATION:
 
       contextSummaryText = `
 === PATIENT CLINICAL CASE RECORD ===
-Patient Name: ${deidentifyText(pat.name || "Unidentified").deidentified}
 Bed Number: ${bedNumber} | Display Case ID: ${displayCaseId}
 Age / Sex: ${pat.age ? `${pat.age} years` : "Age not documented"} | ${pat.gender || "Sex not documented"}
 Chief Complaint: ${pat.presentingComplaint ? deidentifyText(pat.presentingComplaint).deidentified : "Not documented"}
@@ -2743,19 +2739,10 @@ YOUR CRITICAL GUIDELINES:
     );
 
     if (failoverResult.success && failoverResult.response && failoverResult.response.trim().length > 5) {
-      let cleanResponse = failoverResult.response;
-      let suggestedUpdate = null;
-
-      // Detect [UPDATE: {...}] tag
-      const match = cleanResponse.match(/\[UPDATE:\s*(\{[^\]]+\})\]/s);
-      if (match) {
-        try {
-          suggestedUpdate = JSON.parse(match[1]);
-          cleanResponse = cleanResponse.replace(/\[UPDATE:\s*\{[^\]]+\}\]/s, "").trim();
-        } catch (e) {
-                console.warn("[CaseDiscussion] Failed to parse [UPDATE] tag JSON:", e);
-        }
-      }
+      // Detect [UPDATE: {...}] tag (brace-matched, so arrays work). Only allow-listed fields of the right type survive.
+      const extracted = extractUpdateTag(failoverResult.response);
+      const cleanResponse = extracted.clean;
+      let suggestedUpdate: Record<string, any> | null = sanitizeChatUpdate(effectiveContextType, extracted.update);
       // ICU notes change only through the doctor's own dictation — never a one-tap AI update
       if (effectiveContextType === "icu" || effectiveContextType === "opd") suggestedUpdate = null;
 
@@ -2765,7 +2752,7 @@ YOUR CRITICAL GUIDELINES:
         reply: cleanResponse,
         suggestedUpdate: suggestedUpdate,
         provider: failoverResult.provider,
-        model: failoverResult.provider === "openai" ? "gpt-4o" : "claude-sonnet-4-6"
+        model: "claude-sonnet-4-6"
       });
     }
 

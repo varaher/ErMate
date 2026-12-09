@@ -22,6 +22,14 @@ export interface DeidentifyResult {
 }
 
 const PHI_PATTERNS = [
+  // 0. E-mail addresses (added 9 Dec 2026: none were being masked before they reached the model)
+  {
+    type: 'ids' as const,
+    pattern: /[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g,
+    replacement: '[EMAIL]',
+    label: 'Email Address'
+  },
+
   // 1. Phone numbers (Indian formats)
   {
     type: 'phones' as const,
