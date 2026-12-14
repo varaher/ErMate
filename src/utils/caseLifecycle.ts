@@ -148,6 +148,7 @@ export function isCaseHandoverEligible(c: ClinicalCase, now = new Date()): boole
 export function handoverLeftOutReason(c: ClinicalCase, now = new Date()): { label: string; mayStillBeHere: boolean } | null {
   if (!c || !c.id) return null;
   if (isCaseHandoverEligible(c, now)) return null;
+  if (isBoardingForHandover(c)) return null; // included by default
   if (c.archivedAt || (c as any).isArchived) return null; // archived on purpose
   const status = String(c.status || "");
   if (status === "Discharged") return { label: "Marked discharged", mayStillBeHere: false };
@@ -164,6 +165,30 @@ export function handoverLeftOutReason(c: ClinicalCase, now = new Date()): { labe
 }
 
 /** Touched (created or edited) within the last `hours` — keeps the "left out" list short and relevant. */
+/**
+ * Admission/referral DECIDED but the patient has not left the ER yet (status is still Active/Triage, not archived).
+ * Handover-local rule (the shared lifecycle engine is untouched): such a patient stays on the handover by default,
+ * with a "left the ER? remove" button, until their status changes. Discharge / LAMA / absconded / death are NOT boarding.
+ */
+export function isBoardingForHandover(c: ClinicalCase): boolean {
+  if (!c || !c.id || c.archivedAt || (c as any).isArchived) return false;
+  const disp = c.dispositionDetails?.dispositionType;
+  if (disp !== "Admit" && disp !== "Refer") return false;
+  const status = String(c.status || "");
+  return status === "Active" || status === "Triage";
+}
+
+/** Final handover list rule: eligible, or boarding, or added by hand — minus anything the doctor removed or that has since left. */
+export function isOnHandoverList(c: ClinicalCase, forcedIds: string[], removedIds: string[], now = new Date()): boolean {
+  if (!c || !c.id) return false;
+  if (removedIds.includes(c.id)) return false;
+  if (isCaseHandoverEligible(c, now) || isBoardingForHandover(c)) return true;
+  if (!forcedIds.includes(c.id)) return false;
+  // A patient added by hand who has since left (discharged, LAMA, death, archived) drops off again.
+  const why = handoverLeftOutReason(c, now);
+  return !why || why.mayStillBeHere;
+}
+
 export function isRecentForHandoverReview(c: ClinicalCase, now = new Date(), hours = 36): boolean {
   const last = getCaseLastActivityTimestamp(c);
   if (!last) return true; // no timestamp: better shown than lost

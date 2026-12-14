@@ -3,7 +3,7 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
-import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows } from "../utils/handoverModel";
+import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone } from "../utils/handoverModel";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
@@ -20,7 +20,7 @@ import { triggerPrintWithTip } from "../utils/printWithTip";
 import { printHandoverBooklet, readRotateBack, saveRotateBack } from "../utils/handoverBooklet";
 import { ClinicalCase, UserProfile, HandoverRecord, QuickPastePatient, InvestigationItem, HandoverPatient, DirectDischargeSummaryItem, TreatmentItem } from "../types";
 import { HandoverCard } from "./HandoverCard";
-import { isCaseHandoverEligible, handoverLeftOutReason, isRecentForHandoverReview } from "../utils/caseLifecycle";
+import { isCaseHandoverEligible, handoverLeftOutReason, isRecentForHandoverReview, isBoardingForHandover, isOnHandoverList } from "../utils/caseLifecycle";
 import { BoundChatModal } from "./BoundChatModal";
 import { ChatContext } from "../hooks/useBoundChat";
 import { db, auth } from "../firebase";
@@ -490,13 +490,17 @@ function HandoverViewInner({
   // Re-derived whenever `cases` changes; Registry selection and every handover output use this list.
   // Patients the doctor added back by hand (e.g. admission decided but still in the ER).
   const [forcedHandoverIds, setForcedHandoverIds] = useState<string[]>([]);
-  const handoverCases = useMemo(() => cases.filter((c) => isCaseHandoverEligible(c) || forcedHandoverIds.includes(c.id)), [cases, forcedHandoverIds]);
+  // Patients the doctor removed from the sheet (e.g. admitted patient who has now left the ER).
+  const [removedHandoverIds, setRemovedHandoverIds] = useState<string[]>([]);
+  const handoverCases = useMemo(() => cases.filter((c) => isOnHandoverList(c, forcedHandoverIds, removedHandoverIds)), [cases, forcedHandoverIds, removedHandoverIds]);
+  // Admission / referral decided, still in the ER: on the sheet by default, with a Remove button.
+  const boardingCases = useMemo(() => handoverCases.filter((c) => isBoardingForHandover(c) && !isCaseHandoverEligible(c)), [handoverCases]);
   // Recent patients that are NOT on the list, with the reason — nobody disappears silently.
   const leftOutCases = useMemo(
     () => cases
-      .map((c) => ({ c, why: forcedHandoverIds.includes(c.id) ? null : handoverLeftOutReason(c) }))
+      .map((c) => ({ c, why: forcedHandoverIds.includes(c.id) && !removedHandoverIds.includes(c.id) ? null : handoverLeftOutReason(c) }))
       .filter((x) => x.why && x.why.mayStillBeHere && isRecentForHandoverReview(x.c)),
-    [cases, forcedHandoverIds]
+    [cases, forcedHandoverIds, removedHandoverIds]
   );
 
   // State for Registry Cases selection (by default select all active cases)
@@ -1596,9 +1600,15 @@ function extractLatestVitalsWithTime(
       formattedAssessment = assessmentStr ? `${assessmentStr}\n\n${fullInvText}`.trim() : fullInvText;
     }
 
-    // HOV-05: results are shown once, under investigations — never repeated as "management done".
-    void completedLabNames;
-    const planDoneLabsText = "";
+    // Results (values) are shown once, under investigations. Done lists only the NAMES of investigations that have a
+    // documented result, so a completed ECG / VBG / Echo is visible in Done without repeating the values (15 Dec 2026).
+    const doneInvNames: string[] = [];
+    completedLabNames.forEach((entry) => {
+      const m = entry.replace(/^\s*\[[^\]]*\]\s*/, "").match(/^\W*([A-Za-z][A-Za-z0-9 \/]{1,30}?)\s*(?:[:=\-–(]|\d|shows?\b|showed\b|reported\b)/);
+      const n = (m ? m[1] : "").trim();
+      if (n && !doneInvNames.some((x) => x.toLowerCase() === n.toLowerCase())) doneInvNames.push(n);
+    });
+    const planDoneLabsText = doneInvNames.length ? `✓ Investigations with result: ${doneInvNames.join(", ")}` : "";
 
     return { formattedAssessment, alertsList, planDoneLabsText, pendingLabsList, fullInvText };
   }
@@ -1640,6 +1650,13 @@ function extractLatestVitalsWithTime(
         if (!hasVal && (st === "performed" || st === "resulted" || st === "reviewed") && inv.testName) doneParts.push(`✓ ${inv.testName} — ${st === "performed" ? "performed, result not documented" : st === "reviewed" ? "result reviewed, value not documented" : "resulted, value not documented"}`);
       });
       casePlan.done.forEach(x => doneParts.push(`✓ ${x}`));
+      // Names from the structured case that the text scan did not already list.
+      {
+        const listedNames = (planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ")).map(x => x.toLowerCase());
+        const extra = casePlan.doneInvestigationNames.filter(n => !listedNames.some(l => l && (l.includes(n.toLowerCase()) || n.toLowerCase().includes(l))));
+        if (extra.length > 0 && !planDoneLabsText) doneParts.push(`✓ Investigations with result: ${extra.join(", ")}`);
+        else if (extra.length > 0) { const i = doneParts.indexOf(planDoneLabsText); if (i >= 0) doneParts[i] = `${planDoneLabsText}, ${extra.join(", ")}`; }
+      }
       const planDoneText = doneParts.length > 0 ? doneParts.join("\n") : "";
 
       const pendingParts: string[] = [];
@@ -1648,6 +1665,7 @@ function extractLatestVitalsWithTime(
       }
       casePlan.toBeDone.forEach(x => { if (!pendingParts.some(p => p.toLowerCase().includes(x.toLowerCase().slice(0, 24)))) pendingParts.push(`□ ${x}`); });
       if (unconfirmed.length > 0) pendingParts.push(`□ Ordered — given not documented: ${unconfirmed.join(", ")}`);
+      if (casePlan.listedUnknown.length > 0) pendingParts.push(`• Listed — status not documented: ${casePlan.listedUnknown.join("; ")}`);
       if (c.dispositionDetails?.observationNotes && c.dispositionDetails.observationNotes.trim().length > 0) {
         pendingParts.push(`□ ${c.dispositionDetails.observationNotes.trim()}`);
       }
@@ -1861,17 +1879,10 @@ function extractLatestVitalsWithTime(
 
       let bystanderQP = card?.bystander && !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\blmp\b/i.test(card.bystander) ? card.bystander : "";
       if (!bystanderQP) bystanderQP = extractBystanderUpdate(`${qp.rawNotes || ''}\n${qp.structuredSBAR?.recommendation || ''}`) || "";
-      const doneItems: string[] = [];
-      const oshRx: string[] = Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [];
-      if (oshRx.length) doneItems.push(`OSH (before arrival): ${oshRx.join("; ")}`);
-      const orderedNotGiven: string[] = [];
-      if (card?.done && card.done.length > 0) {
-        // 14 Dec 2026 (HOV-07): "Ordered: …" means ordered, NOT given — it goes to To Be Done, never under Done.
-        card.done.forEach(d => { if (/^\s*Ordered:/i.test(String(d))) orderedNotGiven.push(String(d).replace(/^\s*Ordered:\s*/i, "")); else doneItems.push(`✓ ${d}`); });
-      } else {
-        // Vitals are shown in LATEST VITALS — they are not a completed task.
-        if (planDoneLabsText) doneItems.push(planDoneLabsText);
-      }
+      const qpNames = planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ").filter(Boolean);
+      const qpDone = buildQuickPasteDone({ osh: Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [], cardDone: card?.done || [], investigationNames: qpNames });
+      const doneItems: string[] = qpDone.done;
+      const orderedNotGiven: string[] = qpDone.orderedNotGiven;
 
       let toBeDoneText = "";
       const realToDo = (card?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
@@ -1948,7 +1959,10 @@ function extractLatestVitalsWithTime(
       if (json.success && json.rows && Array.isArray(json.rows) && json.rows.length > 0) {
         setEditableRows(prevRows => {
           // HOV-10: exact patient id only — never by bed number; identity never from AI; empty AI fields ignored.
-          const { rows: newRows, ignored } = applyRefinedRows(prevRows, json.rows);
+          // 15 Dec 2026: AI additions are accepted only when traceable to the patient's own record (orders excluded).
+          const evidence: Record<string, string> = {};
+          items.forEach((it: any) => { if (it?.id) evidence[String(it.id).trim()] = `${buildEvidenceText(it)} ${buildEvidenceText(prevRows.find((r: any) => String(r.id).trim() === String(it.id).trim()) ? { ...(prevRows.find((r: any) => String(r.id).trim() === String(it.id).trim()) as any), planToBeDone: undefined } : {})}`; });
+          const { rows: newRows, ignored } = applyRefinedRows(prevRows, json.rows, evidence);
           if (ignored) console.warn(`[Handover] ${ignored} AI row(s) ignored: missing, unknown or duplicated patient id.`);
 
           const sorted = sortRowsByBedNumber(newRows);
@@ -4051,6 +4065,24 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                 </div>
               )}
 
+              {boardingCases.length > 0 && (
+                <div className="mt-4 rounded-xl border border-sky-300 bg-sky-50 dark:bg-sky-950/30 dark:border-sky-800 p-3 space-y-2" data-testid="handover-boarding">
+                  <p className="text-xs font-bold text-sky-900 dark:text-sky-200">
+                    Awaiting admission / transfer ({boardingCases.length}) — kept on this handover while they are still in the ER. Tap Remove once they have left.
+                  </p>
+                  {boardingCases.map((c) => (
+                    <div key={c.id} className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-sky-200 dark:border-sky-900 px-2.5 py-2">
+                      <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                        {c.bedNo ? `Bed ${String(c.bedNo).replace(/^bed\s*/i, "")}` : "No bed"} · {c.dispositionDetails?.dispositionType} decided
+                      </p>
+                      <button type="button" onClick={() => setRemovedHandoverIds((prev) => (prev.includes(c.id) ? prev : [...prev, c.id]))} className="shrink-0 px-3 py-1.5 rounded-lg bg-slate-600 hover:bg-slate-700 text-white font-bold">
+                        Remove
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {leftOutCases.length > 0 && (
                 <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 space-y-2" data-testid="handover-left-out">
                   <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
@@ -4067,7 +4099,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                       </div>
                       <button
                         type="button"
-                        onClick={() => setForcedHandoverIds((prev) => (prev.includes(c.id) ? prev : [...prev, c.id]))}
+                        onClick={() => { setRemovedHandoverIds((prev) => prev.filter((x) => x !== c.id)); setForcedHandoverIds((prev) => (prev.includes(c.id) ? prev : [...prev, c.id])); }}
                         className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold"
                       >
                         Include

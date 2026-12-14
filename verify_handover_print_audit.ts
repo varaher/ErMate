@@ -102,8 +102,9 @@ t("HOV-04 the investigation parser no longer uses a constant before it is define
   const use = hv.indexOf("labKeywordsRegexForBlocks.test(c)");
   assert.ok(def > 0 && use > def);
 });
-t("HOV-05 results are not repeated under management done", () => {
-  assert.match(src("src/components/HandoverView.tsx"), /const planDoneLabsText = "";/);
+t("HOV-05 result VALUES are not repeated under management done (names only)", () => {
+  // 15 Dec 2026: values stay under investigations; Done lists only the NAMES of investigations with a documented result.
+  assert.match(src("src/components/HandoverView.tsx"), /const planDoneLabsText = doneInvNames\.length \? `✓ Investigations with result: /);
 });
 t("HOV-07 fever is unit-aware: 99.5 °F is not fever; 100.4 °F and 38.2 °C are", () => {
   assert.equal(isFeverTemperature("99.5°F"), false);
@@ -133,7 +134,7 @@ t("HOV-10 AI rows apply only by exact id; same bed ≠ same patient; identity ne
   assert.deepEqual([out[1].bed, out[1].name, out[1].ageGender, out[1].complaints], ["Bed 11A", "Bed 11A", "58M", "Chest pain"]);
   const dup = applyRefinedRows(rows, [{ id: "p1", complaints: "a" }, { id: "p1", complaints: "b" }]);
   assert.equal(dup.ignored, 2, "duplicated id is rejected");
-  assert.match(src("src/components/HandoverView.tsx"), /applyRefinedRows\(prevRows, json\.rows\)/);
+  assert.match(src("src/components/HandoverView.tsx"), /applyRefinedRows\(prevRows, json\.rows, evidence\)/);
 });
 t("HOV-01 a failed AI summary is marked FAILED / UNVERIFIED DRAFT, not a normal handover", () => {
   const server = src("server/handover.ts");

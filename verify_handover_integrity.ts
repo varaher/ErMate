@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {
-  investigationLine, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows, estimateRowHeight, isPlaceholderResult,
+  investigationLine, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows, estimateRowHeight, isPlaceholderResult, isSupportedByEvidence, buildEvidenceText, buildQuickPasteDone,
 } from "./src/utils/handoverModel.ts";
 import { applyRefinedRows, mergeRefinedField, hasDocumentedResult } from "./src/utils/handoverAssessment.ts";
 import { toSafeHandoverAiInput } from "./server/handoverAiInput.ts";
@@ -70,16 +70,18 @@ t("an exact repeat line is dropped, a line with new information is not", () => {
 const baseCase: any = {
   id: "c1", sampleHistory: { allergies: "Penicillin" }, dispositionAndPlan: {}, investigations: [], treatments: [],
 };
-t("procedures and infusions are Done; consults requested and planned disposition are To Be Done", () => {
+t("procedure NOTES are Done; free-text procedures and infusions are NOT Done (completion / start not documented)", () => {
   const p = readCasePlan({
-    ...baseCase, otherProcedures: "Foley catheter\nICD insertion", infusions: [{ id: "i", fluidName: "Noradrenaline", dose: "4 mg", dilution: "50 ml", rate: "5 ml/h" }],
+    ...baseCase, procedureNotes: [{ procedureName: "Foley catheter insertion" }], otherProcedures: "Plan for central line insertion",
+    infusions: [{ id: "i", fluidName: "Noradrenaline", dose: "4 mg", dilution: "50 ml", rate: "5 ml/h" }],
     dispositionAndPlan: { consultsRequested: ["Cardiology"], pendingInvestigations: ["Echo"], destinationUnit: "MICU" },
     dispositionDetails: { dispositionType: "Admit" },
   });
-  const done = p.done.join("\n"), todo = p.toBeDone.join("\n");
-  assert.match(done, /Procedure: Foley catheter/); assert.match(done, /Infusion: Noradrenaline/);
+  const done = p.done.join("\n"), todo = p.toBeDone.join("\n"), unk = p.listedUnknown.join("\n");
+  assert.match(done, /Procedure: Foley catheter insertion/);
+  assert.ok(!/central line|Noradrenaline/.test(done), "planned procedure / prescribed infusion shown as Done");
+  assert.match(unk, /Procedure noted: Plan for central line insertion/); assert.match(unk, /Infusion listed: Noradrenaline/);
   assert.match(todo, /Consult requested: Cardiology/); assert.match(todo, /Pending investigations \(as documented\): Echo/); assert.match(todo, /Disposition planned: Admit to MICU/);
-  assert.ok(!/Cardiology/.test(done));
 });
 t("differentials are read separately from the diagnosis", () => {
   const p = readCasePlan({ ...baseCase, differentials: [{ diagnosis: "ACS" }, { diagnosis: "PE" }], provisionalDifferentialDiagnoses: "Aortic dissection" });
@@ -90,37 +92,96 @@ t("allergy is read; nothing is invented when fields are empty", () => {
   const e = readCasePlan({ id: "x" } as any);
   assert.deepEqual([e.done, e.toBeDone, e.differentials, e.allergy], [[], [], [], ""]);
 });
-t("an investigation ordered with no status is listed, not 'pending'", () => {
-  const p = readCasePlan({ ...baseCase, investigationsOrdered: [{ name: "CT brain" }, { name: "Echo", status: "ordered" }] });
-  assert.ok(p.toBeDone.some((x) => /CT brain — listed, result not documented/.test(x)));
-  assert.ok(p.toBeDone.some((x) => /Echo — ordered/.test(x)));
-  assert.ok(!p.toBeDone.some((x) => /pending/i.test(x) && /CT brain/.test(x)));
+t("investigationsOrdered is routed by documented status and reconciled with results; unknown stays unknown", () => {
+  const p = readCasePlan({
+    ...baseCase,
+    investigations: [{ id: "1", testName: "ECG", result: "NSR" }],
+    investigationsOrdered: [{ name: "CT brain" }, { name: "Echo", status: "ordered" }, { name: "ECG" }, { name: "VBG", status: "reviewed" }, { name: "Troponin", status: "resulted" }],
+  });
+  const todo = p.toBeDone.join("\n");
+  assert.match(todo, /CT brain — listed, result not documented/); assert.match(todo, /Echo — ordered/);
+  assert.ok(!/ECG|VBG|Troponin/.test(todo), "completed / reviewed investigation under To Be Done");
+  for (const n of ["ECG", "VBG", "Troponin"]) assert.ok(p.doneInvestigationNames.includes(n), n);
+});
+t("consultant review is never truncated", () => {
+  const long = "Advise " + Array.from({ length: 60 }, (_, i) => `step${i}`).join(", ") + ". Review in 4 hours.";
+  const p = readCasePlan({ ...baseCase, consultantReview: { reviewText: long, reviewedBy: "Dr Test" } });
+  assert.ok(p.done[0].includes("step59") && p.done[0].includes("Review in 4 hours."));
 });
 
 // ── AI merge: add, never replace ──────────────────────────────────────────
+const EV = (o: any) => buildEvidenceText(o);
 t("AI cannot replace documented text", () => {
-  assert.equal(mergeRefinedField("assessment", "Sepsis, lactate 4.1", "Possible infection"), "Sepsis, lactate 4.1");
-  assert.equal(mergeRefinedField("complaints", "Chest pain x 2h", "Chest discomfort"), "Chest pain x 2h");
+  assert.equal(mergeRefinedField("assessment", "Sepsis, lactate 4.1", "Possible infection", "x"), "Sepsis, lactate 4.1");
+  assert.equal(mergeRefinedField("complaints", "Chest pain x 2h", "Chest discomfort", "x"), "Chest pain x 2h");
 });
-t("AI fills an empty or 'Not documented' field", () => {
-  assert.equal(mergeRefinedField("history", "", "T2DM"), "T2DM");
-  assert.equal(mergeRefinedField("history", "Not documented", "T2DM"), "T2DM");
+t("AI fills an empty / 'Not documented' field ONLY with text traceable to the record", () => {
+  const ev = EV({ history: "T2DM, hypertension" });
+  assert.equal(mergeRefinedField("history", "", "T2DM", ev), "T2DM");
+  assert.equal(mergeRefinedField("history", "Not documented", "T2DM", ev), "T2DM");
+  assert.equal(mergeRefinedField("history", "", "Coronary artery disease with stent", ev), "", "invented history accepted");
+  assert.equal(mergeRefinedField("history", "", "T2DM", undefined), "", "no evidence must add nothing");
 });
-t("AI adds only missing lines to Done / To Be Done and keeps every local line", () => {
-  const local = "✓ Foley catheter\n✓ ECG done";
-  const out = mergeRefinedField("planDone", local, "✓ ECG done\n✓ IV cannula");
-  assert.ok(out.includes("Foley catheter") && out.includes("ECG done") && out.includes("IV cannula"));
+t("EVIDENCE GATE: AI-added Heparin is rejected when the record has no Heparin; accepted when documented as given", () => {
+  const local = "✓ Aspirin 300 mg";
+  const noSrc = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg", route: "PO" }] });
+  assert.equal(mergeRefinedField("planDone", local, "✓ Aspirin 300 mg\n✓ Heparin 5000 U IV", noSrc), local);
+  const withSrc = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg" }, { drugName: "Heparin", dose: "5000 U", route: "IV", status: "given" }] });
+  assert.ok(mergeRefinedField("planDone", local, "✓ Heparin 5000 U IV", withSrc).includes("Heparin"));
+});
+t("EVIDENCE GATE: an ORDERED drug can never be promoted to a ✓ given line", () => {
+  const ev = EV({ treatments: [{ drugName: "Heparin", dose: "5000 U", route: "IV", status: "ordered" }, { drugName: "Aspirin", dose: "300 mg" }], done: ["Ordered: Heparin 5000 U IV"] });
+  assert.equal(isSupportedByEvidence("✓ Heparin 5000 U IV", ev), false);
+  assert.equal(mergeRefinedField("planDone", "✓ Aspirin 300 mg", "✓ Heparin 5000 U IV", ev), "✓ Aspirin 300 mg");
+});
+t("EVIDENCE GATE: a wrong number is rejected even when the drug exists", () => {
+  const ev = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg" }] });
+  assert.equal(isSupportedByEvidence("✓ Aspirin 600 mg", ev), false);
+  assert.equal(isSupportedByEvidence("✓ Aspirin 300 mg", ev), true);
+});
+t("AI may reformat documented lines and add missing documented ones; never duplicates", () => {
+  const ev = EV({ investigations: [{ testName: "ECG", result: "NSR" }], treatments: [{ drugName: "IV cannula" }] });
+  const out = mergeRefinedField("planDone", "✓ Foley catheter\n✓ ECG done", "✓ ECG done\n✓ IV cannula", ev);
+  assert.ok(out.includes("Foley catheter") && out.includes("IV cannula"));
   assert.equal((out.match(/ECG done/g) || []).length, 1);
 });
-t("applyRefinedRows keeps source tokens, keeps identity, ignores unknown ids", () => {
+t("applyRefinedRows: keeps source tokens, keeps identity, ignores unknown ids, gates by id", () => {
   const rows: any[] = [{ id: "a", bed: "8", name: "Bed 8", assessment: "NSTEMI, trop 0.9", planDone: "✓ Aspirin 300 mg", complaints: "" }];
-  const r = applyRefinedRows(rows, [{ id: "a", bed: "99", name: "Someone", assessment: "ACS", planDone: "✓ Heparin", complaints: "Chest pain" }, { id: "zz", assessment: "x" }]);
+  const ai = [{ id: "a", bed: "99", name: "Someone", assessment: "ACS", planDone: "✓ Heparin", complaints: "Chest pain" }, { id: "zz", assessment: "x" }];
+  const ev = { a: EV({ presentingComplaint: "Chest pain", treatments: [{ drugName: "Aspirin", dose: "300 mg" }] }) };
+  const r = applyRefinedRows(rows, ai, ev);
   assert.equal(r.ignored, 1);
   const o = r.rows[0] as any;
   assert.equal(o.bed, "8"); assert.equal(o.name, "Bed 8");
   assert.ok(o.assessment.includes("NSTEMI") && o.assessment.includes("0.9"));
-  assert.ok(o.planDone.includes("Aspirin 300 mg") && o.planDone.includes("Heparin"));
+  assert.ok(o.planDone.includes("Aspirin 300 mg") && !o.planDone.includes("Heparin"), "unsupported Heparin added");
   assert.equal(o.complaints, "Chest pain");
+});
+
+// ── the exact original defects (behavioural) ──────────────────────────────
+t("DONE ORIGINAL DEFECT: non-empty card.done does NOT hide completed investigations; ordered meds are not Done", () => {
+  const r = buildQuickPasteDone({ cardDone: ["IV paracetamol 1 g", "Ordered: Heparin 5000 U IV"], investigationNames: ["ECG", "VBG", "Echo"], osh: ["Aspirin 300 mg"] });
+  const done = r.done.join("\n");
+  assert.match(done, /✓ IV paracetamol 1 g/); assert.match(done, /✓ Investigations with result: ECG, VBG, Echo/); assert.match(done, /OSH \(before arrival\): Aspirin/);
+  assert.ok(!/Heparin/.test(done)); assert.deepEqual(r.orderedNotGiven, ["Heparin 5000 U IV"]);
+  // and with an empty card.done the investigations are still there
+  assert.match(buildQuickPasteDone({ cardDone: [], investigationNames: ["ECG"] }).done.join("\n"), /ECG/);
+  // no duplicate when the card already lists the investigation
+  assert.equal(buildQuickPasteDone({ cardDone: ["ECG"], investigationNames: ["ECG"] }).done.length, 1);
+});
+t("Registry and Quick Paste give the same Done / To Be Done facts for the same case", () => {
+  const c: any = { ...baseCase, investigations: [{ id: "1", testName: "ECG", result: "NSR" }], investigationsOrdered: [{ name: "CT brain" }], procedureNotes: [{ procedureName: "Foley" }] };
+  const reg = readCasePlan(c);
+  const qp = buildQuickPasteDone({ cardDone: [], investigationNames: reg.doneInvestigationNames });
+  assert.ok(qp.done.join(" ").includes("ECG") && reg.doneInvestigationNames.includes("ECG"));
+  assert.ok(reg.toBeDone.some((x) => /CT brain/.test(x)) && !reg.toBeDone.some((x) => /ECG/.test(x)));
+});
+t("serial results: identical value at different times is kept; ABG vs VBG kept; structured echo of the same line dropped", () => {
+  const same = mergeFindingLines(["[08:00] VBG pH 7.31", "[12:00] VBG pH 7.31", "[16:00] VBG pH 7.31"]);
+  assert.equal(same.length, 3);
+  assert.equal(mergeFindingLines(["ABG pH 7.31", "VBG pH 7.31"]).length, 2);
+  assert.equal(mergeFindingLines(["[08:00] VBG pH 7.31 pCO2 48", "pH: 7.31", "pCO2: 48"]).length, 1);
+  assert.equal(mergeFindingLines(["[08:00] VBG pH 7.31", "VBG pH 7.31 [12:00]"]).length, 2);
 });
 
 // ── AI input whitelist ────────────────────────────────────────────────────

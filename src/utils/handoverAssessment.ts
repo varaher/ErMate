@@ -1,3 +1,4 @@
+import { isSupportedByEvidence } from "./handoverModel.ts";
 /**
  * Handover section 4: keep the provisional DIAGNOSIS, the ASSESSMENT note, the investigation RESULTS and the
  * investigations that are only LISTED (no result documented) as four separate blocks.
@@ -319,18 +320,30 @@ const REFINABLE_FIELDS = ["complaints", "history", "assessment", "planDone", "pl
 const LIST_REFINABLE = new Set<string>(["planDone", "planToBeDone", "alerts"]);
 const refNorm = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
 const isEmptyText = (s: unknown) => { const x = String(s ?? "").trim(); return !x || /^(?:not\s+(?:yet\s+)?documented|under evaluation|n\/?a|nil|-+)$/i.test(x); };
-export function mergeRefinedField(field: string, local: unknown, ai: string): string {
+// Fields where AI additions are clinical facts and must be traceable to the patient's own record.
+const GATED = new Set<string>(["complaints", "history", "assessment", "planDone", "planToBeDone", "bystander", "alerts"]);
+/**
+ * AI additions need evidence (15 Dec 2026): a line is kept only when it can be traced to the patient's record
+ * (see isSupportedByEvidence), so the AI cannot add a treatment, finding or task that was never documented, and
+ * cannot promote an order to a given medication. `evidence === undefined` means "no source" → nothing is added.
+ */
+export function mergeRefinedField(field: string, local: unknown, ai: string, evidence?: string): string {
   const cur = String(local ?? "");
-  if (isEmptyText(cur)) return ai;
+  const supported = (lines: string[]) => (GATED.has(field) ? lines.filter((l) => isSupportedByEvidence(l, evidence)) : lines);
+  if (isEmptyText(cur)) {
+    if (!GATED.has(field)) return ai;
+    const keep = supported(ai.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim()));
+    return keep.length ? keep.join("\n") : cur;
+  }
   if (!LIST_REFINABLE.has(field)) return cur;
   const have = refNorm(cur);
-  const extra = ai.split(/\r?\n/).map((l) => l.trim()).filter((l) => {
+  const extra = supported(ai.split(/\r?\n/).map((l) => l.trim()).filter((l) => {
     const k = refNorm(l.replace(/^[✓□⚠\-•*\s]+/, ""));
     return k.length > 0 && !have.includes(k);
-  });
+  }));
   return extra.length ? cur.replace(/\s+$/, "") + "\n" + extra.join("\n") : cur;
 }
-export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows: any[]): { rows: T[]; ignored: number } {
+export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows: any[], evidenceById: Record<string, string> = {}): { rows: T[]; ignored: number } {
   const counts = new Map<string, number>();
   for (const r of aiRows || []) { const id = String(r?.id ?? "").trim(); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
   const known = new Set(existing.map((e) => String(e.id).trim()));
@@ -347,7 +360,7 @@ export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows
     const next: any = { ...row };
     for (const f of REFINABLE_FIELDS) {
       const v = ai[f];
-      if (typeof v === "string" && v.trim()) next[f] = mergeRefinedField(f, (row as any)[f], v);
+      if (typeof v === "string" && v.trim()) next[f] = mergeRefinedField(f, (row as any)[f], v, evidenceById[String(row.id).trim()]);
     }
     return next as T;
   });
