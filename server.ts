@@ -3981,8 +3981,9 @@ async function startServer() {
   app.get(["/join", "/join/*", "/invite", "/invite/*"], (req, res) => {
     return res.redirect(302, `/app${req.originalUrl}`);
   });
-  // Canonicalize /app -> /app/ (preserving query string) so app-relative resources resolve cleanly.
-  app.get("/app", (req, res) => {
+  // Canonicalize exact /app (without trailing slash) -> /app/ (preserving query string).
+  app.get("/app", (req, res, next) => {
+    if (req.path !== "/app") return next();
     const qs = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
     return res.redirect(302, `/app/${qs}`);
   });
