@@ -317,6 +317,8 @@ export interface TreatmentItem {
   timeGiven: string;
   ipsgVerified?: boolean; // IPSG medication check
   provenance?: "scribe" | "manual";
+  /** Optional (no migration): "given" only when administration is documented. Absent = not documented. */
+  status?: "ordered" | "given" | "held";
 }
 
 export interface InvestigationItem {
@@ -326,6 +328,8 @@ export interface InvestigationItem {
   orderTime: string;
   resultTime: string;
   isAbnormal?: boolean;
+  /** Optional (no migration). Absent = status not documented; the handover then prints "result not documented". */
+  status?: "ordered" | "sent" | "collected" | "performed" | "resulted" | "reviewed" | "pending";
 }
 
 export interface DifferentialDiagnosis {

@@ -52,6 +52,8 @@ export function repeatsText(fragment: string, reference: string): boolean {
 
 /** A line that carries a documented value or a stated qualitative result. */
 export function hasDocumentedResult(line: string): boolean {
+  // 14 Dec 2026: a line the model built as "Name — <status>" (listed / ordered / sent) is never a result.
+  if (/\s—\s(?:result not documented|ordered|sent|sample collected|performed, result not documented|pending \(as documented\)|listed, result not documented)\b/i.test(line)) return false;
   if (isPlanInstruction(line)) return false;                      // "GRBS Q8H", "to do routine bloods"
   if (isNarrativeFragment(line) || isDurationHistory(line) || isAssessmentFragment(line)) return false;
   // A number counts only as a measured value: "GRBS 105", "Hb: 9.8", "pH 7.31", "Trop I 0.04" — not "2 days".
@@ -307,9 +309,27 @@ export function isDurationHistory(f: string): boolean {
 /**
  * HOV-10: AI-refined rows are applied ONLY to the row with the exact same id. Never by bed number (a bed is not a
  * patient). Rows with a missing, unknown or duplicated id are ignored. Identity (id, name, bed, age/sex) never
- * comes from the AI, and an empty AI field never blanks what is already there.
+ * comes from the AI, and an empty AI field never blanks what is already there. Since 14 Dec 2026 the AI also never
+ * replaces or removes ErMate's own text: it only adds lines that are missing (see mergeRefinedField).
  */
 const REFINABLE_FIELDS = ["complaints", "history", "assessment", "planDone", "planToBeDone", "bystander", "vitals", "alerts", "doctor", "erNo", "stayDuration"] as const;
+// 14 Dec 2026 (clinical-integrity audit): the AI may ADD, it may never REPLACE or REMOVE documented text.
+//  - list fields: AI lines that are not already there are appended;
+//  - text fields: the AI value is used only when ErMate's own text is empty or "Not documented".
+const LIST_REFINABLE = new Set<string>(["planDone", "planToBeDone", "alerts"]);
+const refNorm = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
+const isEmptyText = (s: unknown) => { const x = String(s ?? "").trim(); return !x || /^(?:not\s+(?:yet\s+)?documented|under evaluation|n\/?a|nil|-+)$/i.test(x); };
+export function mergeRefinedField(field: string, local: unknown, ai: string): string {
+  const cur = String(local ?? "");
+  if (isEmptyText(cur)) return ai;
+  if (!LIST_REFINABLE.has(field)) return cur;
+  const have = refNorm(cur);
+  const extra = ai.split(/\r?\n/).map((l) => l.trim()).filter((l) => {
+    const k = refNorm(l.replace(/^[✓□⚠\-•*\s]+/, ""));
+    return k.length > 0 && !have.includes(k);
+  });
+  return extra.length ? cur.replace(/\s+$/, "") + "\n" + extra.join("\n") : cur;
+}
 export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows: any[]): { rows: T[]; ignored: number } {
   const counts = new Map<string, number>();
   for (const r of aiRows || []) { const id = String(r?.id ?? "").trim(); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
@@ -327,7 +347,7 @@ export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows
     const next: any = { ...row };
     for (const f of REFINABLE_FIELDS) {
       const v = ai[f];
-      if (typeof v === "string" && v.trim()) next[f] = v;
+      if (typeof v === "string" && v.trim()) next[f] = mergeRefinedField(f, (row as any)[f], v);
     }
     return next as T;
   });

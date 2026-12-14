@@ -117,7 +117,7 @@ t("HOV-08 informing a doctor is not bystander counselling", () => {
   assert.equal(extractBystanderUpdate("Case discussed with medicine resident, informed"), null);
   assert.equal(extractBystanderUpdate("Wife informed about need for ICU admission; decision pending"), "Wife informed about need for ICU admission; decision pending");
 });
-t("HOV-10 AI rows apply only by exact id; same bed ≠ same patient; identity never from AI; empty AI never blanks", () => {
+t("HOV-10 AI rows apply only by exact id; same bed ≠ same patient; identity never from AI; empty AI never blanks; AI never replaces documented text (14 Dec 2026)", () => {
   const rows = [
     { id: "p1", bed: "Bed 11A", name: "Bed 11A", ageGender: "20F", complaints: "Cough", vitals: "Temp 98.2°F" },
     { id: "p2", bed: "Bed 11A", name: "Bed 11A", ageGender: "58M", complaints: "Chest pain", vitals: "" },
@@ -130,7 +130,7 @@ t("HOV-10 AI rows apply only by exact id; same bed ≠ same patient; identity ne
   const { rows: out, ignored } = applyRefinedRows(rows, ai);
   assert.equal(ignored, 2);
   assert.deepEqual(out[0], rows[0], "p1 untouched though it shares bed 11A");
-  assert.deepEqual([out[1].bed, out[1].name, out[1].ageGender, out[1].complaints], ["Bed 11A", "Bed 11A", "58M", "Chest pain since 2h"]);
+  assert.deepEqual([out[1].bed, out[1].name, out[1].ageGender, out[1].complaints], ["Bed 11A", "Bed 11A", "58M", "Chest pain"]);
   const dup = applyRefinedRows(rows, [{ id: "p1", complaints: "a" }, { id: "p1", complaints: "b" }]);
   assert.equal(dup.ignored, 2, "duplicated id is rejected");
   assert.match(src("src/components/HandoverView.tsx"), /applyRefinedRows\(prevRows, json\.rows\)/);

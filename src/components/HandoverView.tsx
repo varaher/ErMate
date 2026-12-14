@@ -3,6 +3,7 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
+import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows } from "../utils/handoverModel";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
@@ -19,7 +20,7 @@ import { triggerPrintWithTip } from "../utils/printWithTip";
 import { printHandoverBooklet, readRotateBack, saveRotateBack } from "../utils/handoverBooklet";
 import { ClinicalCase, UserProfile, HandoverRecord, QuickPastePatient, InvestigationItem, HandoverPatient, DirectDischargeSummaryItem, TreatmentItem } from "../types";
 import { HandoverCard } from "./HandoverCard";
-import { isCaseHandoverEligible } from "../utils/caseLifecycle";
+import { isCaseHandoverEligible, handoverLeftOutReason, isRecentForHandoverReview } from "../utils/caseLifecycle";
 import { BoundChatModal } from "./BoundChatModal";
 import { ChatContext } from "../hooks/useBoundChat";
 import { db, auth } from "../firebase";
@@ -448,6 +449,12 @@ function getHandoverSheetRef() {
  * Free/Pro (26 Nov 2026): Handover is Pro. For care continuity a doctor whose Pro has ended can still
  * open Handover when a handover was sent or received in the last 24 hours, to finish or acknowledge it.
  */
+// 14 Dec 2026: printed sheets are packed by estimated height, not "two rows per page".
+const handoverRowCells = (r: HandoverTableRow): string[] => [
+  [r.bed, r.name, r.ageGender, r.erNo, r.doctor, r.stayDuration].filter(Boolean).join("\n"),
+  r.complaints || "", r.history || "", r.assessment || "", r.planDone || "", r.planToBeDone || "",
+  [r.bystander, r.vitals, r.alerts].filter(Boolean).join("\n"),
+];
 export default function HandoverView(props: HandoverViewProps) {
   const { isPro } = useAccess();
   const recent = hasRecentHandover((props.handovers || []).map((h) => h?.timestamp));
@@ -481,7 +488,16 @@ function HandoverViewInner({
 
   // Only patients currently on the floor (not archived/discharged/dispositioned, not 24h-stale).
   // Re-derived whenever `cases` changes; Registry selection and every handover output use this list.
-  const handoverCases = useMemo(() => cases.filter((c) => isCaseHandoverEligible(c)), [cases]);
+  // Patients the doctor added back by hand (e.g. admission decided but still in the ER).
+  const [forcedHandoverIds, setForcedHandoverIds] = useState<string[]>([]);
+  const handoverCases = useMemo(() => cases.filter((c) => isCaseHandoverEligible(c) || forcedHandoverIds.includes(c.id)), [cases, forcedHandoverIds]);
+  // Recent patients that are NOT on the list, with the reason — nobody disappears silently.
+  const leftOutCases = useMemo(
+    () => cases
+      .map((c) => ({ c, why: forcedHandoverIds.includes(c.id) ? null : handoverLeftOutReason(c) }))
+      .filter((x) => x.why && x.why.mayStillBeHere && isRecentForHandoverReview(x.c)),
+    [cases, forcedHandoverIds]
+  );
 
   // State for Registry Cases selection (by default select all active cases)
   const [selectedRegistryIds, setSelectedRegistryIds] = useState<string[]>(
@@ -1438,29 +1454,18 @@ function extractLatestVitalsWithTime(
     // 1. Process investigationsArray
     if (investigationsArray && investigationsArray.length > 0) {
       investigationsArray.forEach(inv => {
-        const hasResult = Boolean(
-          inv.result &&
-          inv.result.trim().length > 0 &&
-          !/^(?:pending|ordered|awaited|awaiting|awaiting\s+(?:results?|report)|sent|sample\s*(?:collected|sent|drawn)|scheduled|due|repeat|repeat\s+.*|to\s*be\s*.*|to\s*do|advised|requisition.*|not\s*done|not\s*yet.*)$/i.test(inv.result.trim())
-        );
-        const rawStatus = (inv as any).status ? String((inv as any).status).trim().toLowerCase() : "";
+        const invLine = investigationLine({ testName: inv.testName, result: inv.result, status: (inv as any).status });
+        if (!invLine) return;
+        const hasResult = invLine.kind === "result";
         const isAbn = !!inv.isAbnormal || (hasResult && checkLineForAbnormalities(`${inv.testName} ${inv.result || ''}`));
-
-        let statusLabel = "";
-        if (hasResult) {
-          statusLabel = `Result available: ${inv.result}`;
-          completedLabNames.push(`${inv.testName} (${inv.result})`);
-        } else if (rawStatus === "ordered" || rawStatus === "sent" || rawStatus === "pending") {
-          statusLabel = "Pending result";
-          pendingLabsList.push(inv.testName);
-        } else if (rawStatus === "collected" || rawStatus === "sample collected") {
-          statusLabel = "Sample collected (Pending)";
-          pendingLabsList.push(inv.testName);
+        // 14 Dec 2026: only a DOCUMENTED order/sent/collected status is called pending. No status = "result not documented".
+        const st = readInvStatus((inv as any).status);
+        if (!hasResult) {
+          if (st === "ordered" || st === "sent" || st === "pending" || st === "collected") pendingLabsList.push(inv.testName);
         } else {
-          statusLabel = "Status not documented";
+          completedLabNames.push(`${inv.testName} (${inv.result})`);
         }
-
-        const resText = `${inv.testName}: ${statusLabel}${isAbn && !inv.result?.includes('⚠') ? ' ⚠' : ''}`;
+        const resText = `${invLine.text}${isAbn && hasResult && !inv.result?.includes('⚠') ? ' ⚠' : ''}`;
         if (isAbn && hasResult) {
           alertsList.push(`${inv.testName}: ${inv.result}`);
         }
@@ -1574,6 +1579,11 @@ function extractLatestVitalsWithTime(
         const line = `${item.timeStr ? `[${item.timeStr}] ` : ""}${item.text}`;
         (hasDocumentedResult(item.text) ? results : listed).push(line);
       });
+      // 14 Dec 2026 (HOV-04): the same value written twice (structured + dictated) is shown once; a DIFFERENT value (serial VBG) is kept.
+      const keptResults = mergeFindingLines(results);
+      results.length = 0; keptResults.forEach(x => results.push(x));
+      const keptListed = mergeFindingLines(listed);
+      listed.length = 0; keptListed.forEach(x => listed.push(x));
       fullInvText = [results.length ? `INVESTIGATION FINDINGS\n${results.join("\n")}` : "", listed.length ? `INVESTIGATIONS LISTED (RESULT NOT DOCUMENTED)\n${listed.join("\n")}` : ""].filter(Boolean).join("\n\n");
       formattedAssessment = formatAssessmentBlocks({ diagnosis: blocks.diagnosis, note: noteLines, results, listed });
     } else if (investigationLines.length > 0) {
@@ -1622,12 +1632,22 @@ function extractLatestVitalsWithTime(
         doneParts.push(`✓ Vitals logged: ${vitalsLoggedParts.join(" | ")}`);
       }
       
+      // 14 Dec 2026 (HOV-01/05): structured fields the handover used to ignore.
+      const casePlan = readCasePlan(c);
+      (c.investigations || []).forEach(inv => {
+        const st = readInvStatus((inv as any).status);
+        const hasVal = investigationLine({ testName: inv.testName, result: inv.result })?.kind === "result";
+        if (!hasVal && (st === "performed" || st === "resulted" || st === "reviewed") && inv.testName) doneParts.push(`✓ ${inv.testName} — ${st === "performed" ? "performed, result not documented" : st === "reviewed" ? "result reviewed, value not documented" : "resulted, value not documented"}`);
+      });
+      casePlan.done.forEach(x => doneParts.push(`✓ ${x}`));
       const planDoneText = doneParts.length > 0 ? doneParts.join("\n") : "";
 
       const pendingParts: string[] = [];
       if (pendingLabsList.length > 0) {
-        pendingParts.push(`□ Pending Investigations: ${pendingLabsList.join(", ")}`);
+        pendingParts.push(`□ Pending Investigations (as documented): ${pendingLabsList.join(", ")}`);
       }
+      casePlan.toBeDone.forEach(x => { if (!pendingParts.some(p => p.toLowerCase().includes(x.toLowerCase().slice(0, 24)))) pendingParts.push(`□ ${x}`); });
+      if (unconfirmed.length > 0) pendingParts.push(`□ Ordered — given not documented: ${unconfirmed.join(", ")}`);
       if (c.dispositionDetails?.observationNotes && c.dispositionDetails.observationNotes.trim().length > 0) {
         pendingParts.push(`□ ${c.dispositionDetails.observationNotes.trim()}`);
       }
@@ -1635,9 +1655,10 @@ function extractLatestVitalsWithTime(
 
       // Preserve unconfirmed treatments under neutral heading in assessment, never placing under completed or pending actions
       let finalAssessment = formattedAssessment;
-      if (unconfirmed.length > 0) {
-        const unconfirmedHeading = `Treatment documented — administration unconfirmed: ${unconfirmed.join(", ")}`;
-        finalAssessment = finalAssessment ? `${finalAssessment}\n\n${unconfirmedHeading}` : unconfirmedHeading;
+      // (Ordered / not-confirmed-given treatments are listed under To Be Done, not here.)
+      if (casePlan.differentials.length > 0) {
+        const dd = `Differentials: ${casePlan.differentials.join("; ")}`;
+        finalAssessment = finalAssessment ? `${finalAssessment}\n\n${dd}` : dd;
       }
 
       const vitalsText = extractLatestVitalsWithTime(
@@ -1646,7 +1667,7 @@ function extractLatestVitalsWithTime(
         `${c.vitals.bp ? `BP ${c.vitals.bp}` : ''} ${c.vitals.hr ? `HR ${c.vitals.hr}` : ''} ${c.vitals.spo2 ? `SpO2 ${c.vitals.spo2}` : ''}\n${c.notes?.map(n => n.content).join("\n") || ''}`
       );
 
-      const historyText = c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "";
+      const historyText = [c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "", casePlan.allergy ? `Allergy: ${casePlan.allergy}` : ""].filter(Boolean).join("\n");
 
       const chronoNotes = c.notes && c.notes.length > 0
         ? [...c.notes].reverse().map(n => `${n.timestamp || 'Initial'} ${n.authorRole ? `Dr. ${n.authorName || 'Lead'}` : ''} · ${n.content}`).join("\n\n")
@@ -1805,7 +1826,8 @@ function extractLatestVitalsWithTime(
       const sit = card?.presentingComplaint || card?.story || qp.presentingComplaint || qp.structuredSBAR?.situation || extractPresentingComplaint(qp);
       // A placeholder such as "Not documented" is not a recorded vital sign.
       const qpVitalsReal = (qp.vitals && !/^\s*(?:not\s+documented|n\/?a|nil|-+)\s*$/i.test(qp.vitals)) ? qp.vitals : "";
-      const ass = card?.diagnosis || qp.structuredSBAR?.assessment || (qpVitalsReal ? `Vitals: ${qpVitalsReal}` : "");
+      // 14 Dec 2026 (HOV-06): the assessment is the clinician's assessment — never the diagnosis again, and vitals are not an assessment.
+      const ass = (card as any)?.assessment || qp.structuredSBAR?.assessment || "";
       // The presenting complaint is NOT a diagnosis. Use a diagnosis only when one was
       // actually extracted (card diagnosis, or an explicit "PROVISIONAL DIAGNOSIS:" in the SBAR situation).
       const sbarDx = (qp.structuredSBAR?.situation || "").match(/^\s*PROVISIONAL\s+DIAGNOSIS:\s*(.+)$/is);
@@ -1826,7 +1848,7 @@ function extractLatestVitalsWithTime(
         // When the AI summary failed, lab values written in the note ("VBG pH 7.45, lactate 3.4 …") are listed as
         // results — explicit name + number pairs only.
         ((card as any)?.extractionStatus === "failed" || (card as any)?.isHeuristicFallback) ? labResultsFrom(qp.rawNotes).map((r, i): InvestigationItem => ({ id: `lab-${i}`, testName: r.testName, result: r.result, orderTime: "", resultTime: "" })) : [],
-        { diagnosis: dxText || "Not yet documented", assessmentSource: /^\s*Vitals:/i.test(ass || "") ? "" : ass }
+        { diagnosis: dxText || "Not yet documented", assessmentSource: ass }
       );
 
       const qpAlerts: string[] = card?.criticalAlerts || [...invAlerts];
@@ -1842,8 +1864,10 @@ function extractLatestVitalsWithTime(
       const doneItems: string[] = [];
       const oshRx: string[] = Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [];
       if (oshRx.length) doneItems.push(`OSH (before arrival): ${oshRx.join("; ")}`);
+      const orderedNotGiven: string[] = [];
       if (card?.done && card.done.length > 0) {
-        card.done.forEach(d => doneItems.push(/^Ordered:/i.test(String(d)) ? `□ ${d}` : `✓ ${d}`));
+        // 14 Dec 2026 (HOV-07): "Ordered: …" means ordered, NOT given — it goes to To Be Done, never under Done.
+        card.done.forEach(d => { if (/^\s*Ordered:/i.test(String(d))) orderedNotGiven.push(String(d).replace(/^\s*Ordered:\s*/i, "")); else doneItems.push(`✓ ${d}`); });
       } else {
         // Vitals are shown in LATEST VITALS — they are not a completed task.
         if (planDoneLabsText) doneItems.push(planDoneLabsText);
@@ -1851,6 +1875,7 @@ function extractLatestVitalsWithTime(
 
       let toBeDoneText = "";
       const realToDo = (card?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
+      if (orderedNotGiven.length > 0) realToDo.push(`Ordered — given not documented: ${orderedNotGiven.join("; ")}`);
       if (realToDo.length > 0) {
         toBeDoneText = realToDo.map(t => `□ ${t}`).join("\n");
       } else if (qp.structuredSBAR?.recommendation && !isEmptyDoneToDo(qp.structuredSBAR.recommendation)) {
@@ -1902,7 +1927,7 @@ function extractLatestVitalsWithTime(
             investigationsSent: awaited.join(", ") || legacy.listed,
             disposition: (card as any)?.disposition || facts.disposition || "",
             // "Await: …" lines are already shown in the sent-tests section.
-            planToBeDone: toBeDoneText.split("\n").filter((l) => !/^\W*Await:/i.test(l)).join("\n"),
+            planToBeDone: toBeDoneText, // the printed table has no "sent" section, so Await lines stay here (HOV-02)
           };
         })(),
       };
@@ -1934,6 +1959,8 @@ function extractLatestVitalsWithTime(
         setTimeout(() => setActionSuccessMsg(null), 3000);
       } else {
         console.warn("ErMate returned empty or invalid rows array.");
+        setActionSuccessMsg("AI refinement unavailable — the sheet keeps ErMate's own rows.");
+        setTimeout(() => setActionSuccessMsg(null), 3500);
       }
     } catch (err) {
       console.error("AI handover sheet compilation error:", err);
@@ -2004,15 +2031,17 @@ function extractLatestVitalsWithTime(
       }
       return chunks;
     };
-    const pageChunks = chunkRows(rows, 2);
+    const pageChunks = paginateRows(rows, handoverRowCells);
     const totalPages = Math.max(1, pageChunks.length);
 
     const formatWordCell = (text: string) => {
         if (!text) return "";
-        let formatted = text.replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br/>");
-        // Highlight lines with alert icon or numbers that are highlighted in UI
-        formatted = formatted.replace(/(.*(?:⚠|⚠️).*)/g, '<span style="color: #dc2626; font-weight: bold;">$1</span>');
-        return formatted;
+        return String(text).replace(/\r/g, "").split("\n").map((line) => {
+          const safe = line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          if (!safe.trim()) return '<p style="margin:0;font-size:4pt;">&nbsp;</p>';
+          const inner = /⚠/.test(safe) ? `<span style="color: #dc2626; font-weight: bold;">${safe}</span>` : safe;
+          return `<p style="margin:0 0 2pt 0;">${inner}</p>`;
+        }).join("");
     };
 
 
@@ -2026,7 +2055,7 @@ function extractLatestVitalsWithTime(
             <tr style="border: none;">
               <td style="border: none; padding: 0; width: 65%; text-align: left; vertical-align: middle;">
                 <span style="font-family: Arial, sans-serif; font-size: 11.5pt; font-weight: bold; color: #111827;">${hospitalName.toUpperCase()} | EMERGENCY DEPARTMENT</span>
-                <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; PAGE ${pageIdx + 1} OF ${totalPages}</div>
+                <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; SHEET ${pageIdx + 1} OF ${totalPages}</div>
               </td>
               <td style="border: none; padding: 0; width: 35%; text-align: right; vertical-align: middle; font-family: monospace; font-size: 8pt; color: #4b5563; line-height: 1.4;">
                 <div><strong>DATE:</strong> ${handoverMeta.date}</div>
@@ -2061,7 +2090,7 @@ function extractLatestVitalsWithTime(
               <tr>
                 <td style="border: 1px solid #000000; padding: 8px; background-color: #fafafa; vertical-align: top;">
                   <div style="font-weight: bold; font-family: monospace; font-size: 8.5pt; color: #111827;">${row.bed}</div>
-                  <div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>
+                  ${!isBedOnlyName(row.name) ? `<div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>` : ""}
                   <div style="font-family: monospace; font-size: 8pt; color: #4b5563; margin-top: 2px;">${row.ageGender}</div>
                 </td>
                 <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.complaints)}</td>
@@ -2820,15 +2849,19 @@ function extractLatestVitalsWithTime(
       return chunks;
     };
 
-    const pageChunks = chunkRows(sortRowsByBedNumber(editableRows), 2);
+    const pageChunks = paginateRows(sortRowsByBedNumber(editableRows), handoverRowCells);
     const totalPages = Math.max(1, pageChunks.length);
 
     const handleDownloadDoc = () => {
+      // One <p> per line: Word ignores white-space and often drops <br/>, which glued headings and bullets together.
       const formatWordCell = (text: string) => {
         if (!text) return "";
-        let formatted = text.replace(/</g, "\&lt;").replace(/>/g, "\&gt;").replace(/\n/g, "<br/>");
-        formatted = formatted.replace(/(.*(?:⚠|⚠️).*)/g, '<span style="color: #dc2626; font-weight: bold;">$1</span>');
-        return formatted;
+        return String(text).replace(/\r/g, "").split("\n").map((line) => {
+          const safe = line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+          if (!safe.trim()) return '<p style="margin:0;font-size:4pt;">&nbsp;</p>';
+          const inner = /⚠/.test(safe) ? `<span style="color: #dc2626; font-weight: bold;">${safe}</span>` : safe;
+          return `<p style="margin:0 0 2pt 0;">${inner}</p>`;
+        }).join("");
       };
       let htmlBody = "";
 
@@ -2841,7 +2874,7 @@ function extractLatestVitalsWithTime(
               <tr style="border: none;">
                 <td style="border: none; padding: 0; width: 65%; text-align: left; vertical-align: middle;">
                   <span style="font-family: Arial, sans-serif; font-size: 11.5pt; font-weight: bold; color: #111827;">${hospitalName.toUpperCase()} | EMERGENCY DEPARTMENT</span>
-                  <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; PAGE ${pageIdx + 1} OF ${totalPages}</div>
+                  <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; SHEET ${pageIdx + 1} OF ${totalPages}</div>
                 </td>
                 <td style="border: none; padding: 0; width: 35%; text-align: right; vertical-align: middle; font-family: Arial, sans-serif; font-size: 8.5pt; color: #374151; line-height: 1.4;">
                   <strong>DATE:</strong> ${handoverMeta.date} &nbsp;|&nbsp;
@@ -2876,7 +2909,7 @@ function extractLatestVitalsWithTime(
                 <tr>
                   <td style="border: 1px solid #000000; padding: 8px; background-color: #fafafa; vertical-align: top;">
                     <div style="font-weight: bold; font-family: monospace; font-size: 8.5pt; color: #111827;">${row.bed}</div>
-                    <div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>
+                    ${row.name && !isBedOnlyName(row.name) ? `<div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>` : ""}
                     <div style="font-family: monospace; font-size: 8pt; color: #4b5563; margin-top: 2px;">${row.ageGender}</div>
                   </td>
                   <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.complaints)}</td>
@@ -3503,13 +3536,13 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                           {v3Cell(row, "results", "5 · Results (as dictated)", results ? <HighlightedHandoverText text={results} /> : nd, results)}
                         </div>
 
-                        {/* Row 4: Sent — result awaited + 6 Pending tasks | 7 Treatment given / ordered */}
+                        {/* Row 4: Listed + 6 Pending tasks | 7 Treatment given / ordered */}
                         <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
                           <div className="min-w-0">
-                            {v3Cell(row, "investigationsSent", "Sent — result awaited", sent ? (
+                            {v3Cell(row, "investigationsSent", "Listed — result not documented", sent ? (
                               <div className="flex flex-wrap gap-1">{sent.split(/\s*[,\n]\s*/).filter(Boolean).map((x, i) => <span key={i} className="border border-dashed border-slate-400 rounded px-1.5">{x}</span>)}</div>
                             ) : nd, sent)}
-                            {v3Cell(row, "planToBeDone", "6 · Pending tasks", row.planToBeDone && row.planToBeDone.trim() ? <MultiColumnEntriesView text={row.planToBeDone} fontFamily="font-sans" /> : nd)}
+                            {v3Cell(row, "planToBeDone", "6 · Pending tasks", row.planToBeDone && row.planToBeDone.trim() ? <MultiColumnEntriesView text={sent ? row.planToBeDone.split("\n").filter((l: string) => !/^\W*Await:/i.test(l)).join("\n") : row.planToBeDone} fontFamily="font-sans" /> : nd)}
                           </div>
                           {v3Cell(row, "planDone", "7 · Treatment given / ordered", row.planDone && row.planDone.trim() ? <MultiColumnEntriesView text={row.planDone} fontFamily="font-sans" /> : nd)}
                         </div>
@@ -4017,6 +4050,32 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                   })}
                 </div>
               )}
+
+              {leftOutCases.length > 0 && (
+                <div className="mt-4 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/30 dark:border-amber-800 p-3 space-y-2" data-testid="handover-left-out">
+                  <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                    Not on this handover ({leftOutCases.length}) — still in your ER? Tap Include.
+                  </p>
+                  {leftOutCases.map(({ c, why }) => (
+                    <div key={c.id} className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-amber-200 dark:border-amber-900 px-2.5 py-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                          {c.bedNo ? `Bed ${String(c.bedNo).replace(/^bed\s*/i, "")}` : "No bed"} · {c.patient?.age ? `${c.patient.age}y` : "age ?"} {c.patient?.gender || ""}
+                        </p>
+                        <p className="text-slate-600 dark:text-slate-300 truncate">{c.provisionalPrimaryDiagnosis || c.patient?.presentingComplaint || "No complaint documented"}</p>
+                        <p className="text-[10px] text-amber-800 dark:text-amber-300">{why?.label}</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setForcedHandoverIds((prev) => (prev.includes(c.id) ? prev : [...prev, c.id]))}
+                        className="shrink-0 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold"
+                      >
+                        Include
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
 
@@ -4033,6 +4092,9 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                   <span className="text-slate-400">Selected Patients:</span>
                   <strong className="text-slate-800 dark:text-slate-200 font-bold">{selectedRegistryIds.length}</strong>
                 </div>
+                {leftOutCases.length > 0 && (
+                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">{leftOutCases.length} more patient{leftOutCases.length === 1 ? "" : "s"} not on this handover — see the amber list.</p>
+                )}
 
                 <p className="text-slate-500 leading-relaxed text-[11px]">
                   Generates an integrated clinical handover report compliant with **IPASS** communication structures, detailing patient demographics, acute vital trends, current treatment statuses, and ongoing clinical instructions.

@@ -141,6 +141,36 @@ export function isCaseHandoverEligible(c: ClinicalCase, now = new Date()): boole
 }
 
 /**
+ * Why a case is NOT on the handover list (14 Dec 2026). null = it is on the list (or was archived on purpose).
+ * mayStillBeHere = the patient could still be physically in the ER (admission or referral decided but not yet
+ * moved, an odd status, an empty draft), so the doctor can add them back with one tap instead of losing them.
+ */
+export function handoverLeftOutReason(c: ClinicalCase, now = new Date()): { label: string; mayStillBeHere: boolean } | null {
+  if (!c || !c.id) return null;
+  if (isCaseHandoverEligible(c, now)) return null;
+  if (c.archivedAt || (c as any).isArchived) return null; // archived on purpose
+  const status = String(c.status || "");
+  if (status === "Discharged") return { label: "Marked discharged", mayStillBeHere: false };
+  if (status === "Transferred" || status === "Completed" || status === "Archived") return { label: `Status: ${status}`, mayStillBeHere: false };
+  const disp = c.dispositionDetails?.dispositionType;
+  if (disp === "Admit") return { label: "Admission decided (still in the ER?)", mayStillBeHere: true };
+  if (disp === "Refer") return { label: "Referral decided (still in the ER?)", mayStillBeHere: true };
+  if (disp === "Discharge") return { label: "Discharge recorded", mayStillBeHere: false };
+  if (disp === "LAMA" || disp === "Absconded") return { label: `${disp} recorded`, mayStillBeHere: false };
+  if (disp === "Death") return { label: "Death recorded", mayStillBeHere: false };
+  if (status !== "Active" && status !== "Triage") return { label: `Status "${status || "not set"}" (not Active)`, mayStillBeHere: true };
+  if (isCaseEligibleFor24hArchive(c, now)) return { label: "Empty record older than 24 hours", mayStillBeHere: true };
+  return { label: "Not on the active list", mayStillBeHere: true };
+}
+
+/** Touched (created or edited) within the last `hours` — keeps the "left out" list short and relevant. */
+export function isRecentForHandoverReview(c: ClinicalCase, now = new Date(), hours = 36): boolean {
+  const last = getCaseLastActivityTimestamp(c);
+  if (!last) return true; // no timestamp: better shown than lost
+  return now.getTime() - last.getTime() <= hours * 3600 * 1000;
+}
+
+/**
  * True when any clinical information has been documented on the case.
  */
 export function hasAnyClinicalContent(c: ClinicalCase): boolean {

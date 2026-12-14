@@ -3381,8 +3381,8 @@ app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_comp
               complaints: { type: Type.STRING, description: "PRESENTING COMPLAINT: Chief complaints, symptoms, duration, and onset from initial presentation" },
               history: { type: Type.STRING, description: "PAST MEDICAL HISTORY: Comorbidities (e.g. T2DM x 22y, HTN x 22y, Hypothyroidism x 5y, Cushing's syndrome, Morbid Obesity, OSA), home medications, surgical history, and allergies" },
               assessment: { type: Type.STRING, description: "PROVISIONAL DIAGNOSIS & ASSESSMENT: Exact provisional diagnosis (e.g. Fluid overload state with pericardial & pleural effusion, moderate ascites, metabolic acidosis, AKI), full imaging/lab report findings" },
-              planDone: { type: Type.STRING, description: "MANAGEMENT PLAN DONE ✓: List ALL completed investigations, medications given, IV lines, procedures, catheterization, and completed consults with ✓" },
-              planToBeDone: { type: Type.STRING, description: "MANAGEMENT PLAN TO BE DONE □: List ALL pending investigations, pending consults, transfer plans (e.g. Shift to 3rd MICU), and scheduled procedures with □" },
+              planDone: { type: Type.STRING, description: "MANAGEMENT PLAN DONE ✓: ONLY what is documented as completed: investigations performed, medications documented as GIVEN, IV lines, procedures, catheterization, completed consults, with ✓. A medication that is only ordered, or whose status is not documented, is NOT done." },
+              planToBeDone: { type: Type.STRING, description: "MANAGEMENT PLAN TO BE DONE □: Investigations listed or awaited AS DOCUMENTED, consults requested, planned disposition / transfer (e.g. Shift to 3rd MICU), scheduled procedures, and medications ordered but not documented as given, with □" },
               bystander: { type: Type.STRING, description: "BYSTANDER UPDATE: Exact details of WHO was counselled and WHAT was communicated (e.g. Explained in detail regarding need of ICU admission...)" },
               vitals: {
                 type: Type.STRING,
@@ -3412,6 +3412,8 @@ app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_comp
          Clinical findings ("CT Abdomen: Pericardial & pleural effusion, moderate ascites") -> Place in Provisional Diagnosis & Assessment / Investigation findings.
       4. PAST MEDICAL HISTORY: Scan all entries for "Known case of", "K/C/O", "Comorbidities", "Past Medical History". Extract every single condition with duration and home drugs (e.g., T2DM x 22y, HTN with Nephropathy, Hypothyroidism x 5y, Cushing's syndrome, Morbid Obesity, OSA).
       5. PROVISIONAL DIAGNOSIS: Look for "IMP:", "Impression:", "Differential Diagnosis:", or consultant review conclusions. Extract the explicit diagnosis (e.g., "Fluid overload state with pericardial effusion and right pleural effusion, Moderate ascites, Metabolic acidosis, Acute kidney injury").
+      5b. NEVER infer. Do not call an investigation "pending" or "awaited" unless the record says so; if only its name is listed write "result not documented". Do not infer a diagnosis, a finding, that a drug was given, or that a task is complete. Keep explicit positive AND negative findings exactly as documented. Keep every serial value (repeat VBG, repeat creatinine) with its time. Never delete or shorten text that is in the record; you may only add what is missing.
+      5c. Differentials stay labelled as differentials, never promoted to the diagnosis. Outside-hospital treatment is labelled "OSH" and kept separate from treatment given here. Do NOT repeat vitals inside the assessment.
       6. MANAGEMENT DONE ✓: Extract ALL past-tense completed actions (IV, VBG, O2 delivery, Foley catheter, CT done, Chest X-ray done, Troponin sent, Echo done, Consults done). Format with ✓.
       7. MANAGEMENT TO BE DONE □: Extract ALL future/pending actions (Shift to MICU, Critical care consultation, Trop I result awaited, NIV if O2 req increases, Monitor VBG/UO). Format with □.
       8. BYSTANDER UPDATE: Extract exact details of family counselling (WHO was told, WHAT was explained).
@@ -3422,8 +3424,10 @@ app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_comp
 
     const fullPrompt = prompt + "\n\nCRITICAL: Return strictly valid JSON containing the 'rows' array matching the specified schema fields.";
 
+    // 14 Dec 2026 (clinical-integrity audit): Claude Sonnet only. No Gemini fallback for clinical text. If Sonnet is
+    // unavailable the client keeps ErMate's own deterministic rows (the refine step is optional and never replaces them).
     let aiResponse;
-    let modelUsed;
+    const modelUsed = "claude-sonnet-4-6";
 
     try {
       aiResponse = await callClaudeSonnetOnly(
@@ -3432,20 +3436,9 @@ app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_comp
         true
       );
       if (!aiResponse) throw new Error("Claude Sonnet returned null");
-      modelUsed = "claude-3-5-sonnet";
     } catch (sonnetError) {
-      console.warn("[compile-sheet] Claude Sonnet unavailable, falling back to Gemini Pro:", sonnetError);
-      const geminiResponse = await ai.models.generateContent({
-        model: GEMINI_PRO_MODEL,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: schema as any,
-          temperature: 0.0,
-        },
-      });
-      aiResponse = JSON.parse(geminiResponse.text || "{}");
-      modelUsed = "gemini-pro-fallback";
+      console.warn("[compile-sheet] Claude Sonnet unavailable; deterministic rows are kept:", sonnetError);
+      return res.status(503).json({ success: false, error: "AI refinement unavailable — the sheet keeps ErMate's own rows.", rows: [] });
     }
 
     const result = typeof aiResponse === "string" ? JSON.parse(aiResponse) : aiResponse;

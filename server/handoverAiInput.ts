@@ -62,11 +62,23 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
         : "");
 
   const investigations = Array.isArray(p?.investigations)
-    ? p.investigations.map((i: any) => `${str(i?.testName)}: ${str(i?.result).trim() || "result pending"}`).join("\n")
+    // 14 Dec 2026 (HOV-03): a missing result is NOT "pending" — say what is documented, nothing more.
+    ? p.investigations.map((i: any) => {
+        const res = str(i?.result).trim();
+        const st = str(i?.status).trim();
+        const time = str(i?.resultTime || i?.orderTime).trim();
+        return `${str(i?.testName)}: ${res || (st ? `status ${st}, result not documented` : "result not documented")}${time ? ` [${time}]` : ""}`;
+      }).join("\n")
     : str(p?.investigationResultsSummary);
 
   const treatments = Array.isArray(p?.treatments)
-    ? p.treatments.map((t: any) => [str(t?.drugName), str(t?.dose), str(t?.route)].filter(Boolean).join(" ")).filter(Boolean).join(", ")
+    ? p.treatments.map((t: any) => {
+        const d = [str(t?.drugName), str(t?.dose), str(t?.route)].filter(Boolean).join(" ");
+        if (!d) return "";
+        const st = str(t?.status).trim();
+        const tm = str(t?.timeGiven).trim();
+        return `${d} (${st ? st : "given/ordered status not documented"}${tm ? ` ${tm}` : ""})`;
+      }).filter(Boolean).join("; ")
     : "";
 
   const notes = str(p?.rawNotes) || str(p?.chronologicalNotes) ||
@@ -90,6 +102,17 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
     done: scrub(joinLines(card?.done)),
     toBeDone: scrub(joinLines(card?.toBeDone) || p?.dispositionDetails?.observationNotes),
     sbar: scrub([sbar.situation, sbar.background, sbar.assessment, sbar.recommendation].map(str).filter(Boolean).join("\n")),
+    // 14 Dec 2026 (HOV-05): structured fields the AI used to be blind to. Copied as documented.
+    differentials: scrub([joinLines((Array.isArray(p?.differentials) ? p.differentials : []).map((d: any) => str(d?.diagnosis))), str(p?.provisionalDifferentialDiagnoses)].filter(Boolean).join("\n")),
+    procedures: scrub([str(p?.otherProcedures), joinLines((Array.isArray(p?.procedureNotes) ? p.procedureNotes : []).map((x: any) => str(x?.procedureName)))].filter(Boolean).join("\n")),
+    infusions: scrub(joinLines((Array.isArray(p?.infusions) ? p.infusions : []).map((i: any) => [str(i?.fluidName), str(i?.dose), str(i?.rate) && `@ ${str(i?.rate)}`].filter(Boolean).join(" ")))),
+    consultsRequested: scrub(joinLines(p?.dispositionAndPlan?.consultsRequested)),
+    pendingInvestigations: scrub(joinLines(p?.dispositionAndPlan?.pendingInvestigations)),
+    plannedDisposition: scrub([str(p?.dispositionDetails?.dispositionType), str(p?.dispositionAndPlan?.destinationUnit)].filter(Boolean).join(" ")),
+    managementPlan: scrub(str(p?.dispositionAndPlan?.managementPlan)),
+    secondaryAssessment: scrub(str(p?.secondaryAssessment)),
+    treatmentNotes: scrub(str(p?.treatmentNotes)),
+    outsideHospitalTreatment: scrub(joinLines(card?.outsideHospitalTreatment)),
     rawNotes: scrub(notes),
   };
 }

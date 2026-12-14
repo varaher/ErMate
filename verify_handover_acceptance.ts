@@ -175,7 +175,7 @@ t("V3 vitals tiles; a value with '?' is marked verify", () => {
 t("V3 card order: 1 PC | 2 PMH & allergy → 3 Dx | 4 Vitals → ABCDE | 5 Results → Sent + 6 Pending | 7 Treatment → 8 Disposition | Check", () => {
   const ui = readFileSync("src/components/HandoverView.tsx", "utf8");
   const order = ['"1 · Presenting complaint"', '"2 · Past history & allergies"', '"3 · Diagnosis"', '"4 · Arrival vitals"', '"ABCDE"',
-    '"5 · Results (as dictated)"', '"Sent — result awaited"', '"6 · Pending tasks"', '"7 · Treatment given / ordered"', '"8 · Disposition · Bystander"', '`⚠ Check before acting'];
+    '"5 · Results (as dictated)"', '"Listed — result not documented"', '"6 · Pending tasks"', '"7 · Treatment given / ordered"', '"8 · Disposition · Bystander"', '`⚠ Check before acting'];
   let last = -1;
   for (const o of order) { const i = ui.indexOf(o); assert.ok(i > last, `${o} out of order`); last = i; }
 });
