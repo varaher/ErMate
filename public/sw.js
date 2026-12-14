@@ -1,21 +1,20 @@
-const CACHE_NAME = 'ermate-cache-v4';
+const CACHE_NAME = 'ermate-cache-v5';
 const ASSETS_TO_CACHE = [
-  '/',
-  '/index.html',
-  '/favicon.png',
+  '/app/index.html',
+  '/favicon-v4.png',
+  '/pwa-192.png',
+  '/pwa-512.png',
+  '/pwa-maskable-512.png',
   '/icon-192.png',
   '/icon-512.png',
-  '/logo.png',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png'
+  '/logo.png'
 ];
 
-// On install, pre-cache core layout assets
+// On install, pre-cache core app shell assets (never cache the public landing page "/")
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[Service Worker] Pre-caching offline assets');
-      return cache.addAll(ASSETS_TO_CACHE).catch(err => {
+      return cache.addAll(ASSETS_TO_CACHE).catch((err) => {
         console.warn('[Service Worker] Pre-cache skipped or errored during dev build:', err);
       });
     })
@@ -37,7 +36,6 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         cacheNames.map((cache) => {
           if (cache !== CACHE_NAME) {
-            console.log('[Service Worker] Deleting obsolete cache:', cache);
             return caches.delete(cache);
           }
         })
@@ -47,21 +45,32 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Network-first falling back to cache strategy for offline stability
+// Network-first for app shell/assets; never cache "/" or static legal/pricing pages
 self.addEventListener('fetch', (event) => {
-  // Only intercept standard GET requests, ignoring other methods like POST
   if (event.request.method !== 'GET') return;
 
-  // Do not intercept or cache backend API routes, auth, /__/ namespace, or firebase triggers
   const url = event.request.url;
   if (url.includes('/api/') || url.includes('/__/') || url.includes('firestore.googleapis.com') || url.includes('identitytoolkit.googleapis.com')) {
+    return;
+  }
+
+  const parsedUrl = new URL(url);
+  if (
+    parsedUrl.pathname === '/' ||
+    parsedUrl.pathname === '/index.html' ||
+    parsedUrl.pathname === '/pricing.html' ||
+    parsedUrl.pathname === '/terms.html' ||
+    parsedUrl.pathname === '/privacy.html' ||
+    parsedUrl.pathname === '/refund.html' ||
+    parsedUrl.pathname === '/contact.html' ||
+    parsedUrl.pathname === '/about.html'
+  ) {
     return;
   }
 
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        // Cache a clone of valid static file responses
         if (networkResponse && networkResponse.status === 200 && networkResponse.type === 'basic') {
           const responseToCache = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {
@@ -71,14 +80,12 @@ self.addEventListener('fetch', (event) => {
         return networkResponse;
       })
       .catch(() => {
-        // Fallback to cache if offline
         return caches.match(event.request).then((cachedResponse) => {
           if (cachedResponse) {
             return cachedResponse;
           }
-          // If request is for a navigation page (HTML), return index.html
-          if (event.request.headers.get('accept')?.includes('text/html')) {
-            return caches.match('/index.html');
+          if (parsedUrl.pathname.startsWith('/app') && event.request.headers.get('accept')?.includes('text/html')) {
+            return caches.match('/app/index.html');
           }
         });
       })

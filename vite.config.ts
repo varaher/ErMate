@@ -12,13 +12,23 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'prompt',
         injectRegister: 'auto',
+        scope: '/',
         includeAssets: ['favicon-v4.png', 'pwa-192.png', 'pwa-512.png', 'pwa-maskable-512.png', 'icon-192.png', 'icon-512.png', 'logo.png'],
         workbox: {
           cleanupOutdatedCaches: true,
           skipWaiting: false,
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024, // 6 MiB limit for precaching main bundle
-          navigateFallback: 'index.html',
+          globPatterns: ['app/index.html', 'assets/**/*.{js,css,woff2,svg,png}', 'pwa-*.png', 'favicon-v4.png', 'logo.png'],
+          globIgnores: ['**/assets/aistudio/**', 'index.html', 'admin.html', 'pricing.html', 'terms.html', 'privacy.html', 'refund.html', 'contact.html', 'about.html'],
+          navigateFallback: '/app/index.html',
+          navigateFallbackAllowlist: [/^\/app(\/|$)/],
+          navigateFallbackDenylist: [/^\/api\//, /^\/auth\//, /^\/__\//, /^\/admin(\/|$)/, /^\/$/],
           runtimeCaching: [
+            {
+              urlPattern: ({ request, url }) =>
+                request.mode === 'navigate' && !url.pathname.startsWith('/app'),
+              handler: 'NetworkOnly',
+            },
             {
               urlPattern: /^https:\/\/(?:api\.ermate\.in|.*\.run\.app)\/api\/.*/i,
               handler: 'NetworkFirst',
@@ -51,17 +61,18 @@ export default defineConfig(() => {
               },
             },
           ],
-          navigateFallbackDenylist: [/^\/api\//, /^\/auth\//, /^\/__\//, /^\/admin(\/|$)/],
         },
         manifest: {
+          id: '/',
           name: 'ErMate',
           short_name: 'ErMate',
           description: 'The Scribe Companion for ER',
-          theme_color: '#4f46e5',
+          theme_color: '#6D28D9',
           background_color: '#ffffff',
           display: 'standalone',
           orientation: 'portrait',
-          start_url: '/',
+          scope: '/',
+          start_url: '/app/',
           icons: [
             { src: '/pwa-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
             { src: '/pwa-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
@@ -86,9 +97,10 @@ export default defineConfig(() => {
       outDir: 'dist',
       emptyOutDir: true,
       rollupOptions: {
-        // Two pages: the doctors' app and the separate admin portal (served at /admin).
+        // Two bundled app entries: the doctors' app (served at /app/) and the admin portal (served at /admin).
+        // The public landing page at / is served verbatim from public/index.html -> dist/index.html.
         input: {
-          main: path.resolve(__dirname, 'index.html'),
+          main: path.resolve(__dirname, 'app/index.html'),
           admin: path.resolve(__dirname, 'admin.html'),
         },
         output: {

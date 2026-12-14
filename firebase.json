@@ -11,6 +11,63 @@
       "port": 8085
     },
     "singleProjectMode": false
+  },
+  "hosting": {
+    "public": "dist",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**",
+      "server.cjs",
+      "server.cjs.map"
+    ],
+    "headers": [
+      {
+        "source": "/",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache" }
+        ]
+      },
+      {
+        "source": "/index.html",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache" }
+        ]
+      },
+      {
+        "source": "/app/index.html",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache" }
+        ]
+      },
+      {
+        "source": "/sw.js",
+        "headers": [
+          { "key": "Cache-Control", "value": "no-cache" },
+          { "key": "Service-Worker-Allowed", "value": "/" }
+        ]
+      },
+      {
+        "source": "/manifest.webmanifest",
+        "headers": [
+          { "key": "Content-Type", "value": "application/manifest+json" },
+          { "key": "Cache-Control", "value": "no-cache" }
+        ]
+      }
+    ],
+    "redirects": [
+      { "source": "/join", "destination": "/app/join", "type": 302 },
+      { "source": "/join/:token*", "destination": "/app/join/:token", "type": 302 },
+      { "source": "/invite", "destination": "/app/invite", "type": 302 },
+      { "source": "/invite/:token*", "destination": "/app/invite/:token", "type": 302 }
+    ],
+    "rewrites": [
+      { "source": "/", "destination": "/index.html" },
+      { "source": "/app", "destination": "/app/index.html" },
+      { "source": "/app/**", "destination": "/app/index.html" },
+      { "source": "/admin", "destination": "/admin.html" },
+      { "source": "/admin/**", "destination": "/admin.html" }
+    ]
   }
 }
 

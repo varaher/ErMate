@@ -3977,18 +3977,38 @@ async function startServer() {
   });
   const isAdminPage = (p: string) => p === "/admin" || p.startsWith("/admin/");
 
+  // Legacy deep links (team invites & QR links) redirect cleanly to /app/... preserving token & query string.
+  app.get(["/join", "/join/*", "/invite", "/invite/*"], (req, res) => {
+    return res.redirect(302, `/app${req.originalUrl}`);
+  });
+  // Canonicalize /app -> /app/ (preserving query string) so app-relative resources resolve cleanly.
+  app.get("/app", (req, res) => {
+    const qs = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
+    return res.redirect(302, `/app/${qs}`);
+  });
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { 
         middlewareMode: true,
         hmr: process.env.DISABLE_HMR !== "true" ? undefined : false,
       },
-      appType: "spa",
+      appType: "custom",
     });
     app.get(["/admin", "/admin/*"], async (req, res, next) => {
       try {
         const html = fs.readFileSync(path.join(process.cwd(), "admin.html"), "utf-8");
         res.status(200).set({ "Content-Type": "text/html" }).end(await vite.transformIndexHtml(req.originalUrl, html));
+      } catch (e) { next(e); }
+    });
+    app.get(["/", "/index.html"], (req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(path.join(process.cwd(), "public", "index.html"));
+    });
+    app.get(["/app/", "/app/*"], async (req, res, next) => {
+      try {
+        const html = fs.readFileSync(path.join(process.cwd(), "app", "index.html"), "utf-8");
+        res.status(200).set({ "Content-Type": "text/html", "Cache-Control": "no-cache" }).end(await vite.transformIndexHtml(req.originalUrl, html));
       } catch (e) { next(e); }
     });
     app.use(vite.middlewares);
@@ -3999,12 +4019,35 @@ async function startServer() {
       res.setHeader("Cache-Control", "no-store");
       res.sendFile(path.join(distPath, "admin.html"));
     });
-    app.use(express.static(distPath));
+    app.get(["/", "/index.html"], (req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+    app.use(express.static(distPath, {
+      setHeaders(res, filePath) {
+        if (
+          filePath.endsWith(".html") ||
+          filePath.endsWith("sw.js") ||
+          filePath.endsWith("manifest.webmanifest") ||
+          filePath.endsWith("manifest.json")
+        ) {
+          res.setHeader("Cache-Control", "no-cache");
+        }
+        if (filePath.endsWith("sw.js")) {
+          res.setHeader("Service-Worker-Allowed", "/");
+        }
+      },
+    }));
+    app.get(["/app/", "/app/*"], (req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
+      res.sendFile(path.join(distPath, "app", "index.html"));
+    });
     app.get("*", (req, res, next) => {
-      // Do not capture Firebase reserved /__/ namespace
-      if (req.path.startsWith("/__/")) {
+      // Do not capture Firebase reserved /__/ namespace or API routes
+      if (req.path.startsWith("/__/") || req.path.startsWith("/api/")) {
         return next();
       }
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

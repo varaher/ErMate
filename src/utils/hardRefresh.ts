@@ -240,7 +240,7 @@ export async function runHardRefresh(onPhase?: (p: HardRefreshPhase) => void): P
     // so the plain reload below fetches fresh asset links instead of a stale HTTP-cached copy.
     if (!sw.hasServiceWorker) {
       try {
-        await withTimeout(fetch("/index.html", { cache: "reload" }), SERVER_PROBE_MS, "timeout");
+        await withTimeout(fetch("/app/index.html", { cache: "reload" }), SERVER_PROBE_MS, "timeout");
       } catch {
         /* best effort */
       }
