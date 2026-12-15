@@ -184,6 +184,34 @@ function nowIso(): string {
   return new Date().toISOString();
 }
 
+// ── Team invite link (D3, 15 Dec 2026) ──────────────────────────────────────
+// One stable link per team, like a WhatsApp community link: it works until a Team Admin taps
+// Regenerate or Revoke. Admin approval of every join request stays the safety gate.
+// The raw token is kept ONLY in team_invite_links/{teamId}, a server-only collection (no client rule
+// matches it, so browsers can neither read nor write it). teamInvites keeps the hashed record as before.
+const TEAM_LINK_COLLECTION = "team_invite_links";
+/** Personal (one-email) invites still expire: 7 days. */
+const PERSONAL_INVITE_HOURS = 168;
+
+function inviteIsUsable(d: any): boolean {
+  if (!d || d.revoked) return false;
+  if (d.expiresAt && new Date(d.expiresAt) <= new Date()) return false;
+  if (typeof d.maxUses === "number" && (d.usedCount || 0) >= d.maxUses) return false;
+  return true;
+}
+
+/** The team's current link token if it can still be used, else null. Never creates anything. */
+async function currentTeamLinkToken(teamId: string): Promise<string | null> {
+  if (!teamId) return null;
+  const linkSnap = await db.collection(TEAM_LINK_COLLECTION).doc(teamId).get();
+  if (!linkSnap.exists) return null;
+  const link = linkSnap.data() || {};
+  const token = String(link.token || "");
+  if (!token) return null;
+  const inv = await db.collection("teamInvites").doc(hashInviteToken(token)).get();
+  return inv.exists && inviteIsUsable(inv.data()) ? token : null;
+}
+
 // ── GET /invite-preview/:token ───────────────────────────────────────────────
 router.get("/invite-preview/:token", async (req, res) => {
   try {
@@ -295,12 +323,30 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
       targetRole = normRole;
     }
 
+    // D3 (15 Dec 2026): the team link (no email) is reused until Regenerate / Revoke, so opening the
+    // Team tab no longer makes a new link each time. Personal one-email invites stay single-person, 7 days.
+    const isTeamLink = !invitedEmail;
+    if (isTeamLink) {
+      const existingToken = await currentTeamLinkToken(callerHospitalId);
+      if (existingToken) {
+        const existingInv = await db.collection("teamInvites").doc(hashInviteToken(existingToken)).get();
+        const ex = existingInv.data() || {};
+        return res.json({
+          success: true,
+          token: existingToken,
+          expiresAt: ex.expiresAt || null,
+          role: ex.role || targetRole,
+          hospitalName: ex.hospitalName || callerHospitalName,
+          teamName: ex.teamName || callerTeamName,
+          reused: true
+        });
+      }
+    }
+
     const token = `inv_${randomBytes(16).toString("hex")}`;
     const tokenHash = hashInviteToken(token);
-    // Requirement A.5 & G.4: Invitation link valid for exactly six hours (6 hours)
-    const hours = 6;
-    const expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
-    const uses = typeof maxUses === "number" && maxUses > 0 ? maxUses : null;
+    const expiresAt = isTeamLink ? null : new Date(Date.now() + PERSONAL_INVITE_HOURS * 3600000).toISOString();
+    const uses = !isTeamLink && typeof maxUses === "number" && maxUses > 0 ? maxUses : null;
 
     // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
     const inviteDoc: any = {
@@ -330,11 +376,20 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
 
       const batch = db.batch();
       batch.set(inviteRef, inviteDoc);
-      batch.set(teamRef, {
-        activeInviteTokenHash: tokenHash,
-        activeInviteExpiresAt: expiresAt,
-        updatedAt: nowIso()
-      }, { merge: true });
+      if (isTeamLink) {
+        batch.set(teamRef, {
+          activeInviteTokenHash: tokenHash,
+          activeInviteExpiresAt: expiresAt,
+          updatedAt: nowIso()
+        }, { merge: true });
+        batch.set(db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId), {
+          teamId: callerHospitalId,
+          token,
+          tokenHash,
+          createdAt: nowIso(),
+          createdByUid: uid
+        });
+      }
 
       // Security requirement: Never place raw invitation tokens in audit logs!
       batch.set(auditRef, {
@@ -355,6 +410,11 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
       console.warn("Batch commit fallback:", batchError.message);
       // Fallback: write doc directly
       await db.collection("teamInvites").doc(tokenHash).set(inviteDoc);
+      if (isTeamLink) {
+        await db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId).set({
+          teamId: callerHospitalId, token, tokenHash, createdAt: nowIso(), createdByUid: uid
+        }).catch(() => {});
+      }
     }
 
     return res.json({
@@ -421,6 +481,12 @@ router.post("/revoke-invite", async (req: AuthRequest, res) => {
         activeInviteExpiresAt: null,
         updatedAt: nowIso()
       }, { merge: true }).catch(() => {});
+      // D3: a revoked team link is never handed out again.
+      const linkRef = db.collection(TEAM_LINK_COLLECTION).doc(String(invite.hospitalId));
+      const linkSnap = await linkRef.get().catch(() => null);
+      if (linkSnap?.exists && linkSnap.data()?.tokenHash === (invite.tokenHash || inviteRef.id)) {
+        await linkRef.delete().catch(() => {});
+      }
     }
 
     const auditRef = db.collection("teamAuditLog").doc();
@@ -508,11 +574,10 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
       }
     }
 
-    // 2. Generate new secure 6-hour token (Requirement A.5 & G.4)
+    // 2. New team link (D3, 15 Dec 2026): valid until the next Regenerate or Revoke.
     const token = `inv_${randomBytes(16).toString("hex")}`;
     const tokenHash = hashInviteToken(token);
-    const hours = 6;
-    const expiresAt = new Date(Date.now() + hours * 3600000).toISOString();
+    const expiresAt: string | null = null;
     const now = nowIso();
 
     // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
@@ -545,6 +610,13 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
       activeInviteExpiresAt: expiresAt,
       updatedAt: now
     }, { merge: true });
+    batch.set(db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId), {
+      teamId: callerHospitalId,
+      token,
+      tokenHash,
+      createdAt: now,
+      createdByUid: uid
+    });
 
     // Security: Never place raw token in audit log
     batch.set(auditRef, {
@@ -2689,7 +2761,8 @@ router.post("/approve-hod-claim", async (req: AuthRequest, res) => {
         approvedAt: now,
         updatedAt: now,
         requestProvenance: "platform_admin_approved_hod_claim",
-        shift: "Active"
+        // P1-5 (15 Dec 2026): "" = shift not set yet. "Active" is not a shift id and showed "Shift not set · On Duty".
+        shift: ""
       },
       { merge: true }
     );
@@ -2952,10 +3025,15 @@ if (verifiedActive) {
 
 // ── POST /update-team ───────────────────────────────────────────────────────
 router.post("/update-team", async (req: AuthRequest, res) => {
+  // P0-6 (15 Dec 2026): Team Settings now saves here. The team record, the shift settings and every
+  // member's own record are updated, so Team home, invites and the roster all show the new values.
+  // The hospital name is NOT changed here (it is tied to the hospital directory and the
+  // one-team-per-hospital check); only the platform admin may correct it.
   try {
     const uid = req.user!.uid;
     const isAdmin = isPlatformAdminReq(req);
-    const { teamId, teamName, hospitalName, department, erPhysicalBedCapacity } = req.body || {};
+    const { teamId: rawTeamId, teamName, hospitalName, department, erPhysicalBedCapacity } = req.body || {};
+    const teamId = String(rawTeamId || "").trim();
 
     if (!teamId) {
       return res.status(400).json({ error: "teamId is required." });
@@ -2967,42 +3045,105 @@ router.post("/update-team", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can update team settings." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller)) {
+      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
         return res.status(403).json({ error: "Only Team Admins can update team settings." });
       }
-      const callerTeamId = caller.teamId || caller.hospitalId;
-      if (callerTeamId !== teamId) {
+      if (memberTeamId(caller) !== teamId) {
         return res.status(403).json({ error: "You are not an admin of this team." });
       }
     }
 
-    const updates: any = { updatedAt: nowIso() };
-    if (teamName && String(teamName).trim().length >= 2) {
-      updates.teamName = String(teamName).trim();
-    }
-    if (hospitalName && String(hospitalName).trim().length >= 2) {
-      updates.hospitalName = String(hospitalName).trim();
-    }
-    if (department && String(department).trim().length >= 2) {
-      updates.department = String(department).trim();
-    }
-    const parsedCap = typeof erPhysicalBedCapacity === "number" && erPhysicalBedCapacity > 0 && erPhysicalBedCapacity <= 1000
-      ? erPhysicalBedCapacity
-      : parseInt(erPhysicalBedCapacity, 10);
-    if (Number.isInteger(parsedCap) && parsedCap > 0 && parsedCap <= 1000) {
-      updates.erPhysicalBedCapacity = parsedCap;
-    }
-
     const teamRef = db.collection("teams").doc(teamId);
-    await teamRef.set(updates, { merge: true });
+    const teamSnap = await teamRef.get();
+    if (!teamSnap.exists) {
+      return res.status(404).json({ error: "Team not found." });
+    }
 
-    if (updates.erPhysicalBedCapacity || updates.teamName || updates.hospitalName) {
-      const shiftRef = db.collection("hospital_shifts").doc(teamId);
-      const shiftUpdates: any = { updatedAt: nowIso() };
-      if (updates.erPhysicalBedCapacity) shiftUpdates.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
-      if (updates.teamName) shiftUpdates.teamName = updates.teamName;
-      if (updates.hospitalName) shiftUpdates.hospital = updates.hospitalName;
-      await shiftRef.set(shiftUpdates, { merge: true }).catch(() => {});
+    const clean = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
+    const updates: any = {};
+    if (teamName !== undefined) {
+      const v = clean(teamName);
+      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Team name must be 2–100 characters." });
+      updates.teamName = v;
+    }
+    if (department !== undefined) {
+      const v = clean(department);
+      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Department must be 2–100 characters." });
+      updates.department = v;
+    }
+    if (hospitalName !== undefined && clean(hospitalName) !== clean(teamSnap.data()?.hospitalName)) {
+      if (!isAdmin) {
+        return res.status(403).json({ error: "The hospital name can't be changed from Team Settings. Contact ErMate support to correct it." });
+      }
+      const v = clean(hospitalName);
+      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Hospital name must be 2–100 characters." });
+      updates.hospitalName = v;
+    }
+    if (erPhysicalBedCapacity !== undefined && erPhysicalBedCapacity !== null && String(erPhysicalBedCapacity).trim() !== "") {
+      const cap = Number(erPhysicalBedCapacity);
+      if (!Number.isInteger(cap) || cap < 1 || cap > 1000) {
+        return res.status(400).json({ error: "ER bed capacity must be a whole number from 1 to 1000." });
+      }
+      updates.erPhysicalBedCapacity = cap;
+    }
+    if (Object.keys(updates).length === 0) {
+      return res.status(400).json({ error: "Nothing to update." });
+    }
+
+    const now = nowIso();
+    await teamRef.set({ ...updates, updatedAt: now }, { merge: true });
+
+    // Shift settings document (server write; firestore.rules lets the app keep, never change, teamName).
+    const shiftUpdates: any = { id: teamId, hospitalId: teamId, updatedAt: now, updatedByUid: uid, updatedByEmail: (req.user?.email || "").trim().toLowerCase() };
+    if (updates.erPhysicalBedCapacity) shiftUpdates.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
+    if (updates.teamName) shiftUpdates.teamName = updates.teamName;
+    shiftUpdates.hospital = String(updates.hospitalName || teamSnap.data()?.hospitalName || teamId);
+    await db.collection("hospital_shifts").doc(teamId).set(shiftUpdates, { merge: true });
+
+    // Every record of this team (by hospitalId and by teamId), and the users mirror of active members.
+    const memberPatch: any = {};
+    if (updates.teamName) memberPatch.teamName = updates.teamName;
+    if (updates.department) memberPatch.department = updates.department;
+    if (updates.hospitalName) { memberPatch.hospitalName = updates.hospitalName; memberPatch.hospital = updates.hospitalName; }
+    const userPatch: any = { ...memberPatch };
+    if (updates.erPhysicalBedCapacity) userPatch.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
+
+    let membersUpdated = 0;
+    if (Object.keys(userPatch).length > 0) {
+      const [byHospital, byTeam] = await Promise.all([
+        db.collection("team_members").where("hospitalId", "==", teamId).get(),
+        db.collection("team_members").where("teamId", "==", teamId).get()
+      ]);
+      const seen = new Set<string>();
+      const docs = [...byHospital.docs, ...byTeam.docs].filter((d: any) => (seen.has(d.id) ? false : (seen.add(d.id), true)));
+      let batch = db.batch();
+      let ops = 0;
+      const flush = async () => { if (ops > 0) { await batch.commit(); batch = db.batch(); ops = 0; } };
+      for (const d of docs) {
+        if (Object.keys(memberPatch).length > 0) {
+          batch.set(d.ref, { ...memberPatch, updatedAt: now }, { merge: true });
+          ops++;
+        }
+        if (isActiveStatus(d.data()?.status)) {
+          batch.set(db.collection("users").doc(d.id), { ...userPatch, updatedAt: now }, { merge: true });
+          ops++;
+          membersUpdated++;
+        }
+        if (ops >= 400) await flush();
+      }
+      await flush();
+    }
+
+    // The join card shows the invite's own copy of the names: keep the live team link in step.
+    if (updates.teamName || updates.department || updates.hospitalName) {
+      const activeHash = teamSnap.data()?.activeInviteTokenHash;
+      if (activeHash) {
+        const invPatch: any = {};
+        if (updates.teamName) invPatch.teamName = updates.teamName;
+        if (updates.department) invPatch.department = updates.department;
+        if (updates.hospitalName) invPatch.hospitalName = updates.hospitalName;
+        await db.collection("teamInvites").doc(String(activeHash)).set(invPatch, { merge: true }).catch(() => {});
+      }
     }
 
     const auditRef = db.collection("teamAuditLog").doc();
@@ -3013,10 +3154,11 @@ router.post("/update-team", async (req: AuthRequest, res) => {
       actorEmail: (req.user?.email || "").trim().toLowerCase(),
       teamId,
       updates,
-      createdAt: nowIso()
+      membersUpdated,
+      createdAt: now
     }).catch(() => {});
 
-    return res.json({ success: true, message: "Team settings updated successfully.", team: updates });
+    return res.json({ success: true, message: "Team settings saved.", team: updates, membersUpdated });
   } catch (error: any) {
     console.error("Error updating team:", error);
     return res.status(400).json({ error: error.message || "Failed to update team settings." });
@@ -3115,6 +3257,8 @@ router.post("/set-team-admin", async (req: AuthRequest, res) => {
 
 // ── POST /set-rota-manager (Appoint or Revoke Rota Manager — Team Admin / HOD / Platform Admin) ──
 router.post("/set-rota-manager", async (req: AuthRequest, res) => {
+  // P0-8 (15 Dec 2026): checks and writes in ONE transaction; only an active, verified member of the
+  // caller's own team can be made Rota Manager.
   try {
     const uid = req.user!.uid;
     const isAdmin = isPlatformAdminReq(req);
@@ -3124,66 +3268,58 @@ router.post("/set-rota-manager", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: "memberId is required." });
     }
 
-    const targetRef = db.collection("team_members").doc(String(memberId));
-    const targetSnap = await targetRef.get();
-    if (!targetSnap.exists) {
-      return res.status(404).json({ error: "Team member not found." });
-    }
-    const target = targetSnap.data()!;
-
-    if (!isAdmin) {
-      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
-      if (!callerSnap.exists) {
-        return res.status(403).json({ error: "Only Team Admins or HODs can assign Rota Manager permissions." });
-      }
-      const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller)) {
-        return res.status(403).json({ error: "Only Team Admins or HODs can assign Rota Manager permissions." });
-      }
-      // A Team Admin may only change rota permissions inside their own team.
-      const callerTeamId = caller.teamId || caller.hospitalId;
-      const targetTeamId = target.teamId || target.hospitalId;
-      if (!callerTeamId || callerTeamId !== targetTeamId) {
-        return res.status(403).json({ error: "Target member is not in your team." });
-      }
-    }
-
-    if (isRotaManager === true && !isActiveStatus(target.status)) {
-      return res.status(400).json({ error: "Only active members can be made Rota Manager." });
-    }
-
     const willBeRotaManager = isRotaManager === true;
-    await targetRef.update({
-      isRotaManager: willBeRotaManager,
-      rotaManager: willBeRotaManager,
-      updatedAt: nowIso()
-    });
-
+    const targetRef = db.collection("team_members").doc(String(memberId));
+    const callerRef = db.collection("team_members").doc(uid);
     const userRef = db.collection("users").doc(String(memberId));
-    await userRef.set({
-      isRotaManager: willBeRotaManager,
-      rotaManager: willBeRotaManager,
-      updatedAt: nowIso()
-    }, { merge: true }).catch(() => {});
-
     const auditRef = db.collection("teamAuditLog").doc();
-    await auditRef.set({
-      id: auditRef.id,
-      eventType: willBeRotaManager ? "ROTA_MANAGER_APPOINTED" : "ROTA_MANAGER_REVOKED",
-      actorUid: uid,
-      actorEmail: (req.user?.email || "").trim().toLowerCase(),
-      targetUid: String(memberId),
-      createdAt: nowIso()
-    }).catch(() => {});
+
+    await db.runTransaction(async (tx) => {
+      const targetSnap = await tx.get(targetRef);
+      if (!targetSnap.exists) throw new Error("Team member not found.");
+      const target = targetSnap.data()!;
+      const teamId = memberTeamId(target);
+
+      if (!isAdmin) {
+        const callerSnap = await tx.get(callerRef);
+        const caller = callerSnap.exists ? callerSnap.data()! : null;
+        if (!caller || !isTeamAdmin(caller) || caller.membershipVerified !== true) {
+          throw new Error("Only Team Admins can assign Rota Manager permissions.");
+        }
+        if (!teamId || memberTeamId(caller) !== teamId) {
+          throw new Error("Target member is not in your team.");
+        }
+      }
+
+      if (willBeRotaManager && (!isActiveStatus(target.status) || target.membershipVerified !== true)) {
+        throw new Error("Only active, approved members can be made Rota Manager.");
+      }
+
+      const now = nowIso();
+      tx.update(targetRef, { isRotaManager: willBeRotaManager, rotaManager: willBeRotaManager, updatedAt: now });
+      tx.set(userRef, { isRotaManager: willBeRotaManager, rotaManager: willBeRotaManager, updatedAt: now }, { merge: true });
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: willBeRotaManager ? "ROTA_MANAGER_APPOINTED" : "ROTA_MANAGER_REVOKED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        targetUid: String(memberId),
+        targetEmail: target.email || "",
+        teamId,
+        createdAt: now
+      });
+    });
 
     return res.json({
       success: true,
-      message: willBeRotaManager ? "Member appointed as Rota Manager." : "Rota Manager permission revoked.",
+      message: willBeRotaManager ? "Member appointed as Rota Manager." : "Rota Manager permission removed.",
       isRotaManager: willBeRotaManager
     });
   } catch (error: any) {
     console.error("Error setting rota manager:", error);
-    return res.status(400).json({ error: error.message || "Failed to update rota manager role." });
+    const message = error?.message || "Failed to update rota manager role.";
+    const status = /Only Team Admins|not in your team/.test(message) ? 403 : /not found/i.test(message) ? 404 : 400;
+    return res.status(status).json({ error: message });
   }
 });
 
@@ -3403,7 +3539,8 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
         createdAt: now,
         updatedAt: now,
         requestProvenance: "create_team",
-        shift: "Active"
+        // P1-5 (15 Dec 2026): "" = shift not set yet (the team sets its own shift short forms first).
+        shift: ""
       });
 
       // 3. User document update (do not elevate to hospital team premium!)
