@@ -77,13 +77,13 @@ ok(/\{canEditShifts \|\| isSelf \? \(\n\s*<select/.test(board), "P1-7 app: colle
 
 // ── D3 / P1-8 invite link ──
 const ci = section(routes, 'router.post("/create-invite"', "// ── POST /revoke-invite");
-ok(/currentTeamLinkToken\(callerHospitalId\)/.test(ci) && /reused: true/.test(ci), "D3 server: team link reused, not re-made");
+ok(/tx\.get\(linkRef\)/.test(ci) && /reused: true/.test(ci), "D3 server: team link reused, not re-made");
 ok(/isTeamLink \? null/.test(ci), "D3 server: team link has no time limit");
 ok(/PERSONAL_INVITE_HOURS = 168/.test(routes), "D3 server: personal invites 7 days");
 const rg = section(routes, 'router.post("/regenerate-invite"', "// ── POST /accept-invite");
 ok(/const expiresAt: string \| null = null;/.test(rg) && /TEAM_LINK_COLLECTION/.test(rg), "D3 server: new link stored, no time limit");
 const rv = section(routes, 'router.post("/revoke-invite"', "// ── POST /regenerate-invite");
-ok(/linkRef\.delete\(\)/.test(rv), "D3 server: revoked link is never handed out again");
+ok(/tx\.delete\(linkRef\)/.test(rv), "D3 server: revoked link is never handed out again");
 ok(!/expiresHours = 6/.test(svc) && !/: 10,\n\s*role: params\.role/.test(svc), "D3 app: no 6-hour / 10-use team link request");
 
 // ── P1-9 join ──

@@ -57,7 +57,7 @@ const localShared = mk();
   t("join status compares TEAM IDs, never hospital names", /myTeam === inviteTeam/.test(js) && !/hospitalName/.test(js.replace(/myTeamName[^\n]*/g, "")));
   t("admins are told even before anyone opens Team (alert after save)", /if \(ji\) await notifyAdminsOfJoinRequest/.test(accept));
   const svcSrc = readFileSync("src/services/teamInviteService.ts", "utf8");
-  t("client shows 'sent' only when the server confirms THIS team's pending record", /d\.teamId !== teamId/.test(svcSrc) && /d\?\.status !== "pending_approval"/.test(svcSrc));
+  t("client shows 'sent' only when the server confirms THIS team's pending record", /(d\.teamId !== teamId|String\(d\?\.teamId \|\| ""\)\.trim\(\) !== expectedTeamId)/.test(svcSrc) && /(d\?\.)?status !== "pending_approval"/.test(svcSrc));
   const app = readFileSync("src/App.tsx", "utf8");
   t("ROOT CAUSE 1 fixed: no hospital-NAME check decides whether the doctor can request", /\{isLoggedIn && activeInviteToken && \(\s*<JoinTeamSheet/.test(app) && /\{false && initialHospital && \(/.test(app));
   t("ROOT CAUSE 2 fixed: invite kept across tabs (localStorage), not cleared on network errors", /savePendingInvite\(token/.test(app) && /loadPendingInvite\(\)/.test(app) && /result\.ok === false && result\.kind === "invalid"/.test(app));

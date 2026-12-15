@@ -144,19 +144,40 @@ const ADMIN_FLAGS_ON = { isTeamAdmin: true, teamRole: "admin" };
 const HOD_KEEPS_ADMIN_MSG =
   "An HOD is always a Team Admin. Change their designation from HOD first, then remove admin.";
 
-/** Throws unless at least one OTHER active Team Admin exists in the team. Call inside a transaction, before any write. */
-async function assertAnotherAdminInTx(tx: any, teamId: string, excludeUid: string): Promise<void> {
+/**
+ * TEAM-A08 (15 Dec 2026): ONE count for every "last Team Admin" check (change admin, change role,
+ * remove member, leave). Looks at records filed by hospitalId AND by teamId, and counts only OTHER
+ * members who are active AND approved (membershipVerified) — an unapproved admin flag never counts.
+ * Call inside a transaction, before any write.
+ */
+async function countOtherVerifiedInTx(tx: any, teamId: string, excludeUid: string): Promise<{ otherAdmins: number; otherActive: number }> {
   if (!teamId) throw new Error("Team not found for this member.");
   const byHospitalId = await tx.get(db.collection("team_members").where("hospitalId", "==", teamId));
   const byTeamId = await tx.get(db.collection("team_members").where("teamId", "==", teamId));
   const seen = new Set<string>();
-  let others = 0;
+  let otherAdmins = 0;
+  let otherActive = 0;
   for (const d of [...byHospitalId.docs, ...byTeamId.docs]) {
     if (seen.has(d.id)) continue;
     seen.add(d.id);
-    if (d.id !== excludeUid && isTeamAdmin(d.data())) others++;
+    if (d.id === excludeUid) continue;
+    const m = d.data();
+    if (!isActiveStatus(m?.status) || m?.membershipVerified !== true) continue;
+    // Fail closed: a record whose hospitalId and teamId disagree, or that belongs to another team,
+    // is never counted as a replacement.
+    const hid = String(m?.hospitalId || "").trim();
+    const tid = String(m?.teamId || "").trim();
+    if ((hid && tid && hid !== tid) || memberTeamId(m) !== teamId) continue;
+    otherActive++;
+    if (isTeamAdmin(m)) otherAdmins++;
   }
-  if (others === 0) {
+  return { otherAdmins, otherActive };
+}
+
+/** Throws unless at least one OTHER active, approved Team Admin exists in the team. Call inside a transaction, before any write. */
+async function assertAnotherAdminInTx(tx: any, teamId: string, excludeUid: string): Promise<void> {
+  const { otherAdmins } = await countOtherVerifiedInTx(tx, teamId, excludeUid);
+  if (otherAdmins === 0) {
     throw new Error("Cannot remove the only Team Admin. Appoint another Team Admin first.");
   }
 }
@@ -193,23 +214,42 @@ const TEAM_LINK_COLLECTION = "team_invite_links";
 /** Personal (one-email) invites still expire: 7 days. */
 const PERSONAL_INVITE_HOURS = 168;
 
+/**
+ * TEAM-A03 (15 Dec 2026): re-read the caller's own membership INSIDE the transaction and confirm
+ * they are an active, approved Team Admin of exactly this team. Throws (http 403) otherwise.
+ * Platform admin skips this check.
+ */
+async function assertTeamAdminOfInTx(tx: any, uid: string, teamId: string, isPlatformAdmin: boolean, action: string): Promise<void> {
+  if (isPlatformAdmin) return;
+  const snap = await tx.get(db.collection("team_members").doc(uid));
+  const m = snap.exists ? snap.data() || {} : null;
+  if (!m || !isTeamAdmin(m) || m.membershipVerified !== true || !teamId || memberTeamId(m) !== teamId) {
+    throw Object.assign(new Error(`Only Team Admins of this team can ${action}.`), { http: 403 });
+  }
+}
+
+/**
+ * TEAM-A03 (15 Dec 2026): a reusable team link (no email) is usable only while it is the team's
+ * CURRENT link. A link replaced by "New link" (or left over from an old race) is refused even if its
+ * own record still looks valid. Legacy links made before 15 Dec (they carry a 6-hour expiry) still
+ * work until they expire, but only while the team has no newer current link.
+ * Personal one-email invites are not affected.
+ */
+function teamLinkIsCurrent(invite: any, inviteDocId: string, rawToken: string, team: any | null): boolean {
+  if (!invite || invite.invitedEmail) return true;
+  const current = String(team?.activeInviteTokenHash || "");
+  const legacyRaw = String(team?.activeInviteToken || "");
+  if (current) return current === String(invite.tokenHash || inviteDocId);
+  if (legacyRaw) return legacyRaw === rawToken;
+  return !!invite.expiresAt; // no current link recorded: only time-limited legacy links
+}
+const SUPERSEDED_LINK_MSG = "This invite link has been replaced by a newer one. Ask your Team Admin for the current link.";
+
 function inviteIsUsable(d: any): boolean {
   if (!d || d.revoked) return false;
   if (d.expiresAt && new Date(d.expiresAt) <= new Date()) return false;
   if (typeof d.maxUses === "number" && (d.usedCount || 0) >= d.maxUses) return false;
   return true;
-}
-
-/** The team's current link token if it can still be used, else null. Never creates anything. */
-async function currentTeamLinkToken(teamId: string): Promise<string | null> {
-  if (!teamId) return null;
-  const linkSnap = await db.collection(TEAM_LINK_COLLECTION).doc(teamId).get();
-  if (!linkSnap.exists) return null;
-  const link = linkSnap.data() || {};
-  const token = String(link.token || "");
-  if (!token) return null;
-  const inv = await db.collection("teamInvites").doc(hashInviteToken(token)).get();
-  return inv.exists && inviteIsUsable(inv.data()) ? token : null;
 }
 
 // ── GET /invite-preview/:token ───────────────────────────────────────────────
@@ -237,6 +277,14 @@ router.get("/invite-preview/:token", async (req, res) => {
     }
     if (typeof data.maxUses === "number" && (data.usedCount || 0) >= data.maxUses) {
       return res.status(400).json({ error: "Invite usage limit exceeded." });
+    }
+    // TEAM-A03: a replaced team link is not shown as joinable.
+    {
+      const previewTeamId = String(data.teamId || data.hospitalId || "");
+      const teamSnapPv = previewTeamId ? await db.collection("teams").doc(previewTeamId).get() : null;
+      if (!teamLinkIsCurrent(data, inviteDoc.id, cleanToken, teamSnapPv?.exists ? teamSnapPv.data() : null)) {
+        return res.status(400).json({ error: SUPERSEDED_LINK_MSG });
+      }
     }
 
     // Join screen card (4 Dec 2026): like a group invite — name, how many members, who runs it, link limits.
@@ -275,7 +323,7 @@ router.use(requireAuth);
 
 router.post("/create-invite", async (req: AuthRequest, res) => {
   try {
-    const { invitedEmail, role, maxUses, expiresHours, hospitalId, hospitalName } = req.body || {};
+    const { invitedEmail, role, maxUses, expiresHours, hospitalId, hospitalName, noCreateAfterRevoke } = req.body || {};
     const uid = req.user!.uid;
     const isAdmin = isPlatformAdminReq(req);
 
@@ -290,10 +338,10 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can create invites." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller)) {
+      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
         return res.status(403).json({ error: "Only Team Admins can create invites." });
       }
-      callerHospitalId = caller.hospitalId;
+      callerHospitalId = memberTeamId(caller); // canonical team id (teamId, else hospitalId)
       callerHospitalName = caller.hospitalName || caller.hospital || "";
       callerTeamName = caller.teamName || callerHospitalName;
       callerDepartment = caller.department || "Emergency Medicine";
@@ -325,74 +373,77 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
 
     // D3 (15 Dec 2026): the team link (no email) is reused until Regenerate / Revoke, so opening the
     // Team tab no longer makes a new link each time. Personal one-email invites stay single-person, 7 days.
+    // TEAM-A03 / A05 (15 Dec 2026): read-the-current-link and create-a-new-one happen in ONE transaction
+    // (two admins at the same moment get the same link), and the invite, team record, link record and
+    // audit entry are written together or not at all.
     const isTeamLink = !invitedEmail;
-    if (isTeamLink) {
-      const existingToken = await currentTeamLinkToken(callerHospitalId);
-      if (existingToken) {
-        const existingInv = await db.collection("teamInvites").doc(hashInviteToken(existingToken)).get();
-        const ex = existingInv.data() || {};
-        return res.json({
-          success: true,
-          token: existingToken,
-          expiresAt: ex.expiresAt || null,
-          role: ex.role || targetRole,
-          hospitalName: ex.hospitalName || callerHospitalName,
-          teamName: ex.teamName || callerTeamName,
-          reused: true
-        });
-      }
-    }
+    const invitedEmailClean = invitedEmail ? String(invitedEmail).trim().toLowerCase() : null;
+    const teamRef = db.collection("teams").doc(callerHospitalId);
+    const linkRef = db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId);
 
-    const token = `inv_${randomBytes(16).toString("hex")}`;
-    const tokenHash = hashInviteToken(token);
-    const expiresAt = isTeamLink ? null : new Date(Date.now() + PERSONAL_INVITE_HOURS * 3600000).toISOString();
-    const uses = !isTeamLink && typeof maxUses === "number" && maxUses > 0 ? maxUses : null;
-
-    // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
-    const inviteDoc: any = {
-      id: tokenHash,
-      tokenHash,
-      teamId: callerHospitalId,
-      hospitalId: callerHospitalId,
-      hospitalName: callerHospitalName,
-      teamName: callerTeamName,
-      department: callerDepartment,
-      role: targetRole,
-      invitedEmail: invitedEmail ? String(invitedEmail).trim().toLowerCase() : null,
-      maxUses: uses,
-      usedCount: 0,
-      revoked: false,
-      isReusable: true,
-      expiresAt,
-      createdAt: nowIso(),
-      createdByUid: uid,
-      createdByPlatformAdmin: isAdmin
-    };
-
-    try {
-      const inviteRef = db.collection("teamInvites").doc(tokenHash);
-      const auditRef = db.collection("teamAuditLog").doc();
-      const teamRef = db.collection("teams").doc(callerHospitalId);
-
-      const batch = db.batch();
-      batch.set(inviteRef, inviteDoc);
+    const result = await db.runTransaction(async (tx) => {
+      // TEAM-A03: permission re-checked inside the transaction.
+      await assertTeamAdminOfInTx(tx, uid, callerHospitalId, isAdmin, "create invites");
       if (isTeamLink) {
-        batch.set(teamRef, {
-          activeInviteTokenHash: tokenHash,
-          activeInviteExpiresAt: expiresAt,
-          updatedAt: nowIso()
-        }, { merge: true });
-        batch.set(db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId), {
-          teamId: callerHospitalId,
-          token,
-          tokenHash,
-          createdAt: nowIso(),
-          createdByUid: uid
-        });
+        const linkSnap = await tx.get(linkRef);
+        const teamSnap = await tx.get(teamRef);
+        const team = teamSnap.exists ? teamSnap.data() || {} : null;
+        const existingToken = linkSnap.exists ? String(linkSnap.data()?.token || "") : "";
+        if (existingToken) {
+          const exHash = hashInviteToken(existingToken);
+          const exSnap = await tx.get(db.collection("teamInvites").doc(exHash));
+          if (exSnap.exists && inviteIsUsable(exSnap.data()) && teamLinkIsCurrent(exSnap.data(), exHash, existingToken, team)) {
+            const ex = exSnap.data() || {};
+            return {
+              token: existingToken,
+              expiresAt: ex.expiresAt || null,
+              role: ex.role || targetRole,
+              hospitalName: ex.hospitalName || callerHospitalName,
+              teamName: ex.teamName || callerTeamName,
+              reused: true
+            };
+          }
+        }
+        // After an explicit Revoke, opening the Team screen must NOT quietly make a new link.
+        // The app asks with noCreateAfterRevoke; only "New link" (regenerate) makes one.
+        if (noCreateAfterRevoke === true && team?.inviteLinkRevokedAt) {
+          return { token: null, expiresAt: null, role: targetRole, hospitalName: callerHospitalName, teamName: callerTeamName, reused: false, revoked: true };
+        }
       }
 
+      const token = `inv_${randomBytes(16).toString("hex")}`;
+      const tokenHash = hashInviteToken(token);
+      const expiresAt = isTeamLink ? null : new Date(Date.now() + PERSONAL_INVITE_HOURS * 3600000).toISOString();
+      const uses = !isTeamLink && typeof maxUses === "number" && maxUses > 0 ? maxUses : null;
+      const now = nowIso();
+
+      // Requirement G.2: hashed token in teamInvites; the raw team-link token only in the server-only link record.
+      tx.set(db.collection("teamInvites").doc(tokenHash), {
+        id: tokenHash,
+        tokenHash,
+        teamId: callerHospitalId,
+        hospitalId: callerHospitalId,
+        hospitalName: callerHospitalName,
+        teamName: callerTeamName,
+        department: callerDepartment,
+        role: targetRole,
+        invitedEmail: invitedEmailClean,
+        maxUses: uses,
+        usedCount: 0,
+        revoked: false,
+        isReusable: true,
+        expiresAt,
+        createdAt: now,
+        createdByUid: uid,
+        createdByPlatformAdmin: isAdmin
+      });
+      if (isTeamLink) {
+        tx.set(teamRef, { activeInviteTokenHash: tokenHash, activeInviteExpiresAt: expiresAt, updatedAt: now }, { merge: true });
+        tx.set(linkRef, { teamId: callerHospitalId, token, tokenHash, createdAt: now, createdByUid: uid });
+      }
       // Security requirement: Never place raw invitation tokens in audit logs!
-      batch.set(auditRef, {
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
         id: auditRef.id,
         eventType: "TEAM_INVITE_CREATED",
         actorUid: uid,
@@ -400,32 +451,17 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
         actorType: isAdmin ? "platform_admin" : "team_admin",
         hospitalId: callerHospitalId,
         hospitalName: callerHospitalName,
-        targetEmail: invitedEmail ? String(invitedEmail).trim().toLowerCase() : null,
+        targetEmail: invitedEmailClean,
         targetRole: targetRole,
-        expiresAt: expiresAt,
-        createdAt: nowIso()
+        expiresAt,
+        createdAt: now
       });
-      await batch.commit();
-    } catch (batchError: any) {
-      console.warn("Batch commit fallback:", batchError.message);
-      // Fallback: write doc directly
-      await db.collection("teamInvites").doc(tokenHash).set(inviteDoc);
-      if (isTeamLink) {
-        await db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId).set({
-          teamId: callerHospitalId, token, tokenHash, createdAt: nowIso(), createdByUid: uid
-        }).catch(() => {});
-      }
-    }
-
-    return res.json({
-      success: true,
-      token,
-      expiresAt,
-      role: targetRole,
-      hospitalName: callerHospitalName,
-      teamName: callerTeamName
+      return { token, expiresAt, role: targetRole, hospitalName: callerHospitalName, teamName: callerTeamName, reused: false };
     });
+
+    return res.json({ success: true, ...result });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message });
     console.error("Error creating invite:", error);
     return res.status(400).json({ error: error.message || "Failed to create invite." });
   }
@@ -461,46 +497,54 @@ router.post("/revoke-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can revoke invites." });
       }
       const caller = callerSnap.data!;
-      const callerTeamId = caller.teamId || caller.hospitalId;
-      if (!isTeamAdmin(caller) || callerTeamId !== invite.hospitalId) {
+      if (!isTeamAdmin(caller) || caller.membershipVerified !== true || memberTeamId(caller) !== String(invite.teamId || invite.hospitalId || "")) {
         return res.status(403).json({ error: "You are not authorized to revoke invites for this team." });
       }
     }
 
-    await inviteRef.update({
-      revoked: true,
-      revokedAt: nowIso(),
-      revokedByUid: uid
-    });
+    // TEAM-A04 (15 Dec 2026): revoking a personal one-email invite never touches the team link.
+    // The team record and the server link record are cleared only when THIS is the current team link.
+    // TEAM-A03: everything (revoke + team record + link record + audit) in one transaction.
+    const revokedHash = String(invite.tokenHash || inviteRef.id);
+    await db.runTransaction(async (tx) => {
+      const teamId = String(invite.teamId || invite.hospitalId || "");
+      // TEAM-A03: permission re-checked inside the transaction.
+      await assertTeamAdminOfInTx(tx, uid, teamId, isAdmin, "revoke invites");
+      const teamRef = teamId ? db.collection("teams").doc(teamId) : null;
+      const linkRef = teamId ? db.collection(TEAM_LINK_COLLECTION).doc(teamId) : null;
+      const teamSnap = teamRef ? await tx.get(teamRef) : null;
+      const linkSnap = linkRef ? await tx.get(linkRef) : null;
+      const now = nowIso();
 
-    if (invite.hospitalId) {
-      const teamRef = db.collection("teams").doc(invite.hospitalId);
-      await teamRef.set({
-        activeInviteToken: null,
-        activeInviteTokenHash: null,
-        activeInviteExpiresAt: null,
-        updatedAt: nowIso()
-      }, { merge: true }).catch(() => {});
-      // D3: a revoked team link is never handed out again.
-      const linkRef = db.collection(TEAM_LINK_COLLECTION).doc(String(invite.hospitalId));
-      const linkSnap = await linkRef.get().catch(() => null);
-      if (linkSnap?.exists && linkSnap.data()?.tokenHash === (invite.tokenHash || inviteRef.id)) {
-        await linkRef.delete().catch(() => {});
+      tx.update(inviteRef, { revoked: true, revokedAt: now, revokedByUid: uid });
+
+      const team = teamSnap?.exists ? teamSnap.data() || {} : null;
+      const isCurrentTeamLink = !!team && (
+        String(team.activeInviteTokenHash || "") === revokedHash ||
+        (!!team.activeInviteToken && String(team.activeInviteToken) === rawToken)
+      );
+      if (teamRef && isCurrentTeamLink) {
+        // inviteLinkRevokedAt: the admin chose to have no link; the Team screen will not make one by itself.
+        tx.set(teamRef, { activeInviteToken: null, activeInviteTokenHash: null, activeInviteExpiresAt: null, inviteLinkRevokedAt: now, updatedAt: now }, { merge: true });
       }
-    }
-
-    const auditRef = db.collection("teamAuditLog").doc();
-    await auditRef.set({
-      id: auditRef.id,
-      eventType: "TEAM_INVITE_REVOKED",
-      actorUid: uid,
-      actorEmail: (req.user?.email || "").trim().toLowerCase(),
-      hospitalId: invite.hospitalId,
-      createdAt: nowIso()
-    }).catch(() => {});
+      if (linkRef && linkSnap?.exists && String(linkSnap.data()?.tokenHash || "") === revokedHash) {
+        tx.delete(linkRef);
+      }
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: "TEAM_INVITE_REVOKED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        hospitalId: invite.hospitalId,
+        teamLink: isCurrentTeamLink,
+        createdAt: now
+      });
+    });
 
     return res.json({ success: true, message: "Invitation link revoked successfully." });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message });
     console.error("Error revoking invite:", error);
     return res.status(400).json({ error: error.message || "Failed to revoke invitation." });
   }
@@ -524,10 +568,10 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller)) {
+      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
         return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
       }
-      callerHospitalId = caller.teamId || caller.hospitalId;
+      callerHospitalId = memberTeamId(caller);
       callerHospitalName = caller.hospitalName || caller.hospital || "";
       callerTeamName = caller.teamName || callerHospitalName;
       callerDepartment = caller.department || "Emergency Medicine";
@@ -552,85 +596,73 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
       return res.status(400).json({ error: "Could not resolve team ID for invitation regeneration." });
     }
 
-    // 1. Revoke existing active invite for this team
+    // TEAM-A03 (15 Dec 2026): revoke the old link(s) and make the new one in ONE transaction,
+    // so two admins tapping "New link" together can never leave two working links.
+    // New team link (D3): valid until the next Regenerate or Revoke.
     const teamRef = db.collection("teams").doc(callerHospitalId);
-    const teamSnap = await teamRef.get();
-    if (teamSnap.exists) {
-      const oldHash = teamSnap.data()?.activeInviteTokenHash;
-      const oldToken = teamSnap.data()?.activeInviteToken;
-      if (oldHash) {
-        await db.collection("teamInvites").doc(oldHash).update({
-          revoked: true,
-          revokedAt: nowIso(),
-          revokedByUid: uid
-        }).catch(() => {});
-      }
-      if (oldToken) {
-        await db.collection("teamInvites").doc(oldToken).update({
-          revoked: true,
-          revokedAt: nowIso(),
-          revokedByUid: uid
-        }).catch(() => {});
-      }
-    }
-
-    // 2. New team link (D3, 15 Dec 2026): valid until the next Regenerate or Revoke.
+    const linkRef = db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId);
     const token = `inv_${randomBytes(16).toString("hex")}`;
     const tokenHash = hashInviteToken(token);
     const expiresAt: string | null = null;
-    const now = nowIso();
 
-    // Requirement G.2: Replace plaintext token persistence with securely hashed token storage
-    const inviteDoc: any = {
-      id: tokenHash,
-      tokenHash,
-      teamId: callerHospitalId,
-      hospitalId: callerHospitalId,
-      hospitalName: callerHospitalName,
-      teamName: callerTeamName,
-      department: callerDepartment,
-      role: role || "resident",
-      maxUses: null,
-      usedCount: 0,
-      revoked: false,
-      isReusable: true,
-      expiresAt,
-      createdAt: now,
-      createdByUid: uid,
-      createdByPlatformAdmin: isAdmin
-    };
+    await db.runTransaction(async (tx) => {
+      // TEAM-A03: permission re-checked inside the transaction.
+      await assertTeamAdminOfInTx(tx, uid, callerHospitalId, isAdmin, "make a new invite link");
+      const teamSnap = await tx.get(teamRef);
+      const linkSnap = await tx.get(linkRef);
+      const oldIds = new Set<string>();
+      if (teamSnap.exists) {
+        const t = teamSnap.data() || {};
+        if (t.activeInviteTokenHash) oldIds.add(String(t.activeInviteTokenHash));
+        if (t.activeInviteToken) oldIds.add(String(t.activeInviteToken));
+      }
+      if (linkSnap.exists && linkSnap.data()?.tokenHash) oldIds.add(String(linkSnap.data()!.tokenHash));
+      const oldRefs = [...oldIds].map((id) => db.collection("teamInvites").doc(id));
+      const oldSnaps = await Promise.all(oldRefs.map((r) => tx.get(r)));
 
-    const inviteRef = db.collection("teamInvites").doc(tokenHash);
-    const auditRef = db.collection("teamAuditLog").doc();
+      const now = nowIso();
+      oldSnaps.forEach((snap, i) => {
+        if (snap.exists && snap.data()?.revoked !== true) {
+          tx.update(oldRefs[i], { revoked: true, revokedAt: now, revokedByUid: uid });
+        }
+      });
 
-    const batch = db.batch();
-    batch.set(inviteRef, inviteDoc);
-    batch.set(teamRef, {
-      activeInviteTokenHash: tokenHash,
-      activeInviteExpiresAt: expiresAt,
-      updatedAt: now
-    }, { merge: true });
-    batch.set(db.collection(TEAM_LINK_COLLECTION).doc(callerHospitalId), {
-      teamId: callerHospitalId,
-      token,
-      tokenHash,
-      createdAt: now,
-      createdByUid: uid
+      // Requirement G.2: hashed token in teamInvites; the raw token only in the server-only link record.
+      tx.set(db.collection("teamInvites").doc(tokenHash), {
+        id: tokenHash,
+        tokenHash,
+        teamId: callerHospitalId,
+        hospitalId: callerHospitalId,
+        hospitalName: callerHospitalName,
+        teamName: callerTeamName,
+        department: callerDepartment,
+        role: role || "resident",
+        maxUses: null,
+        usedCount: 0,
+        revoked: false,
+        isReusable: true,
+        expiresAt,
+        createdAt: now,
+        createdByUid: uid,
+        createdByPlatformAdmin: isAdmin
+      });
+      tx.set(teamRef, { activeInviteToken: null, activeInviteTokenHash: tokenHash, activeInviteExpiresAt: expiresAt, inviteLinkRevokedAt: null, updatedAt: now }, { merge: true });
+      tx.set(linkRef, { teamId: callerHospitalId, token, tokenHash, createdAt: now, createdByUid: uid });
+
+      // Security: Never place raw token in audit log
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
+        id: auditRef.id,
+        eventType: "TEAM_INVITE_REGENERATED",
+        actorUid: uid,
+        actorEmail: (req.user?.email || "").trim().toLowerCase(),
+        actorType: isAdmin ? "platform_admin" : "team_admin",
+        hospitalId: callerHospitalId,
+        revokedCount: oldSnaps.filter((x) => x.exists).length,
+        expiresAt,
+        createdAt: now
+      });
     });
-
-    // Security: Never place raw token in audit log
-    batch.set(auditRef, {
-      id: auditRef.id,
-      eventType: "TEAM_INVITE_REGENERATED",
-      actorUid: uid,
-      actorEmail: (req.user?.email || "").trim().toLowerCase(),
-      actorType: isAdmin ? "platform_admin" : "team_admin",
-      hospitalId: callerHospitalId,
-      expiresAt,
-      createdAt: now
-    });
-
-    await batch.commit();
 
     return res.json({
       success: true,
@@ -641,6 +673,7 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
       message: "New invitation link generated successfully."
     });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message });
     console.error("Error regenerating invite:", error);
     return res.status(400).json({ error: error.message || "Failed to regenerate invitation." });
   }
@@ -796,6 +829,14 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
       if (currentInv.expiresAt && new Date(currentInv.expiresAt) <= new Date()) throw new Error("Invite expired.");
       if (typeof currentInv.maxUses === "number" && (currentInv.usedCount || 0) >= currentInv.maxUses) {
         throw new Error("Invite usage limit reached.");
+      }
+      // TEAM-A03: a replaced team link cannot be used, even if its own record still looks valid.
+      if (!currentInv.invitedEmail) {
+        const invTeamId = String(currentInv.teamId || currentInv.hospitalId || "");
+        const invTeamSnap = invTeamId ? await tx.get(db.collection("teams").doc(invTeamId)) : null;
+        if (!teamLinkIsCurrent(currentInv, inviteRef.id, rawToken, invTeamSnap?.exists ? invTeamSnap.data() : null)) {
+          throw new Error(SUPERSEDED_LINK_MSG);
+        }
       }
 
       if (currentInv.invitedEmail) {
@@ -983,6 +1024,8 @@ router.post("/request-join", async (req: AuthRequest, res) => {
     }
 
     const memberRef = db.collection("team_members").doc(uid);
+    // TEAM-A06 (15 Dec 2026): set when this doctor is already waiting for THIS team (nothing new written).
+    let alreadyPendingHere = false;
 
     let safeRole = "resident";
     if (role) {
@@ -1005,7 +1048,17 @@ router.post("/request-join", async (req: AuthRequest, res) => {
         }
 
         if (current.status === "pending_approval") {
-          return;
+          // TEAM-A06: waiting for this same team → say so, change nothing, notify nobody.
+          // Waiting for ANOTHER team → refuse clearly (cancel that request first), like the invite-link path.
+          if (memberTeamId(current) === requestedHospitalId) {
+            alreadyPendingHere = true;
+            return;
+          }
+          const otherTeam = String(current.teamName || current.hospitalName || "another team");
+          throw Object.assign(
+            new Error(`You already asked to join ${otherTeam}. Cancel that request first.`),
+            { code: "PENDING_OTHER", otherTeam }
+          );
         }
 
         const historyRef = memberRef.collection("history").doc();
@@ -1090,11 +1143,16 @@ tx.set(
   }
 );
 });
+    if (alreadyPendingHere) {
+      return res.json({ success: true, outcome: "already_pending", status: "pending_approval", teamId: requestedHospitalId, teamName: requestedTeamName || requestedHospitalName, message: "Your request is already waiting for the Team Admin." });
+    }
+    // Only a genuinely new request reaches the admins.
     await notifyAdminsOfJoinRequest(requestedHospitalId, requestedTeamName || requestedHospitalName, { uid, name: String(req.user!.name || email.split("@")[0]), role: String(safeRole || "") });
-    return res.json({ success: true });
+    return res.json({ success: true, outcome: "requested", status: "pending_approval", teamId: requestedHospitalId, teamName: requestedTeamName || requestedHospitalName });
   } catch (error: any) {
-    console.error("Error requesting to join:", error);
-    return res.status(400).json({ error: error.message || "Failed to submit join request." });
+    console.error("Error requesting to join:", error?.code || "", error?.message || error);
+    const code = error?.code === "PENDING_OTHER" ? error.code : undefined;
+    return res.status(code ? 409 : 400).json({ error: error.message || "Failed to submit join request.", code, otherTeam: error?.otherTeam });
   }
 });
 // ── POST /cancel-request ────────────────────────────────────────────────────
@@ -2377,27 +2435,9 @@ router.post("/remove-member", async (req: AuthRequest, res) => {
        * Never leave a team without an active Team Admin.
        */
       if (isTeamAdmin(target)) {
-        const targetTeamId = target.teamId || target.hospitalId;
-        const adminsSnap =
-          await tx.get(
-            db
-              .collection("team_members")
-              .where(
-                "hospitalId",
-                "==",
-                targetTeamId
-              )
-          );
-
-        const otherAdmins =
-          adminsSnap.docs.filter(
-            (docSnap) =>
-              docSnap.id !== targetUid &&
-              isActiveStatus(docSnap.data().status) &&
-              isTeamAdmin(docSnap.data())
-          );
-
-        if (otherAdmins.length === 0) {
+        // TEAM-A08: same verified count as every other last-admin check.
+        const { otherAdmins } = await countOtherVerifiedInTx(tx, memberTeamId(target), targetUid);
+        if (otherAdmins === 0) {
           throw new Error(
             "Cannot remove the only Team Admin of this team. Appoint another Team Admin first."
           );
@@ -2557,13 +2597,10 @@ const memSnap = await tx.get(memRef);
         throw new Error("No active membership to leave.");
       }
       if (isTeamAdmin(me)) {
-        const teamId = me.teamId || me.hospitalId;
-        const membersSnap = await tx.get(
-          db.collection("team_members").where("hospitalId", "==", teamId)
-        );
-        const activeMembers = membersSnap.docs.filter((d) => isActiveStatus(d.data().status));
-        const otherAdmins = activeMembers.filter((d) => d.id !== uid && isTeamAdmin(d.data()));
-        if (activeMembers.length > 1 && otherAdmins.length === 0) {
+        // TEAM-A08: count only other active, approved members (by hospitalId and teamId).
+        // The only person left in a team may still leave it.
+        const { otherAdmins, otherActive } = await countOtherVerifiedInTx(tx, memberTeamId(me), uid);
+        if (otherActive > 0 && otherAdmins === 0) {
           throw new Error("Cannot leave team: You are the sole active Team Admin. Please appoint another Team Admin first.");
         }
       }
@@ -3983,47 +4020,67 @@ router.get("/duty-board", async (req: AuthRequest, res) => {
 });
 
 router.post("/duty-board/override", async (req: AuthRequest, res) => {
+  // TEAM-A12 (15 Dec 2026): the caller's permission, the doctor's membership, the override and its
+  // audit entry are checked and written in ONE transaction — never an override without its log.
   try {
     const uid = req.user!.uid;
-    const { me, teamId } = await dutyBoardCaller(uid);
-    if (!teamId || !canOverrideDuty(me)) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can change the duty board." });
-    const targetUid = String(req.body?.uid || "").trim();
-    const tSnap = targetUid ? await db.collection("team_members").doc(targetUid).get() : null;
-    const target = tSnap?.exists ? tSnap.data() || {} : null;
-    if (!target || memberTeamId(target) !== teamId || !isActiveStatus(target.status) || target.membershipVerified !== true) {
-      return res.status(400).json({ error: "That doctor is not an active member of your team." });
-    }
     const now = Date.now();
     const problem = checkOverride(req.body, now);
-    if (problem) return res.status(400).json({ error: problem });
-    const record = {
-      teamId, uid: targetUid,
-      status: String(req.body.status),
-      reason: String(req.body.reason).trim(),
-      byUid: uid, byName: String(me?.name || me?.displayName || req.user?.email || "").slice(0, 80),
-      setAt: new Date(now).toISOString(),
-      expiresAt: new Date(Date.parse(String(req.body.expiresAt))).toISOString(),
-    };
-    await db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)).set(record);
-    await db.collection("teamAuditLog").doc().set({ eventType: "DUTY_OVERRIDE_SET", actorUid: uid, teamId, targetUid, status: record.status, reason: record.reason, expiresAt: record.expiresAt, createdAt: record.setAt });
+    const targetUid = String(req.body?.uid || "").trim();
+    const callerRef = db.collection("team_members").doc(uid);
+    const targetRef = targetUid ? db.collection("team_members").doc(targetUid) : null;
+    const auditRef = db.collection("teamAuditLog").doc();
+
+    const record = await db.runTransaction(async (tx) => {
+      const callerSnap = await tx.get(callerRef);
+      const me = callerSnap.exists ? callerSnap.data() || {} : null;
+      const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+      if (!teamId || !canOverrideDuty(me)) throw Object.assign(new Error("Only the Team Admin, HOD or Rota Manager can change the duty board."), { http: 403 });
+      const tSnap = targetRef ? await tx.get(targetRef) : null;
+      const target = tSnap?.exists ? tSnap.data() || {} : null;
+      if (!target || memberTeamId(target) !== teamId || !isActiveStatus(target.status) || target.membershipVerified !== true) {
+        throw Object.assign(new Error("That doctor is not an active member of your team."), { http: 400 });
+      }
+      if (problem) throw Object.assign(new Error(problem), { http: 400 });
+      const rec = {
+        teamId, uid: targetUid,
+        status: String(req.body.status),
+        reason: String(req.body.reason).trim(),
+        byUid: uid, byName: String(me?.name || me?.displayName || req.user?.email || "").slice(0, 80),
+        setAt: new Date(now).toISOString(),
+        expiresAt: new Date(Date.parse(String(req.body.expiresAt))).toISOString(),
+      };
+      tx.set(db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)), rec);
+      tx.set(auditRef, { eventType: "DUTY_OVERRIDE_SET", actorUid: uid, teamId, targetUid, status: rec.status, reason: rec.reason, expiresAt: rec.expiresAt, createdAt: rec.setAt });
+      return rec;
+    });
     return res.json({ success: true, override: record });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message });
     console.error("Error setting duty override:", error);
     return res.status(500).json({ error: "Could not save. Please try again." });
   }
 });
 
 router.post("/duty-board/override/clear", async (req: AuthRequest, res) => {
+  // TEAM-A12: permission check, delete and audit entry in ONE transaction.
   try {
     const uid = req.user!.uid;
-    const { me, teamId } = await dutyBoardCaller(uid);
-    if (!teamId || !canOverrideDuty(me)) return res.status(403).json({ error: "Only the Team Admin, HOD or Rota Manager can change the duty board." });
     const targetUid = String(req.body?.uid || "").trim();
     if (!targetUid) return res.status(400).json({ error: "Choose a doctor." });
-    await db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)).delete();
-    await db.collection("teamAuditLog").doc().set({ eventType: "DUTY_OVERRIDE_CLEARED", actorUid: uid, teamId, targetUid, createdAt: new Date().toISOString() });
+    const callerRef = db.collection("team_members").doc(uid);
+    const auditRef = db.collection("teamAuditLog").doc();
+    await db.runTransaction(async (tx) => {
+      const callerSnap = await tx.get(callerRef);
+      const me = callerSnap.exists ? callerSnap.data() || {} : null;
+      const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+      if (!teamId || !canOverrideDuty(me)) throw Object.assign(new Error("Only the Team Admin, HOD or Rota Manager can change the duty board."), { http: 403 });
+      tx.delete(db.collection("team_duty_overrides").doc(overrideDocId(teamId, targetUid)));
+      tx.set(auditRef, { eventType: "DUTY_OVERRIDE_CLEARED", actorUid: uid, teamId, targetUid, createdAt: new Date().toISOString() });
+    });
     return res.json({ success: true });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message });
     console.error("Error clearing duty override:", error);
     return res.status(500).json({ error: "Could not save. Please try again." });
   }

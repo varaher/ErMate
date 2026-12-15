@@ -35,6 +35,9 @@ export interface CreateTeamInviteParams {
   role?: string;
   maxUses?: number;
   expiresHours?: number;
+  /** TEAM-A03 (15 Dec 2026): opening the Team screen — return the current link, but never make a new one
+   *  after a Team Admin revoked it. Only "New link" (regenerate) makes one then. */
+  noCreateAfterRevoke?: boolean;
 }
  
 export async function createTeamInvite(
@@ -104,6 +107,7 @@ export async function createTeamInvite(
   if (params.hospitalId) body.hospitalId = params.hospitalId;
   if (params.hospitalName) body.hospitalName = params.hospitalName;
   if (params.invitedEmail) body.invitedEmail = params.invitedEmail;
+  if (params.noCreateAfterRevoke === true) body.noCreateAfterRevoke = true;
  
   const res = await fetch("/api/team/create-invite", {
     method: "POST",
@@ -119,6 +123,10 @@ export async function createTeamInvite(
     throw new Error(data.error || "Failed to create invitation link.");
   }
  
+  // No current link because a Team Admin revoked it: nothing to share until "New link".
+  if (!data.token) {
+    return { token: "", link: "" };
+  }
   const link = `${origin}/join/${data.token}`;
   return { token: data.token, link };
 }
@@ -772,4 +780,3 @@ export async function cancelJoinRequest(): Promise<void> {
   const res = await authenticatedFetch("/api/team/cancel-request", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
   if (!res.ok) { const d = await res.json().catch(() => ({})); throw new Error(d?.error || "Could not cancel the request."); }
 }
- 

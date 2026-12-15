@@ -82,6 +82,7 @@ import ConsentModal from "./components/ConsentModal";
 import { BoundChatModal } from "./components/BoundChatModal";
 import { getMergedUnappliedExtraction } from "./components/VoiceScribeChatView";
 import { ROTA_SHIFTS } from "./components/TeamRosterBoard";
+import { dutyTeamIdFrom } from "./lib/dutyTeamId";
 import { MlcCertificatesView } from "./components/MlcCertificatesView";
 import { parseSecondaryAssessmentToSurvey } from "./components/SecondarySurveySection";
 import PWABadge from "./components/PWABadge";
@@ -909,9 +910,13 @@ useEffect(() => {
     const uid = auth.currentUser?.uid;
     if (!uid) return;
 
+    // TEAM-A11 step 1 (15 Dec 2026): tag the check-in with the doctor's CURRENT approved team
+    // (team_members, the root of trust) — not the profile copy, which can be missing or stale.
+    // Individual mode (no approved team) → "" so it is never counted as hospital attendance.
+    const dutyTeamId = dutyTeamIdFrom(selfMembership);
     const session = await startDutySession(uid, shift, {
       hospital: profile.hospital,
-      hospitalId: (profile as any)?.hospitalId,
+      hospitalId: dutyTeamId,
     });
     if (!session) {
       triggerNotification(

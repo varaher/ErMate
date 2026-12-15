@@ -486,7 +486,7 @@ export default function TeamRosterBoard({
     return { hospitalId: canonicalHospitalId, hospitalName: canonicalHospitalName };
   }, []);
 
-  const handleGenerateInvite = useCallback(async () => {
+  const handleGenerateInvite = useCallback(async (opts?: { noCreateAfterRevoke?: boolean }) => {
     if (!auth.currentUser) {
       setInviteStatus("error");
       setInviteGenerationError("Not authenticated");
@@ -502,11 +502,16 @@ export default function TeamRosterBoard({
         hospitalId: scope.hospitalId,
         hospitalName: scope.hospitalName,
         role: "resident",
-        maxUses: 10
+        noCreateAfterRevoke: opts?.noCreateAfterRevoke === true
       });
 
       if (res?.link) {
         setGeneratedLink(res.link);
+        setInviteStatus("success");
+        setInviteGenerationError(null);
+      } else if (opts?.noCreateAfterRevoke) {
+        // The admin revoked the link earlier: show "No active link. Tap New link." — don't make one.
+        setGeneratedLink("");
         setInviteStatus("success");
         setInviteGenerationError(null);
       } else {
@@ -526,7 +531,8 @@ export default function TeamRosterBoard({
   useEffect(() => {
     if (auth.currentUser && isUserTeamAdmin && inviteStatus === "idle" && !inviteAutoTriedRef.current) {
       inviteAutoTriedRef.current = true;
-      handleGenerateInvite();
+      // TEAM-A03: opening the Team screen only fetches the current link; never re-creates a revoked one.
+      handleGenerateInvite({ noCreateAfterRevoke: true });
     }
   }, [handleGenerateInvite, inviteStatus, isUserTeamAdmin]);
 
@@ -1698,7 +1704,7 @@ export default function TeamRosterBoard({
                 </p>
                 <button
                   type="button"
-                  onClick={handleGenerateInvite}
+                  onClick={() => handleGenerateInvite()}
                   className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 font-bold text-xs rounded-lg transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
@@ -2648,7 +2654,7 @@ export default function TeamRosterBoard({
                   </p>
                   <button
                     type="button"
-                    onClick={handleGenerateInvite}
+                    onClick={() => handleGenerateInvite()}
                     className="px-3 py-1.5 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-700 dark:text-rose-300 font-bold text-xs rounded-xl transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
                   >
                     <RefreshCw className="w-3.5 h-3.5" />
