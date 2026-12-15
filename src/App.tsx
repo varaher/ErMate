@@ -6543,86 +6543,31 @@ const handleCancelJoinRequest = async () => {
 };
 
 const handleUpdateErPhysicalBedCapacity = async (newCapacity: number) => {
+  // TEAM-A10 (15 Dec 2026, Batch 3): ONE way to change a team's bed capacity — the server checks the
+  // caller (Team Admin / HOD / Rota Manager), refuses to go below a bed that a patient is in, and saves
+  // the shift settings (what MATE reads), the team copy and the audit entry together.
   try {
     if (!auth.currentUser) {
       throw new Error("Not authenticated");
     }
-    if (!Number.isInteger(newCapacity) || newCapacity <= 0) {
-      throw new Error("ER physical bed capacity must be a positive whole number.");
+    if (!Number.isInteger(newCapacity) || newCapacity < 1 || newCapacity > 1000) {
+      throw new Error("ER physical bed capacity must be a whole number from 1 to 1000.");
     }
-    const validCapacity = Math.max(1, Math.floor(newCapacity));
-    const uid = auth.currentUser.uid;
-    const memberRef = doc(db, "team_members", uid);
-    const memberSnap = await getDoc(memberRef);
-
-    if (!memberSnap.exists()) {
-      throw new Error("Your verified hospital membership could not be confirmed. Facility settings were not changed.");
+    const res = await authenticatedFetch("/api/team/bed-capacity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ capacity: newCapacity }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data?.error || "Could not save the bed capacity. Please try again.");
     }
-
-    const membership = memberSnap.data() as any;
-    const membershipStatus = String(membership.status || "");
-    const isActive = isActiveMembershipStatus(membershipStatus);
-    const isVerified = membership.membershipVerified === true;
-
-    const userEmail = (auth.currentUser.email || "").trim().toLowerCase();
-    const isPlatformAdmin = userEmail === "varahgrp@gmail.com";
-
-    const normalizedRole = String(membership.role || "").trim().toLowerCase();
-    const isHospitalHod = [
-      "hod",
-      "hod / department lead",
-      "hod / shift lead"
-    ].includes(normalizedRole);
-
-    // P0-7 (15 Dec 2026): same people as firestore.rules isRotaManagerFor() and the shift-timings
-    // handler — HOD, Team Admin (any designation) or Rota Manager — not exact HOD titles only.
-    const isFacilityEditor =
-      isHospitalHod ||
-      membership.isTeamAdmin === true ||
-      membership.teamRole === "admin" ||
-      membership.isRotaManager === true ||
-      membership.rotaManager === true;
-
-    if (!isPlatformAdmin && (!isActive || !isVerified)) {
-      throw new Error("Your verified hospital membership could not be confirmed. Facility settings were not changed.");
-    }
-    if (!isPlatformAdmin && !isFacilityEditor) {
-      throw new Error("Only the Team Admin, HOD or a Rota Manager can change ER bed capacity.");
-    }
-
-    const trustedHospitalId =
-      typeof membership.hospitalId === "string" && membership.hospitalId.trim()
-        ? membership.hospitalId.trim()
-        : (typeof membership.hospital === "string" && membership.hospital.trim() ? membership.hospital.trim() : "");
-
-    if (!trustedHospitalId) {
-      throw new Error("Your verified hospital membership could not be confirmed. Facility settings were not changed.");
-    }
-
-    const hospitalLabel =
-      typeof membership.hospitalName === "string" && membership.hospitalName.trim()
-        ? membership.hospitalName.trim()
-        : (typeof membership.hospital === "string" && membership.hospital.trim() ? membership.hospital.trim() : "Emergency Department");
-
-    await setDoc(
-      doc(db, "hospital_shifts", trustedHospitalId),
-      sanitizeForFirestore({
-        id: trustedHospitalId,
-        hospitalId: trustedHospitalId,
-        hospital: hospitalLabel,
-        erPhysicalBedCapacity: validCapacity,
-        updatedAt: new Date().toISOString(),
-        updatedByUid: uid,
-        updatedByEmail: auth.currentUser.email || ""
-      }),
-      { merge: true }
-    );
-
-    setErPhysicalBedCapacity(validCapacity);
+    const saved = Number(data?.capacity);
+    setErPhysicalBedCapacity(Number.isInteger(saved) && saved > 0 ? saved : newCapacity);
 
     triggerNotification(
       "ER Capacity Configured",
-      `ER physical numbered-bed capacity set to ${validCapacity}.`,
+      `ER physical numbered-bed capacity set to ${Number.isInteger(saved) && saved > 0 ? saved : newCapacity}.`,
       "success"
     );
   } catch (err: any) {
@@ -6679,6 +6624,12 @@ const handleSaveProfile = async (newProfile: UserProfile, explicitCapacity?: num
     validCapacity = erPhysicalBedCapacity;
   }
 
+  // TEAM-A10 (15 Dec 2026, Batch 3): in a team, the bed capacity belongs to the TEAM (hospital_shifts,
+  // changed only through /api/team/bed-capacity). Saving a doctor's profile must never write a different
+  // number into their own record or into the app's current capacity — that is how one doctor's MATE ended
+  // up using a capacity different from the rest of the team. Individual (no team) doctors keep theirs.
+  const teamOwnsBedCapacity = dutyTeamIdFrom(selfMembership) !== "";
+
   if (!cleanName || cleanName.length < 2) {
     throw new Error("Doctor name must be at least 2 characters.");
   }
@@ -6724,7 +6675,7 @@ const handleSaveProfile = async (newProfile: UserProfile, explicitCapacity?: num
         updatePayload.workArea = newProfile.workArea;
       }
 
-      if (validCapacity !== undefined) {
+      if (validCapacity !== undefined && !teamOwnsBedCapacity) {
         updatePayload.erPhysicalBedCapacity = validCapacity;
       }
 
@@ -6796,10 +6747,12 @@ const handleSaveProfile = async (newProfile: UserProfile, explicitCapacity?: num
 
     // Update local UI only after Firestore save succeeds
     setProfile(updatedProfileState);
-    if (validCapacity !== undefined && Number.isInteger(validCapacity) && validCapacity > 0) {
-      setErPhysicalBedCapacity(validCapacity);
-    } else if (explicitCapacity === null) {
-      setErPhysicalBedCapacity(null);
+    if (!teamOwnsBedCapacity) {
+      if (validCapacity !== undefined && Number.isInteger(validCapacity) && validCapacity > 0) {
+        setErPhysicalBedCapacity(validCapacity);
+      } else if (explicitCapacity === null) {
+        setErPhysicalBedCapacity(null);
+      }
     }
 
     // Optional Cloud SQL mirror (failure does not block or invalidate Firestore write)

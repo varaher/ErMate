@@ -7,11 +7,13 @@ export interface BoardRow {
   uid: string; name: string; designation: string; status: BoardStatus; effective: BoardStatus;
   duty: { shiftType: string; startIso: string; endIso: string } | null;
   checkedInAt: string; checkedOutAt: string;
+  /** TEAM-A11 step 2: active check-in not linked to this team (older app / personal mode). Optional for older servers. */
+  unlinkedCheckIn?: boolean;
   override: { status: OverrideStatus; reason: string; byName: string; setAt: string; expiresAt: string } | null;
 }
 export interface DutyBoardData {
   now: string; rows: BoardRow[]; canOverride: boolean;
-  counts: { scheduledNow: number; checkedIn: number; awaiting: number; checkedOut: number; unscheduledCheckedIn: number; upcoming: number; off: number };
+  counts: { scheduledNow: number; checkedIn: number; awaiting: number; checkedOut: number; unscheduledCheckedIn: number; upcoming: number; off: number; unlinkedCheckIn?: number };
   groups: { shiftType: string; startIso: string; endIso: string; uids: string[] }[];
 }
 

@@ -95,8 +95,16 @@ export default function MoreView({
     (Boolean(myMembership.hospitalId) || Boolean(myMembership.hospital))
   );
 
-  // The Facility editor is writable ONLY when verified canonical authority is present
-  const canEditFacility = isAdminUser || isCanonicalVerifiedHod;
+  // The Facility editor is writable ONLY when verified canonical authority is present.
+  // TEAM-A10 (15 Dec 2026, Batch 3): same people the server allows — HOD, Team Admin or Rota Manager.
+  const isCanonicalTeamEditor = Boolean(
+    myMembership &&
+    isActiveMembershipStatus(myMembership.status) &&
+    myMembership.membershipVerified === true &&
+    (myMembership.isTeamAdmin === true || myMembership.teamRole === "admin" ||
+      (myMembership as any).isRotaManager === true || (myMembership as any).rotaManager === true)
+  );
+  const canEditFacility = isAdminUser || isCanonicalVerifiedHod || isCanonicalTeamEditor;
 
   const isMembershipActive = Boolean(
     isAdminUser || (
@@ -227,7 +235,8 @@ export default function MoreView({
     setProfileSaving(true);
     setProfileSaveError(null);
     try {
-      const rawCapacity = Number(editBedCapacity);
+      // In a team the field shows the team's capacity (read-only); the app keeps the team value anyway.
+      const rawCapacity = Number(isMembershipActive && !isAdminUser ? (erPhysicalBedCapacity || 30) : editBedCapacity);
       if (isNaN(rawCapacity) || !Number.isInteger(rawCapacity) || rawCapacity < 1 || rawCapacity > 1000) {
         setProfileSaveError("ER physical bed capacity must be a whole number between 1 and 1000.");
         setProfileSaving(false);
@@ -1336,12 +1345,17 @@ export default function MoreView({
 
               <div className="space-y-1">
                 <label className="text-[11px] font-bold text-slate-500 uppercase font-mono">ER Physical Bed Capacity *</label>
+                {/* TEAM-A10: in a team the capacity is the team's — set in Facility / Team Settings, not here. */}
+                {isMembershipActive && !isAdminUser && (
+                  <p className="text-[10px] text-slate-400 leading-tight">Set by your team ({erPhysicalBedCapacity || 30} beds). Team Admin, HOD or Rota Manager changes it in Facility settings.</p>
+                )}
                 <input
                   type="number"
                   min={1}
                   max={1000}
                   step="1"
-                  value={editBedCapacity}
+                  disabled={isMembershipActive && !isAdminUser}
+                  value={isMembershipActive && !isAdminUser ? (erPhysicalBedCapacity || 30) : editBedCapacity}
                   onChange={(e) => {
                     const val = e.target.value;
                     setEditBedCapacity(val === '' ? ('' as any) : Number(val));

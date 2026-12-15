@@ -51,8 +51,9 @@ export function DutyBoard({ onCounts }: { onCounts?: (c: DutyBoardData["counts"]
   }, [load]);
 
   const byUid = new Map((data?.rows || []).map((r) => [r.uid, r]));
-  const others = (data?.rows || []).filter((r) => r.effective === "unscheduled_checked_in" || r.effective === "upcoming");
-  const off = (data?.rows || []).filter((r) => r.effective === "off");
+  // TEAM-A11 step 2: an off-rota doctor with an unlinked check-in is listed under "Also", not hidden in off duty.
+  const others = (data?.rows || []).filter((r) => r.effective === "unscheduled_checked_in" || r.effective === "upcoming" || (r.effective === "off" && r.unlinkedCheckIn));
+  const off = (data?.rows || []).filter((r) => r.effective === "off" && !r.unlinkedCheckIn);
 
   return (
     <div className={`${card} p-4 md:p-5 space-y-3`} data-testid="duty-board">
@@ -105,6 +106,11 @@ export function DutyBoard({ onCounts }: { onCounts?: (c: DutyBoardData["counts"]
             </div>
           )}
 
+          {(data.counts.unlinkedCheckIn || 0) > 0 && (
+            <p className="text-[11px] text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/20 rounded-xl px-2.5 py-1.5" data-testid="duty-unlinked-note">
+              {data.counts.unlinkedCheckIn} check-in{data.counts.unlinkedCheckIn === 1 ? " is" : "s are"} not linked to this team (started before the update or in personal mode). Ask them to end and start their duty again, or mark them present.
+            </p>
+          )}
           <p className="text-[10px] text-slate-400">Scheduled = on the sent rota. Checked in = the doctor started their duty in ErMate. Being on the rota does not mark anyone present.</p>
         </>
       )}
@@ -146,6 +152,7 @@ function Row({ r, canEdit, editing, onEdit, onDone }: { r: BoardRow; canEdit: bo
       {r.effective === "upcoming" && r.duty && <p className="text-[10px] text-slate-500">{r.duty.shiftType} from {fmtDayTime(r.duty.startIso)}</p>}
       {r.checkedInAt && <p className="text-[10px] text-slate-500">Checked in {fmtTime(r.checkedInAt)}</p>}
       {r.checkedOutAt && <p className="text-[10px] text-slate-500">Checked out {fmtTime(r.checkedOutAt)}</p>}
+      {r.unlinkedCheckIn && !r.override && <p className="text-[10px] text-amber-700 dark:text-amber-300">Checked in, but not linked to this team — end and start duty again.</p>}
       {r.override && (
         <p className="text-[10px] text-purple-700 dark:text-purple-300">
           {OVERRIDE_LABEL[r.override.status]}{r.override.byName ? ` by ${r.override.byName}` : ""} — {r.override.reason} (until {fmtTime(r.override.expiresAt)}){marked ? ` · ErMate shows: ${STATUS[r.status].label}` : ""}

@@ -1009,6 +1009,17 @@ match /teams/{teamId} {
       )
     )
 
+    // TEAM-A10 (15 Dec 2026, Batch 3): the ER bed capacity is changed ONLY by the server
+    // (/api/team/bed-capacity and Team Settings), which checks permission and occupied beds.
+    // The app may carry the stored value through a merge but never add or change it.
+    && (
+      !('erPhysicalBedCapacity' in incoming())
+      || (
+        resource != null
+        && resource.data.get('erPhysicalBedCapacity', null) == incoming().erPhysicalBedCapacity
+      )
+    )
+
     // Basic field integrity.
     && incoming().hospital is string
     && (!('shifts' in incoming()) || incoming().shifts is list)

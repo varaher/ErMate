@@ -7,6 +7,7 @@ import { adminAuth, db, PROJECT_ID, FIRESTORE_DATABASE_ID } from "../../src/lib/
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { runRotaPreview, runRotaPublish } from "../services/rotaPublish.ts";
 import { computeDutyBoard, checkOverride } from "../services/dutyBoard.ts";
+import { checkBedCapacity } from "../services/bedCapacity.ts";
 import { buildRotaEvents, approvalEvent, saveEvents, cleanPrefs, DEFAULT_PREFS, joinRequestEvents } from "../services/teamNotify.ts";
 
 export function hashInviteToken(token: string): string {
@@ -226,6 +227,22 @@ async function assertTeamAdminOfInTx(tx: any, uid: string, teamId: string, isPla
   if (!m || !isTeamAdmin(m) || m.membershipVerified !== true || !teamId || memberTeamId(m) !== teamId) {
     throw Object.assign(new Error(`Only Team Admins of this team can ${action}.`), { http: 403 });
   }
+}
+
+/**
+ * TEAM-A10 (15 Dec 2026): the team's active cases, read INSIDE the transaction, so a patient admitted to a
+ * high bed while capacity is being lowered makes the transaction retry and see that bed.
+ * Only hospital-workspace cases with this team id (old name-only cases are A07 and are not counted).
+ */
+async function readActiveTeamCasesInTx(tx: any, teamId: string): Promise<any[]> {
+  const base = db.collection("cases").where("hospitalId", "==", teamId);
+  let snap: any;
+  try {
+    snap = await tx.get(base.where("status", "in", ["Active", "Triage"]));
+  } catch {
+    snap = await tx.get(base); // fallback if the combined query is not available — same result, filtered below
+  }
+  return snap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
 }
 
 /**
@@ -3062,82 +3079,100 @@ if (verifiedActive) {
 
 // ── POST /update-team ───────────────────────────────────────────────────────
 router.post("/update-team", async (req: AuthRequest, res) => {
-  // P0-6 (15 Dec 2026): Team Settings now saves here. The team record, the shift settings and every
-  // member's own record are updated, so Team home, invites and the roster all show the new values.
-  // The hospital name is NOT changed here (it is tied to the hospital directory and the
-  // one-team-per-hospital check); only the platform admin may correct it.
+  // P0-6 (15 Dec 2026): Team Settings now saves here.
+  // TEAM-A09 / A10 (15 Dec 2026, Batch 3): the team record, the shift settings (the AUTHORITATIVE bed
+  // capacity), the live invite's names and the audit entry are written in ONE transaction, with the
+  // Team Admin check and the occupied-bed check inside it. The copies on each member's own records are
+  // refreshed afterwards; if that part fails the settings are still saved and the reply says so.
+  // The hospital name is NOT changed here (tied to the hospital directory and the one-team-per-hospital
+  // check); only the platform admin may correct it.
   try {
     const uid = req.user!.uid;
     const isAdmin = isPlatformAdminReq(req);
     const { teamId: rawTeamId, teamName, hospitalName, department, erPhysicalBedCapacity } = req.body || {};
     const teamId = String(rawTeamId || "").trim();
+    const actorEmail = (req.user?.email || "").trim().toLowerCase();
 
     if (!teamId) {
       return res.status(400).json({ error: "teamId is required." });
     }
 
-    if (!isAdmin) {
-      const callerSnap = await getDocWithRestFallback("team_members", uid, req.headers.authorization);
-      if (!callerSnap.exists) {
-        return res.status(403).json({ error: "Only Team Admins can update team settings." });
-      }
-      const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
-        return res.status(403).json({ error: "Only Team Admins can update team settings." });
-      }
-      if (memberTeamId(caller) !== teamId) {
-        return res.status(403).json({ error: "You are not an admin of this team." });
-      }
+    const clean = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
+    const wantName = teamName !== undefined ? clean(teamName) : undefined;
+    const wantDept = department !== undefined ? clean(department) : undefined;
+    const wantHospital = hospitalName !== undefined ? clean(hospitalName) : undefined;
+    const wantCap = erPhysicalBedCapacity !== undefined && erPhysicalBedCapacity !== null && String(erPhysicalBedCapacity).trim() !== ""
+      ? Number(erPhysicalBedCapacity) : undefined;
+    if (wantName !== undefined && (wantName.length < 2 || wantName.length > 100)) return res.status(400).json({ error: "Team name must be 2–100 characters." });
+    if (wantDept !== undefined && (wantDept.length < 2 || wantDept.length > 100)) return res.status(400).json({ error: "Department must be 2–100 characters." });
+    if (wantCap !== undefined && (!Number.isInteger(wantCap) || wantCap < 1 || wantCap > 1000)) {
+      return res.status(400).json({ error: "ER bed capacity must be a whole number from 1 to 1000." });
     }
 
     const teamRef = db.collection("teams").doc(teamId);
-    const teamSnap = await teamRef.get();
-    if (!teamSnap.exists) {
-      return res.status(404).json({ error: "Team not found." });
-    }
+    const shiftRef = db.collection("hospital_shifts").doc(teamId);
 
-    const clean = (v: unknown) => String(v ?? "").replace(/\s+/g, " ").trim();
-    const updates: any = {};
-    if (teamName !== undefined) {
-      const v = clean(teamName);
-      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Team name must be 2–100 characters." });
-      updates.teamName = v;
-    }
-    if (department !== undefined) {
-      const v = clean(department);
-      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Department must be 2–100 characters." });
-      updates.department = v;
-    }
-    if (hospitalName !== undefined && clean(hospitalName) !== clean(teamSnap.data()?.hospitalName)) {
-      if (!isAdmin) {
-        return res.status(403).json({ error: "The hospital name can't be changed from Team Settings. Contact ErMate support to correct it." });
+    const result = await db.runTransaction(async (tx) => {
+      await assertTeamAdminOfInTx(tx, uid, teamId, isAdmin, "change team settings");
+      const teamSnap = await tx.get(teamRef);
+      if (!teamSnap.exists) throw Object.assign(new Error("Team not found."), { http: 404 });
+      const team = teamSnap.data() || {};
+      const shiftSnap = await tx.get(shiftRef);
+      const shiftDoc = shiftSnap.exists ? shiftSnap.data() || {} : {};
+
+      const updates: any = {};
+      if (wantName !== undefined && wantName !== team.teamName) updates.teamName = wantName;
+      if (wantDept !== undefined && wantDept !== team.department) updates.department = wantDept;
+      if (wantHospital !== undefined && wantHospital !== clean(team.hospitalName)) {
+        if (!isAdmin) throw Object.assign(new Error("The hospital name can't be changed from Team Settings. Contact ErMate support to correct it."), { http: 403 });
+        if (wantHospital.length < 2 || wantHospital.length > 100) throw Object.assign(new Error("Hospital name must be 2–100 characters."), { http: 400 });
+        updates.hospitalName = wantHospital;
       }
-      const v = clean(hospitalName);
-      if (v.length < 2 || v.length > 100) return res.status(400).json({ error: "Hospital name must be 2–100 characters." });
-      updates.hospitalName = v;
-    }
-    if (erPhysicalBedCapacity !== undefined && erPhysicalBedCapacity !== null && String(erPhysicalBedCapacity).trim() !== "") {
-      const cap = Number(erPhysicalBedCapacity);
-      if (!Number.isInteger(cap) || cap < 1 || cap > 1000) {
-        return res.status(400).json({ error: "ER bed capacity must be a whole number from 1 to 1000." });
+      const previousCapacity = Number.isInteger(Number(shiftDoc.erPhysicalBedCapacity)) ? Number(shiftDoc.erPhysicalBedCapacity) : (Number(team.erPhysicalBedCapacity) || null);
+      if (wantCap !== undefined && wantCap !== previousCapacity) {
+        const problem = checkBedCapacity(wantCap, await readActiveTeamCasesInTx(tx, teamId));
+        if (problem) throw Object.assign(new Error(problem), { http: 409, code: "BEDS_IN_USE" });
+        updates.erPhysicalBedCapacity = wantCap;
       }
-      updates.erPhysicalBedCapacity = cap;
+      // Read the live invite before any write (transaction rule: all reads first).
+      const activeHash = String(team.activeInviteTokenHash || "");
+      const invRef = activeHash ? db.collection("teamInvites").doc(activeHash) : null;
+      const invSnap = invRef && (updates.teamName || updates.department || updates.hospitalName) ? await tx.get(invRef) : null;
+
+      if (Object.keys(updates).length === 0) return { updates, previousCapacity, unchanged: true };
+
+      const now = nowIso();
+      tx.set(teamRef, { ...updates, updatedAt: now }, { merge: true });
+      const shiftUpdates: any = {
+        id: teamId, hospitalId: teamId,
+        hospital: String(updates.hospitalName || team.hospitalName || shiftDoc.hospital || teamId),
+        updatedAt: now, updatedByUid: uid, updatedByEmail: actorEmail,
+      };
+      if (updates.erPhysicalBedCapacity) shiftUpdates.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
+      if (updates.teamName) shiftUpdates.teamName = updates.teamName;
+      tx.set(shiftRef, shiftUpdates, { merge: true });
+      if (invSnap?.exists) {
+        const invPatch: any = {};
+        if (updates.teamName) invPatch.teamName = updates.teamName;
+        if (updates.department) invPatch.department = updates.department;
+        if (updates.hospitalName) invPatch.hospitalName = updates.hospitalName;
+        tx.set(invRef!, invPatch, { merge: true });
+      }
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, {
+        id: auditRef.id, eventType: "TEAM_UPDATED", actorUid: uid, actorEmail, teamId, updates,
+        ...(updates.erPhysicalBedCapacity ? { previousCapacity } : {}),
+        createdAt: now,
+      });
+      return { updates, previousCapacity, unchanged: false };
+    });
+
+    if (result.unchanged) {
+      return res.json({ success: true, message: "Nothing changed.", team: {}, membersUpdated: 0, mirrorsComplete: true });
     }
-    if (Object.keys(updates).length === 0) {
-      return res.status(400).json({ error: "Nothing to update." });
-    }
 
-    const now = nowIso();
-    await teamRef.set({ ...updates, updatedAt: now }, { merge: true });
-
-    // Shift settings document (server write; firestore.rules lets the app keep, never change, teamName).
-    const shiftUpdates: any = { id: teamId, hospitalId: teamId, updatedAt: now, updatedByUid: uid, updatedByEmail: (req.user?.email || "").trim().toLowerCase() };
-    if (updates.erPhysicalBedCapacity) shiftUpdates.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
-    if (updates.teamName) shiftUpdates.teamName = updates.teamName;
-    shiftUpdates.hospital = String(updates.hospitalName || teamSnap.data()?.hospitalName || teamId);
-    await db.collection("hospital_shifts").doc(teamId).set(shiftUpdates, { merge: true });
-
-    // Every record of this team (by hospitalId and by teamId), and the users mirror of active members.
+    // Copies on each member's records (display only; the team record above is authoritative).
+    const updates = result.updates;
     const memberPatch: any = {};
     if (updates.teamName) memberPatch.teamName = updates.teamName;
     if (updates.department) memberPatch.department = updates.department;
@@ -3146,59 +3181,100 @@ router.post("/update-team", async (req: AuthRequest, res) => {
     if (updates.erPhysicalBedCapacity) userPatch.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
 
     let membersUpdated = 0;
+    let mirrorsComplete = true;
     if (Object.keys(userPatch).length > 0) {
-      const [byHospital, byTeam] = await Promise.all([
-        db.collection("team_members").where("hospitalId", "==", teamId).get(),
-        db.collection("team_members").where("teamId", "==", teamId).get()
-      ]);
-      const seen = new Set<string>();
-      const docs = [...byHospital.docs, ...byTeam.docs].filter((d: any) => (seen.has(d.id) ? false : (seen.add(d.id), true)));
-      let batch = db.batch();
-      let ops = 0;
-      const flush = async () => { if (ops > 0) { await batch.commit(); batch = db.batch(); ops = 0; } };
-      for (const d of docs) {
-        if (Object.keys(memberPatch).length > 0) {
-          batch.set(d.ref, { ...memberPatch, updatedAt: now }, { merge: true });
-          ops++;
+      try {
+        const now = nowIso();
+        const [byHospital, byTeam] = await Promise.all([
+          db.collection("team_members").where("hospitalId", "==", teamId).get(),
+          db.collection("team_members").where("teamId", "==", teamId).get()
+        ]);
+        const seen = new Set<string>();
+        const docs = [...byHospital.docs, ...byTeam.docs].filter((d: any) => (seen.has(d.id) ? false : (seen.add(d.id), true)));
+        let batch = db.batch();
+        let ops = 0;
+        const flush = async () => { if (ops > 0) { await batch.commit(); batch = db.batch(); ops = 0; } };
+        for (const d of docs) {
+          if (Object.keys(memberPatch).length > 0) { batch.set(d.ref, { ...memberPatch, updatedAt: now }, { merge: true }); ops++; }
+          if (isActiveStatus(d.data()?.status)) {
+            batch.set(db.collection("users").doc(d.id), { ...userPatch, updatedAt: now }, { merge: true });
+            ops++;
+            membersUpdated++;
+          }
+          if (ops >= 400) await flush();
         }
-        if (isActiveStatus(d.data()?.status)) {
-          batch.set(db.collection("users").doc(d.id), { ...userPatch, updatedAt: now }, { merge: true });
-          ops++;
-          membersUpdated++;
-        }
-        if (ops >= 400) await flush();
-      }
-      await flush();
-    }
-
-    // The join card shows the invite's own copy of the names: keep the live team link in step.
-    if (updates.teamName || updates.department || updates.hospitalName) {
-      const activeHash = teamSnap.data()?.activeInviteTokenHash;
-      if (activeHash) {
-        const invPatch: any = {};
-        if (updates.teamName) invPatch.teamName = updates.teamName;
-        if (updates.department) invPatch.department = updates.department;
-        if (updates.hospitalName) invPatch.hospitalName = updates.hospitalName;
-        await db.collection("teamInvites").doc(String(activeHash)).set(invPatch, { merge: true }).catch(() => {});
+        await flush();
+      } catch (mirrorErr: any) {
+        mirrorsComplete = false;
+        console.error("Team settings saved; member copies not fully refreshed:", mirrorErr?.message || mirrorErr);
       }
     }
 
-    const auditRef = db.collection("teamAuditLog").doc();
-    await auditRef.set({
-      id: auditRef.id,
-      eventType: "TEAM_UPDATED",
-      actorUid: uid,
-      actorEmail: (req.user?.email || "").trim().toLowerCase(),
-      teamId,
-      updates,
-      membersUpdated,
-      createdAt: now
-    }).catch(() => {});
-
-    return res.json({ success: true, message: "Team settings saved.", team: updates, membersUpdated });
+    return res.json({
+      success: true,
+      message: mirrorsComplete ? "Team settings saved." : "Team settings saved. Some members may see the old details until their app refreshes.",
+      team: updates, membersUpdated, mirrorsComplete
+    });
   } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message, code: error.code });
     console.error("Error updating team:", error);
     return res.status(400).json({ error: error.message || "Failed to update team settings." });
+  }
+});
+
+// ── POST /bed-capacity ──────────────────────────────────────────────────────
+// TEAM-A10 (15 Dec 2026): the ONE way the app changes a team's ER bed capacity (Facility settings,
+// Hospital & ER setup). Team Admin / HOD / Rota Manager of the team. Never below an occupied bed.
+// hospital_shifts (authoritative) + teams copy + audit in one transaction.
+router.post("/bed-capacity", async (req: AuthRequest, res) => {
+  try {
+    const uid = req.user!.uid;
+    const isAdmin = isPlatformAdminReq(req);
+    const capacity = Number(req.body?.capacity);
+    const actorEmail = (req.user?.email || "").trim().toLowerCase();
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 1000) {
+      return res.status(400).json({ error: "ER bed capacity must be a whole number from 1 to 1000." });
+    }
+    const callerRef = db.collection("team_members").doc(uid);
+
+    const out = await db.runTransaction(async (tx) => {
+      const callerSnap = await tx.get(callerRef);
+      const me = callerSnap.exists ? callerSnap.data() || {} : null;
+      let teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
+      if (isAdmin && req.body?.teamId) teamId = String(req.body.teamId).trim();
+      if (!teamId) throw Object.assign(new Error("Join a team to set the ER bed capacity for it."), { http: 403 });
+      if (!isAdmin && !canOverrideDuty(me)) {
+        throw Object.assign(new Error("Only the Team Admin, HOD or a Rota Manager can change ER bed capacity."), { http: 403 });
+      }
+      const shiftRef = db.collection("hospital_shifts").doc(teamId);
+      const teamRef = db.collection("teams").doc(teamId);
+      const shiftSnap = await tx.get(shiftRef);
+      const teamSnap = await tx.get(teamRef);
+      const shiftDoc = shiftSnap.exists ? shiftSnap.data() || {} : {};
+      const team = teamSnap.exists ? teamSnap.data() || {} : {};
+      const previous = Number.isInteger(Number(shiftDoc.erPhysicalBedCapacity)) ? Number(shiftDoc.erPhysicalBedCapacity) : null;
+      if (previous === capacity) return { teamId, capacity, previous, unchanged: true };
+      const problem = checkBedCapacity(capacity, await readActiveTeamCasesInTx(tx, teamId));
+      if (problem) throw Object.assign(new Error(problem), { http: 409, code: "BEDS_IN_USE" });
+
+      const now = nowIso();
+      tx.set(shiftRef, {
+        id: teamId, hospitalId: teamId,
+        hospital: String(shiftDoc.hospital || team.hospitalName || me?.hospitalName || teamId),
+        erPhysicalBedCapacity: capacity,
+        updatedAt: now, updatedByUid: uid, updatedByEmail: actorEmail,
+      }, { merge: true });
+      if (teamSnap.exists) tx.set(teamRef, { erPhysicalBedCapacity: capacity, updatedAt: now }, { merge: true });
+      const auditRef = db.collection("teamAuditLog").doc();
+      tx.set(auditRef, { id: auditRef.id, eventType: "BED_CAPACITY_CHANGED", actorUid: uid, actorEmail, teamId, from: previous, to: capacity, createdAt: now });
+      return { teamId, capacity, previous, unchanged: false };
+    });
+
+    return res.json({ success: true, ...out });
+  } catch (error: any) {
+    if (error?.http) return res.status(error.http).json({ error: error.message, code: error.code });
+    console.error("Error setting bed capacity:", error);
+    return res.status(500).json({ error: "Could not save the bed capacity. Please try again." });
   }
 });
 

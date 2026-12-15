@@ -33,12 +33,14 @@ export interface BoardRow {
   effective: BoardStatus; // what the board shows and counts (= status, unless an admin override applies)
   duty: { shiftType: string; startIso: string; endIso: string } | null;      // the duty this status is about
   checkedInAt: string; checkedOutAt: string;
+  /** TEAM-A11 step 2: the doctor has an active check-in that is not linked to this team (no team id). */
+  unlinkedCheckIn: boolean;
   override: { status: OverrideStatus; reason: string; byName: string; setAt: string; expiresAt: string } | null;
 }
 export interface DutyBoard {
   now: string;
   rows: BoardRow[];
-  counts: { scheduledNow: number; checkedIn: number; awaiting: number; checkedOut: number; unscheduledCheckedIn: number; upcoming: number; off: number };
+  counts: { scheduledNow: number; checkedIn: number; awaiting: number; checkedOut: number; unscheduledCheckedIn: number; upcoming: number; off: number; unlinkedCheckIn: number };
   groups: { shiftType: string; startIso: string; endIso: string; uids: string[] }[]; // scheduled-now duties grouped by shift
 }
 
@@ -47,12 +49,27 @@ export const OVERRIDE_MAX_HOURS = 24;
 
 const t = (iso?: string | null) => { const n = Date.parse(String(iso || "")); return Number.isFinite(n) ? n : NaN; };
 
-/** Is the doctor's own duty session active right now (and for this team)? */
-export function sessionActiveNow(s: BoardSession | null | undefined, teamId: string, now: number): boolean {
+/** Is the doctor's own duty session active right now (any team)? */
+function sessionLiveNow(s: BoardSession | null | undefined, now: number): boolean {
   if (!s || s.status !== "active") return false;
-  if (s.hospitalId && s.hospitalId !== teamId) return false; // checked in at another team
   const start = t(s.start), end = t(s.end);
   return Number.isFinite(start) && Number.isFinite(end) && now >= start && now < end;
+}
+
+/**
+ * Is the doctor's own duty session active right now FOR THIS TEAM?
+ * TEAM-A11 step 2 (15 Dec 2026): strict — the check-in must carry this team's id. A check-in with no
+ * team id (personal mode, or started before team ids were recorded) is never counted as checked in;
+ * the board flags it as "not linked" instead (see unlinkedSessionNow).
+ */
+export function sessionActiveNow(s: BoardSession | null | undefined, teamId: string, now: number): boolean {
+  if (!sessionLiveNow(s, now)) return false;
+  return !!teamId && String(s!.hospitalId || "") === teamId;
+}
+
+/** An active check-in with NO team id — shown as "not linked to the team", never as checked in. */
+export function unlinkedSessionNow(s: BoardSession | null | undefined, now: number): boolean {
+  return sessionLiveNow(s, now) && !String(s!.hospitalId || "").trim();
 }
 
 export function computeDutyBoard(input: {
@@ -79,8 +96,9 @@ export function computeDutyBoard(input: {
     const next = mine.find((d) => t(d.startIso) > now && t(d.startIso) - now <= UPCOMING_HOURS * 3600_000) || null;
     const s = input.sessions[m.uid] || null;
     const active = sessionActiveNow(s, teamId, now);
-    // checked out of the CURRENT duty: a session for this team that ended after the duty began
-    const endedThisDuty = !!current && !!s && s.status === "ended" && (!s.hospitalId || s.hospitalId === teamId)
+    const unlinked = unlinkedSessionNow(s, now);
+    // checked out of the CURRENT duty: a session for THIS team that ended after the duty began (strict, A11 step 2)
+    const endedThisDuty = !!current && !!s && s.status === "ended" && String(s.hospitalId || "") === teamId
       && Number.isFinite(t(s.endedAt)) && t(s.endedAt) >= t(current.startIso) && t(s.endedAt) <= now;
 
     let status: BoardStatus;
@@ -105,13 +123,15 @@ export function computeDutyBoard(input: {
       duty: duty ? { shiftType: duty.shiftType, startIso: duty.startIso, endIso: duty.endIso } : null,
       checkedInAt: active ? String(s?.startedAt || "") : "",
       checkedOutAt: endedThisDuty ? String(s?.endedAt || "") : "",
+      unlinkedCheckIn: unlinked,
       override: o ? { status: o.status, reason: o.reason, byName: o.byName || "", setAt: o.setAt, expiresAt: o.expiresAt } : null,
     };
   });
 
-  const counts = { scheduledNow: 0, checkedIn: 0, awaiting: 0, checkedOut: 0, unscheduledCheckedIn: 0, upcoming: 0, off: 0 };
+  const counts = { scheduledNow: 0, checkedIn: 0, awaiting: 0, checkedOut: 0, unscheduledCheckedIn: 0, upcoming: 0, off: 0, unlinkedCheckIn: 0 };
   for (const r of rows) {
     const e = r.effective;
+    if (r.unlinkedCheckIn && !r.override) counts.unlinkedCheckIn++;
     if (e === "checked_in") { counts.checkedIn++; counts.scheduledNow++; }
     else if (e === "awaiting") { counts.awaiting++; counts.scheduledNow++; }
     else if (e === "checked_out") { counts.checkedOut++; counts.scheduledNow++; }
