@@ -593,7 +593,7 @@ export default function OnboardingProfileView({
                 Share your rota, hand over between shifts and see who is on duty at {savedData.hospital || "your hospital"}.
               </p>
             </div>
-            <HospitalTeamFinder role={savedData.role} onResult={setHospitalHasTeam} />
+            <HospitalTeamFinder role={savedData.role} onResult={setHospitalHasTeam} hospitalKey={String(savedData.hospital || "")} />
             {!hospitalHasTeam && (
             <div className="rounded-2xl border border-emerald-300 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/30 p-3.5 space-y-1.5">
               <strong className="text-xs text-emerald-900 dark:text-emerald-200 block">Create your team</strong>

@@ -33,7 +33,8 @@ for (const s of ["pending_approval", "inactive", "rejected", "cancelled", "", un
 
 // H6: set-rota-manager checks the caller's team
 const rota = routes.slice(routes.indexOf('router.post("/set-rota-manager"'), routes.indexOf('router.post("/verify-team"'));
-ok(/callerTeamId\s*!==\s*targetTeamId/.test(rota), "H6: rota manager limited to the admin's own team");
+// P0-8 (15 Dec 2026): the check moved inside a transaction (memberTeamId(caller) !== teamId).
+ok(/memberTeamId\(caller\)\s*!==\s*teamId/.test(rota) && /db\.runTransaction/.test(rota), "H6: rota manager limited to the admin's own team (in a transaction)");
 
 // L1: looping /appoint-admin is gone
 ok(!/router\.post\("\/appoint-admin"/.test(routes), "L1: /appoint-admin removed");

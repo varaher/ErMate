@@ -91,15 +91,19 @@ export async function createTeamInvite(
  
   const idToken = await user.getIdToken();
  
+  // D3 (15 Dec 2026): the team link (no email) is one stable link the server reuses until a Team Admin
+  // taps Regenerate or Revoke — no time limit, no use limit; admin approval is the gate.
+  // A personal one-email invite keeps a use limit and expires after 7 days (set by the server).
   const body: any = {
-    maxUses: typeof params.maxUses === "number" && params.maxUses > 0 ? params.maxUses : 10,
     role: params.role || "resident"
   };
+  if (params.invitedEmail && typeof params.maxUses === "number" && params.maxUses > 0) {
+    body.maxUses = params.maxUses;
+  }
  
   if (params.hospitalId) body.hospitalId = params.hospitalId;
   if (params.hospitalName) body.hospitalName = params.hospitalName;
   if (params.invitedEmail) body.invitedEmail = params.invitedEmail;
-  body.expiresHours = 6; // Requirement A.5 & G.4: Invitation link valid for exactly six hours
  
   const res = await fetch("/api/team/create-invite", {
     method: "POST",
@@ -305,6 +309,19 @@ export async function activateWaitingTeams(
   return data;
 }
 /**
+ * P1-9 (15 Dec 2026): accepts a full pasted link or a bare code. Strips the address up to /join/ or
+ * /invite/, any ?query or #fragment, trailing slashes, spaces and quotes, so a link copied from
+ * WhatsApp or a browser bar still works.
+ */
+export function cleanInviteToken(input: string): string {
+  let t = String(input || "").trim().replace(/^[<"'\s]+|[>"'\s]+$/g, "");
+  t = t.replace(/^.*\/(join|invite)\//i, "");
+  t = t.split(/[?#]/)[0];
+  t = t.replace(/\/+$/g, "").trim();
+  return t;
+}
+
+/**
  * Submits an authenticated join request to a team using an invite token.
  * Never activates membership automatically; awaits Team Admin approval.
  */
@@ -316,7 +333,7 @@ export async function requestToJoinTeam(
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
  
-  const cleanToken = token.trim().replace(/^.*\/join\//, "");
+  const cleanToken = cleanInviteToken(token);
  
   const res = await fetch("/api/team/request-join", {
     method: "POST",
@@ -349,7 +366,7 @@ export async function acceptSecureTeamInvite(
   if (!user) throw new Error("Not authenticated");
   const idToken = await user.getIdToken();
  
-  const cleanToken = token.trim().replace(/^.*\/join\//, "");
+  const cleanToken = cleanInviteToken(token);
  
   const res = await fetch("/api/team/accept-invite", {
     method: "POST",

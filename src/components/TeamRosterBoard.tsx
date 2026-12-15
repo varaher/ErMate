@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { TeamMember, UserProfile, ClinicalCase, isPendingApprovalStatus, isActiveMembershipStatus } from "../types";
 import GoogleCalendarModal from "./GoogleCalendarModal";
-import { createTeamInvite, createHospitalWorkspace, acceptSecureTeamInvite, regenerateTeamInvite, revokeTeamInvite, verifyTeamInstitution, activateWaitingTeams, requestToJoinTeam, setTeamAdminRole, setTeamRotaManagerRole } from "../services/teamInviteService";
+import { createTeamInvite, createHospitalWorkspace, acceptSecureTeamInvite, regenerateTeamInvite, revokeTeamInvite, verifyTeamInstitution, activateWaitingTeams, requestToJoinTeam, setTeamAdminRole, setTeamRotaManagerRole, updateTeamWorkspace } from "../services/teamInviteService";
 import { auth, db } from "../firebase";
 import { doc, getDoc } from "firebase/firestore";
 
@@ -167,12 +167,23 @@ export default function TeamRosterBoard({
     typeof erPhysicalBedCapacity === "number" && erPhysicalBedCapacity > 0 ? erPhysicalBedCapacity : 30
   );
   const [configSavedNotice, setConfigSavedNotice] = useState(false);
+  // P0-6 / P1-6 (15 Dec 2026): Team Settings fill from the live team record until the admin starts typing,
+  // and save through the server so every member sees the change.
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [settingsError, setSettingsError] = useState("");
+  // Leave team: two-step confirm on the page (no browser pop-up).
+  const [confirmLeaveSettings, setConfirmLeaveSettings] = useState(false);
+  const [leavingTeam, setLeavingTeam] = useState(false);
+  // Member card actions (Team Admin / Rota Manager): inline result instead of alert + page reload.
+  const [memberActionBusy, setMemberActionBusy] = useState<string | null>(null);
+  const [memberActionError, setMemberActionError] = useState<{ id: string; msg: string } | null>(null);
 
   useEffect(() => {
-    if (typeof erPhysicalBedCapacity === "number" && erPhysicalBedCapacity > 0) {
+    if (typeof erPhysicalBedCapacity === "number" && erPhysicalBedCapacity > 0 && !settingsDirty) {
       setBedCapacityInput(erPhysicalBedCapacity);
     }
-  }, [erPhysicalBedCapacity]);
+  }, [erPhysicalBedCapacity, settingsDirty]);
 
   // Sandbox Simulator State
 
@@ -225,6 +236,18 @@ export default function TeamRosterBoard({
   const isCanonicalTeamMember = isTeamMember;
   const isUserHOD = isUserTeamAdmin;
 
+  // P1-6: fill Team Settings from the team record once it loads (and when another admin changes it),
+  // but never overwrite what this admin is typing.
+  const memberTeamName = String(myCanonicalMember?.teamName || "");
+  const memberHospitalName = String(myCanonicalMember?.hospitalName || myCanonicalMember?.hospital || "");
+  const memberDepartment = String(myCanonicalMember?.department || "");
+  useEffect(() => {
+    if (settingsDirty) return;
+    if (memberTeamName) setTeamNameInput(memberTeamName);
+    if (memberHospitalName) setWorkplaceInput(memberHospitalName);
+    if (memberDepartment) setDepartmentInput(memberDepartment);
+  }, [memberTeamName, memberHospitalName, memberDepartment, settingsDirty]);
+
   // TEAM-10 (2 Dec 2026): before offering "Create / Join team", read this doctor's own membership.
   // A network or server error must never look like "no team" (that invited a duplicate team).
   const [selfCheck, setSelfCheck] = useState<"checking" | "none" | "pending" | "active" | "error">("checking");
@@ -274,6 +297,15 @@ export default function TeamRosterBoard({
   };
   // ROTA-09: a doctor whose shift is unknown or deleted is shown as "Shift not set", never as the first shift.
   const UNSET_SHIFT = { id: "__unset", name: "Shift not set", time: "", color: "text-slate-500 bg-slate-50 border-slate-200 dark:text-slate-400 dark:bg-slate-400/10 dark:border-slate-400/20" };
+  // P1-5 (15 Dec 2026): "on duty" only for a real working shift of this team. An empty, unknown
+  // (e.g. old "Active") or off-duty shift is never counted as on duty.
+  const isWorkingShift = (shiftId: unknown): boolean => {
+    const id = String(shiftId || "");
+    if (!id || id === "off") return false;
+    const s: any = activeShifts.find((x: any) => x.id === id);
+    return Boolean(s) && s.offDuty !== true;
+  };
+  const isKnownShift = (shiftId: unknown): boolean => activeShifts.some((x: any) => x.id === String(shiftId || ""));
 
   const isInstitutionalVerified = Boolean(
     myCanonicalMember &&
@@ -534,7 +566,8 @@ export default function TeamRosterBoard({
       setGeneratedLink("");
       setInviteStatus("idle");
     } catch (err: any) {
-      alert(err?.message || "Failed to revoke invitation link.");
+      setInviteStatus("error");
+      setInviteGenerationError(err?.message || "Failed to revoke invitation link.");
     }
   };
 
@@ -661,6 +694,44 @@ export default function TeamRosterBoard({
     }
   };
 
+  // P0-6 (15 Dec 2026): Team Settings save through the server (teams, shift settings and every member's
+  // record), so the new team name / department / bed capacity reach the whole team.
+  const handleSaveTeamSettings = async () => {
+    setSettingsError("");
+    setConfigSavedNotice(false);
+    if (!isUserTeamAdmin) {
+      setSettingsError("Only Team Admins can change team settings.");
+      return;
+    }
+    const teamId = String(myCanonicalMember?.teamId || myCanonicalMember?.hospitalId || "").trim();
+    if (!teamId) {
+      setSettingsError("Your team could not be found. Close and reopen the Team page, then try again.");
+      return;
+    }
+    const name = teamNameInput.replace(/\s+/g, " ").trim();
+    const dept = departmentInput.replace(/\s+/g, " ").trim();
+    const cap = Number(bedCapacityInput);
+    if (name.length < 2 || name.length > 100) { setSettingsError("Team name must be 2–100 characters."); return; }
+    if (dept.length < 2 || dept.length > 100) { setSettingsError("Department must be 2–100 characters."); return; }
+    if (!Number.isInteger(cap) || cap < 1 || cap > 1000) { setSettingsError("ER bed capacity must be a whole number from 1 to 1000."); return; }
+
+    setSettingsSaving(true);
+    try {
+      await updateTeamWorkspace(teamId, { teamName: name, department: dept, erPhysicalBedCapacity: cap });
+      // Theme colour is a personal display choice (profile only). Its failure never undoes the team save.
+      if (onSaveConfig) {
+        try { await Promise.resolve(onSaveConfig(name, dept, teamColorInput)); } catch { /* team settings already saved */ }
+      }
+      setSettingsDirty(false);
+      setConfigSavedNotice(true);
+      setTimeout(() => setConfigSavedNotice(false), 4000);
+    } catch (e: any) {
+      setSettingsError(e?.message || "Team settings were not saved. Try again.");
+    } finally {
+      setSettingsSaving(false);
+    }
+  };
+
   // Filter calculations
   // Members list and rota show active members only; pending requests have their own approval list.
   const filteredMembers = teamMembers.filter(m => {
@@ -679,7 +750,7 @@ export default function TeamRosterBoard({
   const pendingInvites = teamMembers.filter(m => !isActiveMembershipStatus(m.status) && !isPendingApprovalStatus(m.status));
   const totalPending = pendingApprovals.length + pendingInvites.length;
 
-  const onDutyMembers = teamMembers.filter(m => m.shift && m.shift !== "off" && isActiveMembershipStatus(m.status));
+  const onDutyMembers = teamMembers.filter(m => isWorkingShift(m.shift) && isActiveMembershipStatus(m.status));
   // Checked-in doctors from the duty board once it has loaded (being on the rota is not "on duty").
   const onDutyCount = boardCounts ? boardCounts.checkedIn : onDutyMembers.length;
 
@@ -759,7 +830,7 @@ export default function TeamRosterBoard({
         <div className="mb-4"><TeamsBetaNote /></div>
         <HowTeamsWorks stage="independent" />
         <div data-testid="team-unlock-hint">
-          <TeamStartCard role={profile?.displayRole || profile?.role} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
+          <TeamStartCard role={profile?.displayRole || profile?.role} hospitalKey={String(profile?.hospitalDirectoryId || profile?.hospital || "")} onCreate={() => setShowCreateTeamModal(true)} onJoin={() => setShowJoinModal(true)} />
         </div>
 
         {/* Modal: Create Team Workspace */}
@@ -1120,7 +1191,8 @@ export default function TeamRosterBoard({
               </p>
             </div>
 
-            {/* Primary Actions */}
+            {/* Primary Actions — Team Admins only (P1-7) */}
+            {isUserTeamAdmin && (
             <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
@@ -1142,6 +1214,7 @@ export default function TeamRosterBoard({
                 <span>Invite Team</span>
               </button>
             </div>
+            )}
           </div>
 
           {/* 4 Summary Cards */}
@@ -1283,6 +1356,7 @@ export default function TeamRosterBoard({
                 <p className="text-[11px] text-slate-400 max-w-sm mx-auto">
                   Add doctors using the directory or share your team invitation link.
                 </p>
+                {isUserTeamAdmin && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1293,13 +1367,14 @@ export default function TeamRosterBoard({
                 >
                   + Add First Clinician
                 </button>
+                )}
               </div>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
                 {joinedMembers.map((member) => {
                   const isSelf = member.email.toLowerCase().trim() === userEmailLower;
                   const shiftObj = activeShifts.find(s => s.id === member.shift) || UNSET_SHIFT;
-                  const isOnDuty = member.shift && member.shift !== "off";
+                  const isOnDuty = isWorkingShift(member.shift);
 
                   return (
                     <div
@@ -1381,6 +1456,7 @@ export default function TeamRosterBoard({
               </p>
             </div>
 
+            {isUserTeamAdmin && (
             <div className="flex items-center gap-2 w-full sm:w-auto">
               <button
                 type="button"
@@ -1400,10 +1476,11 @@ export default function TeamRosterBoard({
                 <span>Invite Team</span>
               </button>
             </div>
+            )}
           </div>
 
-          {/* Add Clinician Form (Collapsible or visible) */}
-          {showAddMemberForm && (
+          {/* Add Clinician Form (Collapsible or visible) — Team Admins only */}
+          {showAddMemberForm && isUserTeamAdmin && (
             <div className="bg-white dark:bg-slate-900 border-2 border-indigo-200 dark:border-indigo-900/50 rounded-2xl p-5 space-y-4 shadow-sm animate-fade-in">
               <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
@@ -1555,7 +1632,7 @@ export default function TeamRosterBoard({
               {personalInviteLinks.length > 0 && (
                 <div className="mt-4 border-t border-slate-100 dark:border-slate-800 pt-3 space-y-2">
                   <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wide">
-                    Send each doctor their link (valid 6 hours, works only for their email)
+                    Send each doctor their link (valid 7 days, works only for their email)
                   </p>
                   {personalInviteLinks.map(p => (
                     <div key={p.email} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
@@ -1589,7 +1666,8 @@ export default function TeamRosterBoard({
             </div>
           )}
 
-          {/* Canonical Team Invitation Card */}
+          {/* Canonical Team Invitation Card — Team Admins only (P1-7) */}
+          {isUserTeamAdmin && (
           <div className="bg-gradient-to-br from-indigo-50/60 to-purple-50/40 dark:from-slate-900 dark:to-indigo-950/20 border border-indigo-150 dark:border-indigo-900/40 rounded-2xl p-5 space-y-4 shadow-xs">
             <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
               <div>
@@ -1601,12 +1679,12 @@ export default function TeamRosterBoard({
                 </h3>
               </div>
               <span className="text-[10px] bg-indigo-100 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-bold px-2 py-0.5 rounded-full font-mono">
-                Active 6-Hour Link
+                Team link
               </span>
             </div>
 
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Share this reusable invite link with your emergency team. Anyone with the link can request to join, and Team Admins will approve their role.
+              Share this one link with your emergency team (like a WhatsApp group link). It keeps working until you tap New link or Revoke. Anyone who opens it can only ask to join — a Team Admin approves each doctor.
             </p>
 
             {inviteStatus === "error" ? (
@@ -1667,7 +1745,7 @@ export default function TeamRosterBoard({
                 {isUserTeamAdmin && (
                   <div className="flex items-center justify-between pt-1 px-1">
                     <span className="text-[10.5px] text-slate-500 dark:text-slate-400 font-mono">
-                      Token is secured & expires in 6 hours.
+                      Works until you make a new link or revoke it.
                     </span>
                     <div className="flex items-center gap-2">
                       <button
@@ -1694,6 +1772,7 @@ export default function TeamRosterBoard({
               </div>
             )}
           </div>
+          )}
 
           {/* Pending Invitations & Join Requests */}
           {(pendingApprovals.length > 0 || pendingInvites.length > 0) && (
@@ -1865,6 +1944,11 @@ export default function TeamRosterBoard({
                               Team Admin
                             </span>
                           )}
+                          {(member.isRotaManager === true || (member as any).rotaManager === true) && (
+                            <span className="text-[8.5px] bg-teal-100 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 font-mono font-bold px-1.5 py-0.2 rounded border border-teal-200 dark:border-teal-800">
+                              Rota Manager
+                            </span>
+                          )}
                         </div>
                         <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono mt-0.5">
                           {member.email}
@@ -1907,12 +1991,13 @@ export default function TeamRosterBoard({
 
                       <div className="text-right">
                         <span className="text-[9px] text-slate-400 uppercase font-bold font-mono block">Shift Rota</span>
-                        {isUserHOD || isSelf ? (
+                        {canEditShifts || isSelf ? (
                           <select
-                            value={member.shift}
-                            onChange={e => onUpdateShift(member.id, e.target.value)}
+                            value={isKnownShift(member.shift) ? member.shift : ""}
+                            onChange={e => { if (e.target.value) onUpdateShift(member.id, e.target.value); }}
                             className="bg-transparent text-xs font-bold text-indigo-600 dark:text-indigo-400 focus:outline-none cursor-pointer"
                           >
+                            {!isKnownShift(member.shift) && <option value="" disabled>Shift not set</option>}
                             {activeShifts.map(s => (
                               <option key={s.id} value={s.id}>{s.name}</option>
                             ))}
@@ -1929,18 +2014,45 @@ export default function TeamRosterBoard({
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
+                            disabled={memberActionBusy === member.id}
                             onClick={async () => {
+                              setMemberActionBusy(member.id);
+                              setMemberActionError(null);
                               try {
                                 const currentIsAdmin = member.isTeamAdmin === true || member.teamRole === "admin";
                                 await setTeamAdminRole(member.id, !currentIsAdmin);
-                                window.location.reload();
+                                // The member list is live: the badge updates by itself, no reload needed.
                               } catch (e: any) {
-                                alert(e.message || "Failed to update admin role.");
+                                setMemberActionError({ id: member.id, msg: e?.message || "Failed to update admin role." });
+                              } finally {
+                                setMemberActionBusy(null);
                               }
                             }}
-                            className="text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 text-[11px] font-bold cursor-pointer"
+                            className="text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                           >
                             {(member.isTeamAdmin === true || member.teamRole === "admin") ? "Revoke Admin" : "Make Admin"}
+                          </button>
+                          <span className="text-slate-300 dark:text-slate-700">•</span>
+                          {/* P0-8 (15 Dec 2026): Team Admins appoint / remove Rota Managers here. */}
+                          <button
+                            type="button"
+                            data-testid="toggle-rota-manager"
+                            disabled={memberActionBusy === member.id}
+                            onClick={async () => {
+                              setMemberActionBusy(member.id);
+                              setMemberActionError(null);
+                              try {
+                                const isRm = member.isRotaManager === true || (member as any).rotaManager === true;
+                                await setTeamRotaManagerRole(member.id, !isRm);
+                              } catch (e: any) {
+                                setMemberActionError({ id: member.id, msg: e?.message || "Failed to update Rota Manager." });
+                              } finally {
+                                setMemberActionBusy(null);
+                              }
+                            }}
+                            className="text-slate-500 hover:text-teal-600 dark:hover:text-teal-400 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                          >
+                            {(member.isRotaManager === true || (member as any).rotaManager === true) ? "Remove Rota Manager" : "Make Rota Manager"}
                           </button>
                           <span className="text-slate-300 dark:text-slate-700">•</span>
                           {pendingDeleteId === member.id ? (
@@ -1977,6 +2089,9 @@ export default function TeamRosterBoard({
                         <span className="text-[10px] text-slate-400 font-mono">
                           {isSelf ? "My Profile" : "Verified Doctor"}
                         </span>
+                      )}
+                      {memberActionError?.id === member.id && (
+                        <span role="alert" className="text-[10.5px] text-rose-600 font-semibold">{memberActionError.msg}</span>
                       )}
 
                       <button
@@ -2060,6 +2175,7 @@ export default function TeamRosterBoard({
                 </button>
               )}
 
+              {canEditShifts && (
               <button
                 type="button"
                 onClick={() => setShowShiftManagerModal(true)}
@@ -2068,6 +2184,7 @@ export default function TeamRosterBoard({
                 <Plus className="w-3.5 h-3.5" />
                 <span>+ Add / Edit Shifts</span>
               </button>
+              )}
             </div>
           </div>
 
@@ -2082,10 +2199,10 @@ export default function TeamRosterBoard({
                   : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-800 hover:bg-slate-50"
               }`}
             >
-              All Shifts ({teamMembers.length})
+              All Shifts ({joinedMembers.length})
             </button>
             {activeShifts.map(s => {
-              const count = teamMembers.filter(m => m.shift === s.id).length;
+              const count = joinedMembers.filter(m => m.shift === s.id).length;
               return (
                 <button
                   key={s.id}
@@ -2114,7 +2231,7 @@ export default function TeamRosterBoard({
               {filteredMembers.map(member => {
                 const shiftObj = activeShifts.find(s => s.id === member.shift) || UNSET_SHIFT;
                 const isSelf = member.email.toLowerCase().trim() === userEmailLower;
-                const isOnDuty = member.shift && member.shift !== "off";
+                const isOnDuty = isWorkingShift(member.shift);
 
                 return (
                   <div key={member.id} className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -2129,18 +2246,25 @@ export default function TeamRosterBoard({
                     </div>
 
                     <div className="flex items-center gap-2.5 self-start sm:self-center">
-                      {/* Shift selector */}
+                      {/* Shift selector — Rota Managers / Team Admins for everyone, others only for themselves (P1-7) */}
+                      {canEditShifts || isSelf ? (
                       <select
-                        value={member.shift}
-                        onChange={e => onUpdateShift(member.id, e.target.value)}
+                        value={isKnownShift(member.shift) ? member.shift : ""}
+                        onChange={e => { if (e.target.value) onUpdateShift(member.id, e.target.value); }}
                         className={`text-xs font-bold rounded-xl px-2.5 py-1.5 border focus:outline-none cursor-pointer ${shiftObj.color}`}
                       >
+                        {!isKnownShift(member.shift) && <option value="" disabled>Shift not set</option>}
                         {activeShifts.map(s => (
                           <option key={s.id} value={s.id}>
                             {s.name} ({s.time})
                           </option>
                         ))}
                       </select>
+                      ) : (
+                        <span className={`text-xs font-bold rounded-xl px-2.5 py-1.5 border ${shiftObj.color}`}>
+                          {shiftObj.name}{shiftObj.time ? ` (${shiftObj.time})` : ""}
+                        </span>
+                      )}
 
                       {/* On Duty Status Badge */}
                       {isOnDuty ? (
@@ -2239,16 +2363,17 @@ export default function TeamRosterBoard({
               <div className="space-y-3.5">
                 <div className="space-y-1">
                   <label className="text-[10px] font-bold text-slate-500 uppercase font-mono">Hospital / Institution Name</label>
+                  {/* The hospital is fixed for a team (one team per hospital). Shown, not edited here. */}
                   <input
                     type="text"
                     value={workplaceInput}
-                    onChange={e => {
-                      setWorkplaceInput(e.target.value);
-                      if (onHospitalChange) onHospitalChange(e.target.value);
-                    }}
-                    placeholder="e.g. City Emergency Care"
-                    className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white focus:outline-none"
+                    readOnly
+                    aria-readonly="true"
+                    className="w-full bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-600 dark:text-slate-300 focus:outline-none cursor-default"
                   />
+                  <p className="text-[10px] text-slate-400 dark:text-slate-500 leading-tight">
+                    To correct the hospital name, contact ErMate support.
+                  </p>
                 </div>
 
                 <div className="space-y-1">
@@ -2256,18 +2381,22 @@ export default function TeamRosterBoard({
                   <input
                     type="text"
                     value={departmentInput}
-                    onChange={e => setDepartmentInput(e.target.value)}
+                    disabled={!isUserTeamAdmin}
+                    maxLength={100}
+                    onChange={e => { setSettingsDirty(true); setDepartmentInput(e.target.value); }}
                     placeholder="e.g. Emergency & Trauma Medicine"
                     className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white focus:outline-none"
                   />
                 </div>
 
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-500 uppercase font-mono">Team Core Identifier</label>
+                  <label className="text-[10px] font-bold text-slate-500 uppercase font-mono">Team Name</label>
                   <input
                     type="text"
                     value={teamNameInput}
-                    onChange={e => setTeamNameInput(e.target.value)}
+                    disabled={!isUserTeamAdmin}
+                    maxLength={100}
+                    onChange={e => { setSettingsDirty(true); setTeamNameInput(e.target.value); }}
                     placeholder="e.g. EM Trauma Response Core"
                     className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-bold text-slate-900 dark:text-white focus:outline-none"
                   />
@@ -2281,11 +2410,13 @@ export default function TeamRosterBoard({
                   <input
                     type="number"
                     min={1}
-                    max={200}
+                    max={1000}
                     value={bedCapacityInput}
+                    disabled={!isUserTeamAdmin}
                     onChange={e => {
+                      setSettingsDirty(true);
                       const val = parseInt(e.target.value, 10);
-                      setBedCapacityInput(isNaN(val) ? 1 : Math.max(1, val));
+                      setBedCapacityInput(isNaN(val) ? 1 : Math.min(1000, Math.max(1, val)));
                     }}
                     className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none"
                   />
@@ -2301,7 +2432,8 @@ export default function TeamRosterBoard({
                       <button
                         key={color}
                         type="button"
-                        onClick={() => setTeamColorInput(color)}
+                        disabled={!isUserTeamAdmin}
+                        onClick={() => { setSettingsDirty(true); setTeamColorInput(color); }}
                         className={`flex-1 py-1 px-2 rounded-lg text-[10px] font-mono capitalize border transition-all ${
                           teamColorInput === color
                             ? "bg-slate-900 text-white dark:bg-white dark:text-slate-950 border-slate-800 font-black shadow-xs"
@@ -2315,29 +2447,32 @@ export default function TeamRosterBoard({
                 </div>
 
                 {configSavedNotice && (
-                  <p className="text-xs text-emerald-600 bg-emerald-50 border border-emerald-200 p-2 rounded-xl font-mono">
-                    ✓ Workplace configuration saved successfully!
+                  <p role="status" className="text-xs text-emerald-600 bg-emerald-50 border border-emerald-200 p-2 rounded-xl font-mono">
+                    ✓ Team settings saved. Everyone in the team now sees the new details.
+                  </p>
+                )}
+                {settingsError && (
+                  <p role="alert" className="text-xs text-rose-700 bg-rose-50 border border-rose-200 p-2 rounded-xl">
+                    {settingsError}
                   </p>
                 )}
 
-                <button
-                  type="button"
-                  onClick={async () => {
-                    const validCapacity = Math.max(1, Math.floor(bedCapacityInput));
-                    if (onUpdateBedCapacity) {
-                      await onUpdateBedCapacity(validCapacity);
-                    }
-                    if (onSaveConfig) {
-                      onSaveConfig(teamNameInput, departmentInput, teamColorInput);
-                    }
-                    setConfigSavedNotice(true);
-                    setTimeout(() => setConfigSavedNotice(false), 3000);
-                  }}
-                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <ShieldCheck className="w-4 h-4" />
-                  <span>Apply & Update Configuration</span>
-                </button>
+                {isUserTeamAdmin ? (
+                  <button
+                    type="button"
+                    data-testid="save-team-settings"
+                    disabled={settingsSaving}
+                    onClick={handleSaveTeamSettings}
+                    className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-extrabold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <ShieldCheck className="w-4 h-4" />
+                    <span>{settingsSaving ? "Saving…" : "Save team settings"}</span>
+                  </button>
+                ) : (
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
+                    Only Team Admins can change these settings.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -2422,20 +2557,47 @@ export default function TeamRosterBoard({
                 );
               })()}
 
-              {/* Leave Team option */}
-              {onLeaveTeam && !isUserHOD && (
-                <div className="pt-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (confirm("Are you sure you want to leave this clinical team?")) {
-                        onLeaveTeam();
-                      }
-                    }}
-                    className="w-full py-2 border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-bold rounded-xl transition-all cursor-pointer"
-                  >
-                    Leave Clinical Team
-                  </button>
+              {/* Leave Team — every member, Team Admins included (P1-10). The server refuses if you are the
+                  only Team Admin while others remain, and says what to do. */}
+              {onLeaveTeam && (
+                <div className="pt-2 space-y-2">
+                  {!confirmLeaveSettings ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmLeaveSettings(true)}
+                      className="w-full py-2 border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-bold rounded-xl transition-all cursor-pointer"
+                    >
+                      Leave Clinical Team
+                    </button>
+                  ) : (
+                    <div className="border border-rose-200 bg-rose-50/60 dark:bg-rose-950/20 rounded-xl p-3 space-y-2">
+                      <p className="text-xs text-rose-700 dark:text-rose-300 font-semibold">
+                        Leave this team? Your own cases and your own plan stay with you.
+                        {isUserTeamAdmin ? " If you are the only Team Admin, make someone else Team Admin first." : ""}
+                      </p>
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          disabled={leavingTeam}
+                          onClick={async () => {
+                            setLeavingTeam(true);
+                            try { await onLeaveTeam(); } finally { setLeavingTeam(false); setConfirmLeaveSettings(false); }
+                          }}
+                          className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white text-xs font-bold rounded-xl cursor-pointer"
+                        >
+                          {leavingTeam ? "Leaving…" : "Yes, leave team"}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={leavingTeam}
+                          onClick={() => setConfirmLeaveSettings(false)}
+                          className="flex-1 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold rounded-xl cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -2472,7 +2634,7 @@ export default function TeamRosterBoard({
 
             <div className="p-5 space-y-4 text-xs">
               <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed font-sans">
-                Share this reusable invite link with your emergency team. Anyone with the link can request to join, and Team Admins will approve their role.
+                Share this one link with your emergency team (like a WhatsApp group link). It keeps working until you tap New link or Revoke. Anyone who opens it can only ask to join — a Team Admin approves each doctor.
               </p>
 
               {inviteStatus === "error" ? (
@@ -2530,7 +2692,7 @@ export default function TeamRosterBoard({
 
                   {isUserTeamAdmin && (
                     <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-[11px]">
-                      <span className="text-slate-400 font-mono">Reusable link, valid 6 hours</span>
+                      <span className="text-slate-400 font-mono">Works until you make a new link or revoke it</span>
                       <div className="flex items-center gap-2">
                         <button
                           type="button"

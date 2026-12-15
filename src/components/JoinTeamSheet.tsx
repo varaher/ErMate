@@ -28,25 +28,22 @@ export default function JoinTeamSheet({ token, defaultRole = "", onClose, onOpen
   const [role, setRole] = useState(() => TEAM_ROLE_OPTIONS.find((r) => r.toLowerCase() === String(defaultRole).toLowerCase() && r !== "HOD") || "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // P1-9 (15 Dec 2026): the team card loaded but "am I already in it?" failed. Show a retry under the
+  // card instead of an error banner above it plus a spinner that never stops.
+  const [statusError, setStatusError] = useState("");
 
   const load = useCallback(async () => {
-    setLoadError(null); setError("");
+    setLoadError(null); setError(""); setStatusError("");
     const p = await previewInvite(token);
-    if (p.ok === false) { setLoadError({ kind: p.kind, error: p.error }); return; }
+    if (p.ok === false) { setCard(null); setStatus(null); setLoadError({ kind: p.kind, error: p.error }); return; }
     setCard(p.card);
     try {
       const s = await getJoinStatus(token);
       setStatus(s.status); setMyTeamName(s.myTeamName);
-  } catch (e: any) {
-  setStatus(null);
-
-  setLoadError({
-    kind: "network",
-    error:
-      e?.message ||
-      "Unable to confirm your membership. Please try again."
-  });
-}
+    } catch (e: any) {
+      setStatus(null);
+      setStatusError(e?.message || "Unable to confirm your membership. Please try again.");
+    }
   }, [token]);
  useEffect(() => {
   void load();
@@ -160,7 +157,13 @@ const send = async () => {
               )}
             </div>
 
-            {status === null && <div className="flex justify-center"><Loader2 className="w-5 h-5 animate-spin text-slate-400" /></div>}
+            {status === null && !statusError && <div className="flex justify-center"><Loader2 className="w-5 h-5 animate-spin text-slate-400" /></div>}
+            {status === null && statusError && (
+              <div className="text-center space-y-2" role="alert">
+                <p className="text-sm text-slate-600 dark:text-slate-300">{statusError}</p>
+                <button type="button" onClick={load} className={`${btn} bg-emerald-600 text-white`}>Try again</button>
+              </div>
+            )}
 
             {status === "none" && (
               <div className="space-y-3">

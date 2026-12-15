@@ -1650,6 +1650,9 @@ export default function ProfileSettingsView({
             onLeaveTeam={onLeaveTeam}
             onEditProfile={() => setSelectedSubSection("profile")}
             onEditHospital={() => setSelectedSubSection("facility")}
+            /* P0-6 (15 Dec 2026): the Team page shows the real bed capacity, not the 30 fallback. */
+            erPhysicalBedCapacity={erPhysicalBedCapacity}
+            onUpdateBedCapacity={onUpdateBedCapacity}
           />
         </div>
       );

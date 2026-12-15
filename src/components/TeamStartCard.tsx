@@ -7,7 +7,7 @@ import HospitalTeamFinder from "./HospitalTeamFinder";
  * Plain-words "Work as a team" card for doctors who are not in a team yet (More → Team).
  * Presentation only. Create / Join open the existing team modals.
  */
-export default function TeamStartCard({ onCreate, onJoin, role }: { onCreate: () => void; onJoin: () => void; role?: string }) {
+export default function TeamStartCard({ onCreate, onJoin, role, hospitalKey }: { onCreate: () => void; onJoin: () => void; role?: string; hospitalKey?: string }) {
   // One team per hospital: when the doctor's hospital already has a team, offer "Request to join"
   // and hide "Create team" (the server refuses a second team for the same hospital anyway).
   const [hospitalHasTeam, setHospitalHasTeam] = useState(false);
@@ -26,7 +26,7 @@ export default function TeamStartCard({ onCreate, onJoin, role }: { onCreate: ()
         </p>
       </div>
 
-      <HospitalTeamFinder role={role} onResult={setHospitalHasTeam} />
+      <HospitalTeamFinder role={role} onResult={setHospitalHasTeam} hospitalKey={hospitalKey} />
 
       {!hospitalHasTeam && (
       <div className="rounded-3xl border border-indigo-200 dark:border-indigo-900 bg-indigo-50/60 dark:bg-indigo-950/30 p-5 space-y-3">

@@ -11,9 +11,12 @@ import { getMyHospitalTeam, requestJoinHospitalTeam, ExistingHospitalTeam } from
 export default function HospitalTeamFinder({
   role,
   onResult,
+  hospitalKey = "",
 }: {
   role?: string;
   onResult?: (found: boolean) => void;
+  /** P1-10 (15 Dec 2026): the doctor's hospital (directory id or name). When it changes in Profile, look again. */
+  hospitalKey?: string;
 }) {
   const [team, setTeam] = useState<ExistingHospitalTeam | null>(null);
   const [sent, setSent] = useState(false);
@@ -22,6 +25,8 @@ export default function HospitalTeamFinder({
 
   useEffect(() => {
     let cancelled = false;
+    setTeam(null);
+    setSent(false);
     getMyHospitalTeam()
       .then((r) => {
         if (cancelled) return;
@@ -32,7 +37,7 @@ export default function HospitalTeamFinder({
       .catch(() => { if (!cancelled) onResult?.(false); }); // lookup failure never blocks Create/Join
     return () => { cancelled = true; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [hospitalKey]);
 
   if (!team) return null;
 

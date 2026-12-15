@@ -6086,8 +6086,12 @@ const handleDeclineTeamMember = async (memberId: string) => {
   } catch (err: any) {
     console.error("Error leaving team:", err);
 
-    alert(
-      err?.message || "Failed to leave team."
+    // P1-10 / P2-2 (15 Dec 2026): in-app message, no browser pop-up. The server explains what to do
+    // (e.g. appoint another Team Admin first).
+    triggerNotification(
+      "Could not leave the team",
+      err?.message || "Failed to leave team.",
+      "warning"
     );
   }
 };
@@ -6565,8 +6569,20 @@ const handleUpdateErPhysicalBedCapacity = async (newCapacity: number) => {
       "hod / shift lead"
     ].includes(normalizedRole);
 
-    if (!isPlatformAdmin && (!isActive || !isVerified || !isHospitalHod)) {
+    // P0-7 (15 Dec 2026): same people as firestore.rules isRotaManagerFor() and the shift-timings
+    // handler — HOD, Team Admin (any designation) or Rota Manager — not exact HOD titles only.
+    const isFacilityEditor =
+      isHospitalHod ||
+      membership.isTeamAdmin === true ||
+      membership.teamRole === "admin" ||
+      membership.isRotaManager === true ||
+      membership.rotaManager === true;
+
+    if (!isPlatformAdmin && (!isActive || !isVerified)) {
       throw new Error("Your verified hospital membership could not be confirmed. Facility settings were not changed.");
+    }
+    if (!isPlatformAdmin && !isFacilityEditor) {
+      throw new Error("Only the Team Admin, HOD or a Rota Manager can change ER bed capacity.");
     }
 
     const trustedHospitalId =
