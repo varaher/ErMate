@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 export interface CasePendingStatus {
   isPending: boolean;

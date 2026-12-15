@@ -982,6 +982,11 @@ const effectiveAdmin = (m: any) =>
   teamActive(m?.status) && (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true ||
     (m.membershipVerified === true && TEAM_HEALTH_HOD_ROLES.has(String(m.role || "").trim().toLowerCase())));
 const nameKeyOf = (t: string) => String(t || "").toLowerCase().replace(/[.'’`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+// Batch 4 (15 Dec 2026): the ONLY two status spellings firestore.rules accept as an active member.
+const RULES_ACTIVE = new Set(["active", "Active (Joined)"]);
+// Collections where old records are shared by hospital NAME (firestore.rules canAccessLegacyHospital /
+// sameHospital), not by team id. Counts only — no patient content leaves the database.
+const LEGACY_NAME_COLLECTIONS = ["cases", "handovers", "handoverPatients", "handover_patients", "quick_paste_patients"];
 
 router.get("/team-health", async (_req, res) => {
   try {
@@ -1037,6 +1042,94 @@ router.get("/team-health", async (_req, res) => {
         if (Number.isFinite(at) && now - at > 30 * 24 * 60 * 60 * 1000) stalePending.push({ ...who(m), requestedAt: m.requestedAt || m.createdAt });
       }
     }
+
+    // ── Batch 4 read-only checks (TEAM-A01 / A07 / A13) ─────────────────────────────────────────────
+    // A01: what would change if "admin" required an approved membership everywhere.
+    const unverifiedAdmins: any[] = [];          // active + admin flag, but membershipVerified is not true
+    const statusSpellingMismatch: any[] = [];    // server treats as active, rules do not
+    const conflictingTeamIds: any[] = [];        // hospitalId and teamId disagree
+    for (const m of members) {
+      const active = teamActive(m.status);
+      const adminFlag = m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true;
+      if (active && adminFlag && m.membershipVerified !== true) unverifiedAdmins.push(who(m));
+      if (active && !RULES_ACTIVE.has(String(m.status || ""))) statusSpellingMismatch.push({ ...who(m), rawStatus: String(m.status || "") });
+      const hid = String(m.hospitalId || "").trim();
+      const tid = String(m.teamId || "").trim();
+      if (hid && tid && hid !== tid) conflictingTeamIds.push({ ...who(m), hospitalId: hid, teamIdField: tid });
+    }
+
+    // A13: teams that are matched to each other by hospital NAME only (one side has no district and no
+    // directory id). Today the second doctor is told "your hospital already has a team".
+    const nameOnlyHospitalMatches: any[] = [];
+    {
+      const byName = new Map<string, any[]>();
+      for (const [teamId, list] of byTeam) {
+        // Only real team records take part in "your hospital already has a team" (server reads teams/*).
+        if (!teams.has(teamId)) continue;
+        const t = teams.get(teamId) || {};
+        const nk = t.hospitalNameKey || nameKeyOf(t.hospitalName || list[0]?.hospitalName || "");
+        if (!nk) continue;
+        if (!byName.has(nk)) byName.set(nk, []);
+        byName.get(nk)!.push({ teamId, teamName: t.teamName || "", hospitalName: t.hospitalName || "", district: t.district || "", directoryId: t.hospitalDirectoryId || "", activeMembers: list.length });
+      }
+      // A team with neither a directory id nor a district is matched by name alone, so it blocks EVERY
+      // hospital of that name (in any district) from creating its own team.
+      for (const [nameKey, list] of byName) {
+        const weak = list.filter((x) => !x.directoryId && !x.district);
+        if (weak.length > 0) nameOnlyHospitalMatches.push({ nameKey, teams: list, missingLocation: weak.length });
+      }
+    }
+
+    // A07: old records shared by hospital NAME. For each name: how many records, and how many DIFFERENT
+    // teams have an active, approved member whose hospitalId / hospitalName / hospital / legacyHospitalNames
+    // equals that name exactly (the same test the rules use). 0 = orphan, 1 = safe to move to that team's
+    // id, 2+ = ambiguous (another hospital's doctors could read them) → quarantine for review.
+    const nameToTeams = new Map<string, Set<string>>();
+    for (const m of members) {
+      if (!teamActive(m.status) || m.membershipVerified !== true) continue;
+      const teamId = String(m.teamId || m.hospitalId || "");
+      if (!teamId) continue;
+      const names = [m.hospitalId, m.hospitalName, m.hospital, ...(Array.isArray(m.legacyHospitalNames) ? m.legacyHospitalNames : [])]
+        .map((x: any) => String(x || "")).filter(Boolean);
+      for (const n of new Set(names)) {
+        if (!nameToTeams.has(n)) nameToTeams.set(n, new Set());
+        nameToTeams.get(n)!.add(teamId);
+      }
+    }
+    const legacyByName = new Map<string, Record<string, number>>();
+    const legacyScanned: Record<string, number> = {};
+    for (const col of LEGACY_NAME_COLLECTIONS) {
+      let q: any = db.collection(col);
+      if (typeof q.select === "function") q = q.select("hospital", "workspaceType", "hospitalId");
+      const snap = await q.limit(20000).get().catch(() => ({ docs: [] }));
+      legacyScanned[col] = snap.docs.length;
+      for (const d of snap.docs) {
+        const x = d.data() || {};
+        if (col === "cases" && x.workspaceType) continue; // modern case: shared by team id, not by name
+        const name = String(x.hospital || "");
+        if (!name) continue;
+        if (!legacyByName.has(name)) legacyByName.set(name, {});
+        const counts = legacyByName.get(name)!;
+        counts[col] = (counts[col] || 0) + 1;
+      }
+    }
+    const legacyHospitalRecords = [...legacyByName.entries()].map(([name, counts]) => {
+      const teamIds = [...(nameToTeams.get(name) || new Set<string>())];
+      const records = Object.values(counts).reduce((a, b) => a + b, 0);
+      return {
+        hospitalName: name, records, counts,
+        teams: teamIds.map((id) => ({ teamId: id, teamName: teams.get(id)?.teamName || "" })),
+        verdict: teamIds.length === 0 ? "orphan" : teamIds.length === 1 ? "one_team" : "ambiguous",
+      };
+    }).sort((a, b) => (a.verdict === "ambiguous" ? -1 : 0) - (b.verdict === "ambiguous" ? -1 : 0) || b.records - a.records);
+    const legacySummary = {
+      names: legacyHospitalRecords.length,
+      ambiguous: legacyHospitalRecords.filter((r) => r.verdict === "ambiguous").length,
+      oneTeam: legacyHospitalRecords.filter((r) => r.verdict === "one_team").length,
+      orphan: legacyHospitalRecords.filter((r) => r.verdict === "orphan").length,
+      records: legacyHospitalRecords.reduce((a, r) => a + r.records, 0),
+      scanned: legacyScanned,
+    };
 
     const teamsWithoutAdmin: any[] = [];
     for (const [teamId, list] of byTeam) {
@@ -1102,10 +1195,15 @@ router.get("/team-health", async (_req, res) => {
         stalePending: stalePending.length,
         teamPaymentsToReview: teamPaymentsToReview.length, refundedTeamPayments: refundedTeamPayments.length,
         chargedAfterSwitch: chargedAfterSwitch.length,
+        unverifiedAdmins: unverifiedAdmins.length, statusSpellingMismatch: statusSpellingMismatch.length,
+        conflictingTeamIds: conflictingTeamIds.length, nameOnlyHospitalMatches: nameOnlyHospitalMatches.length,
+        legacyHospitalNames: legacySummary.names, legacyAmbiguous: legacySummary.ambiguous,
       },
       hodDowngraded, designationMismatch, adminFlagConflicts, teamsWithoutAdmin,
       duplicateHospitalTeams, badInstitutionMirror, stalePending,
       teamPaymentsToReview, refundedTeamPayments, chargedAfterSwitch,
+      unverifiedAdmins, statusSpellingMismatch, conflictingTeamIds, nameOnlyHospitalMatches,
+      legacyHospitalRecords: legacyHospitalRecords.slice(0, 300), legacySummary,
     });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "Could not build the team health report." });

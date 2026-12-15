@@ -8,7 +8,7 @@
 //   - how rows are split into printed pages by measured height.
 // Nothing here invents a finding, a status or a completed task: a value is copied as documented, or it is
 // "not documented". Type-only imports, so the file is safe anywhere.
-import type { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 // ── helpers ────────────────────────────────────────────────────────────────
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "");

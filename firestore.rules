@@ -451,6 +451,12 @@ service cloud.firestore {
         && !('selfSeatUntil' in incoming())
         && !('isTeamAdmin' in incoming())
         && !('teamRole' in incoming())
+        // TEAM-A14 (15 Dec 2026): team-authority copies are written only by the server.
+        && !('hospitalId' in incoming())
+        && !('teamId' in incoming())
+        && !('isRotaManager' in incoming())
+        && !('rotaManager' in incoming())
+        && !('isAdmin' in incoming())
       && incoming().get('subscriptionTier', 'Free Standard')
      == 'Free Standard';
 
@@ -489,6 +495,13 @@ service cloud.firestore {
   && incoming().get('selfSeatUntil', null) == existing().get('selfSeatUntil', null)
   && incoming().get('isTeamAdmin', null) == existing().get('isTeamAdmin', null)
   && incoming().get('teamRole', null) == existing().get('teamRole', null)
+  // TEAM-A14 (15 Dec 2026): the team-authority copies on the profile are server-only too.
+  // Authority always comes from team_members/{uid}; these stop any screen trusting a self-edited copy.
+  && incoming().get('hospitalId', null) == existing().get('hospitalId', null)
+  && incoming().get('teamId', null) == existing().get('teamId', null)
+  && incoming().get('isRotaManager', null) == existing().get('isRotaManager', null)
+  && incoming().get('rotaManager', null) == existing().get('rotaManager', null)
+  && incoming().get('isAdmin', null) == existing().get('isAdmin', null)
 )
         )
         && incoming().name is string && incoming().name.size() <= 100
@@ -760,7 +773,9 @@ match /teamAuditLog/{logId} {
 
 // ── Teams / Workspaces — trusted backend only ──────────
 match /teams/{teamId} {
-  allow read: if isLoggedIn();
+  // TEAM-A02 (15 Dec 2026): a team's record is read by its own approved members (and the platform admin).
+  // Finding a hospital's team and joining by link go through the server, which does not use these rules.
+  allow read: if isPlatformAdmin() || hasActiveHospitalMembership(uid(), teamId);
   allow write: if false;
 }
     // ── HOD Claim Requests (bootstrapping gate) ───────────────
@@ -970,7 +985,10 @@ match /teams/{teamId} {
     // ── Hospital shift configuration — readable by all, editable by authorized Rota Managers and HODs ──
 
    match /hospital_shifts/{hospitalId} {
-  allow read: if isLoggedIn();
+  // TEAM-A02 (15 Dec 2026): shift timings and bed capacity are read by the hospital's own approved
+  // members (team id, or the older hospital-name keys they carry) and the platform admin — not by every
+  // signed-in doctor.
+  allow read: if isLoggedIn() && canAccessLegacyHospital(hospitalId);
 
   // Shift configuration and facility settings may be created/updated by
   // an authorized Rota Manager, active verified HOD, or platform admin.

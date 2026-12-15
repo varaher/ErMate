@@ -1215,6 +1215,41 @@ export function TeamHealthPage() {
             [["Doctor (uid)", r => r.uid], ["Switched", r => dateTime(r.cancelledAt)], ["Charged", r => dateTime(r.lastChargedAt)], ["Payment", r => r.lastPaymentId || "—"]])}
           {list("Refunded team plan payments", "A refund does not remove team cover automatically. Check whether the cover should end early.", data.refundedTeamPayments || [],
             [["Team", r => r.teamName || r.teamId], ["Paid", r => inr((r.amountPaise || 0) / 100)], ["Refunded", r => inr((r.refundedPaise || 0) / 100)], ["Cover until", r => day(r.paidUntil)], ["Payment", r => r.paymentId]])}
+          {/* Batch 4 (15 Dec 2026) — read-only data checks. Nothing here changes data. */}
+          <h3 style={{ margin: "22px 0 8px", fontSize: 15 }}>Before tightening access (read-only)</h3>
+          {list("Admins not approved", "Has a Team Admin flag but the membership was never approved. Today the server still lets them act as admin; after tightening they would not. Approve or remove admin first.", data.unverifiedAdmins || [],
+            person.slice(0, 2))}
+          {list("Active status the database rules don't accept", "The server treats these as active, the database rules do not — the doctor may be blocked from team cases. Fix the status spelling.", data.statusSpellingMismatch || [],
+            [...person.slice(0, 2), ["Status saved", r => r.rawStatus]])}
+          {list("Team ids disagree", "hospitalId and teamId point to different teams. These records are never counted as an admin. Fix by hand.", data.conflictingTeamIds || [],
+            [...person.slice(0, 1), ["hospitalId", r => r.hospitalId], ["teamId", r => r.teamIdField]])}
+          {list("Hospital matched by name only", "These teams have no district or directory id, so every hospital with this name anywhere is told it 'already has a team'. Add the district to the team.", data.nameOnlyHospitalMatches || [],
+            [["Name", r => r.nameKey], ["Teams", r => r.teams.map((t: any) => `${t.teamName || t.teamId} (${t.activeMembers}${t.district ? ", " + t.district : ""})`).join(" · ")], ["No location", r => r.missingLocation]])}
+          <Card title={`Old records shared by hospital name (${(data.legacySummary?.names) ?? 0} names)`} style={{ marginBottom: 14 }}>
+            <p style={{ color: "var(--adm-muted)", fontSize: 12, margin: "0 0 8px" }}>
+              Old cases and handovers saved before team ids are shared by hospital NAME. "Ambiguous" means doctors from more than one team match that name and could see each other's old records.
+              Counts only. Nothing is moved until you approve the migration step.
+            </p>
+            {data.legacySummary && (
+              <p style={{ fontSize: 13, margin: "0 0 8px" }}>
+                <strong>{data.legacySummary.records}</strong> records · <strong style={{ color: data.legacySummary.ambiguous ? "var(--adm-red, #dc2626)" : undefined }}>{data.legacySummary.ambiguous} ambiguous</strong> · {data.legacySummary.oneTeam} one team · {data.legacySummary.orphan} no team
+                <span style={{ color: "var(--adm-muted)", fontSize: 11 }}> · scanned {Object.entries(data.legacySummary.scanned || {}).map(([k, v]) => `${k} ${v}`).join(", ")}</span>
+              </p>
+            )}
+            {(data.legacyHospitalRecords || []).length === 0 ? <p style={{ color: "var(--adm-muted)", fontSize: 13 }}>None found.</p> : (
+              <TableBox minWidth={720}>
+                <thead><tr><th>Hospital name</th><th>Verdict</th><th>Records</th><th>Teams matching</th></tr></thead>
+                <tbody>{(data.legacyHospitalRecords || []).map((r: any, i: number) => (
+                  <tr key={i}>
+                    <td>{r.hospitalName}</td>
+                    <td style={{ color: r.verdict === "ambiguous" ? "var(--adm-red, #dc2626)" : undefined, fontWeight: r.verdict === "ambiguous" ? 700 : 400 }}>{r.verdict === "ambiguous" ? "Ambiguous" : r.verdict === "one_team" ? "One team" : "No team"}</td>
+                    <td>{r.records}<div style={{ color: "var(--adm-muted)", fontSize: 11 }}>{Object.entries(r.counts || {}).map(([k, v]) => `${k} ${v}`).join(", ")}</div></td>
+                    <td>{(r.teams || []).map((t: any) => t.teamName || t.teamId).join(" · ") || "—"}</td>
+                  </tr>
+                ))}</tbody>
+              </TableBox>
+            )}
+          </Card>
           <p style={{ color: "var(--adm-muted)", fontSize: 11 }}>Checked {c.members} memberships across {c.teams} teams · {dateTime(data.generatedAt)}</p>
         </>
       )}
