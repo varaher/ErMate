@@ -1,0 +1,1152 @@
+Worked for 1m 22s
+
+### ErMate — Comprehensive Teams Section Audit Report
+
+Audit date: 15 December 2026 Repository: [varaher/ErMate](https://github.com/varaher/ErMate?utm_source=chatgpt.com) Branch: `main` Audited commit: [`027f2c5c`](https://github.com/varaher/ErMate/commit/027f2c5cb5f4834b7632006d79bb0682645868aa?utm_source=chatgpt.com) Audit type: Read-only source-code, architecture, security and functional audit.
+
+No code, Firebase records, payment records or production configurations have been modified during this audit.
+
+### 1\. Executive summary
+
+The Teams section has evolved considerably beyond a simple hospital-based group of doctors. It is becoming a departmental management platform within ErMate, incorporating clinical collaboration, workforce management, administrative controls and subscription management.
+
+### Overall audit assessment
+
+Architecture
+
+Well developed
+
+Membership security
+
+Further hardening needed
+
+Hospital isolation
+
+Partial concerns
+
+Rota architecture
+
+Strong foundation
+
+Payment architecture
+
+Runtime testing required
+
+Production readiness
+
+Conditional
+
+My assessment is that Teams does not require a rebuild. It requires targeted corrections, consolidation of permissions, and end-to-end testing before wider hospital onboarding.
+
+Several previous audit recommendations have already been incorporated, including fixes dated 15 December 2026. I would preserve these rather than reopen historical issues indiscriminately.
+
+This is a source-code assessment, not a certification of the deployed application. The production deployment and live Firebase rules have not been independently verified.
+
+### 2\. Current Teams architecture
+
+### ErMate Teams
+
+Hospital and departmental workspace
+
+Membership
+
+Join · Invite · Approve
+
+Governance
+
+HOD · Admin · Roles
+
+Rota
+
+Schedule · Publish · Sync
+
+Duty board
+
+Scheduled vs actual duty
+
+Clinical workspace
+
+Cases · Beds · Handover
+
+Team subscription
+
+Individual and team-funded seats
+
+Authenticated Express backend
+
+Authorization · Business logic · Audit trail
+
+Firebase Authentication + Firestore
+
+Membership · Clinical data · Subscriptions
+
+### Core source files inspected
+
+| File                                 | Responsibility                             |
+| ------------------------------------ | ------------------------------------------ |
+| server/routes/team.routes.ts         | Teams backend — 4,135 lines                |
+| src/components/TeamRosterBoard.tsx   | Main Teams interface — 2,942 lines         |
+| src/services/teamInviteService.ts    | Membership and invitation API integration  |
+| server/services/teamSeats.ts         | Team subscription and payment logic        |
+| server/services/rotaPublish.ts       | Rota preview, validation and publication   |
+| server/services/dutyBoard.ts         | Duty status calculation                    |
+| server/services/hospitalTeamMatch.ts | Hospital matching and duplicate prevention |
+| src/components/TeamPlanCard.tsx      | Team payment interface                     |
+| src/lib/teamRoles.ts                 | Clinical designation definitions           |
+| firestore.rules                      | Database access control                    |
+| src/components/TeamsBeta.tsx         | Teams beta interface components            |
+
+The inspection included complete files and targeted sections of the larger modules. The entire repository has not been executed or exhaustively reviewed.
+
+### 3\. Feature-by-feature audit
+
+| Feature                            | Source-code assessment                     |
+| ---------------------------------- | ------------------------------------------ |
+| Team creation                      | Implemented with duplicate prevention      |
+| Hospital directory matching        | Implemented; identity ambiguity remains    |
+| Invitation link generation         | Implemented; concurrency defects found     |
+| Invitation regeneration            | Needs correction                           |
+| Join request and cancellation      | Implemented; pending-request defect found  |
+| Admin approval                     | Transactional implementation present       |
+| Member removal                     | Implemented; lifecycle testing required    |
+| Voluntary departure                | Implemented                                |
+| Last-admin protection              | Implemented; verification gap found        |
+| HOD designation                    | Implemented                                |
+| Team Admin appointment             | Transactional implementation present       |
+| Rota Manager appointment           | Recently corrected                         |
+| Institutional verification         | Separate from membership approval          |
+| Facility and bed capacity          | Synchronization concerns                   |
+| Duty roster preparation            | Implemented                                |
+| Rota preview and publication       | Strong implementation                      |
+| Overlapping duty detection         | Implemented                                |
+| Google Calendar integration        | Implemented; runtime verification required |
+| Live duty board                    | Implemented; attendance accuracy concerns  |
+| Team notifications                 | Implemented                                |
+| Team subscription                  | Implemented                                |
+| Individual subscription protection | Implemented                                |
+| Hospital data isolation            | Further hardening required                 |
+| Personal logbook isolation         | Owner-restricted Firestore rules           |
+| Administrative audit trail         | Implemented; incomplete atomicity          |
+
+### 4\. Detailed findings requiring correction
+
+Severity classification:
+
+* P0 — Critical: Security, clinical data exposure or serious financial risk.
+
+* P1 — High: Functional integrity, permissions or workflow failures.
+
+* P2 — Medium: Reliability, performance and maintainability.
+
+* P3 — Enhancement: Usability and future expansion.
+
+These are my proposed priorities based on the potential consequences, rather than evidence that these failures have already occurred in production.
+
+### TEAM-A01 — Inconsistent definition of verified membership
+
+P1 · Confirmed in source
+
+Files: `team.routes.ts:122–135`, `firestore.rules:60–90`, `TeamRosterBoard.tsx:212–241`
+
+The backend, frontend and Firestore rules do not consistently determine whether somebody is an authorized team member.
+
+The backend recognizes these administrative flags:
+
+* `isTeamAdmin`
+
+* `teamRole`
+
+* `isAdmin`
+
+* Verified HOD designation
+
+However, the first three flags can satisfy `isTeamAdmin()` without checking `membershipVerified === true`.
+
+Some endpoints independently check verification, while others rely only on this helper.
+
+Additionally, Firestore recognizes only particular active-status spellings, while the backend normalizes capitalization and whitespace.
+
+Possible consequences: A legacy unverified administrator may be allowed to perform certain administrative functions. A valid member may be recognized by the backend but denied access by Firestore.
+
+Required correction: Establish one canonical membership contract across the frontend, backend and database rules. An administrative flag alone must never establish verified membership.
+
+### TEAM-A02 — Excessively broad Firestore read permissions
+
+P1 · Confirmed in source
+
+File: `firestore.rules:762–765, 958–959, 972–973`
+
+Currently, any authenticated ErMate user can read:
+
+| Collection             | Current read restriction |
+| ---------------------- | ------------------------ |
+| teams                  | Any signed-in user       |
+| hospital_subscriptions | Any signed-in user       |
+| hospital_shifts        | Any signed-in user       |
+
+There is an important distinction between information required for discovering a hospital and internal information belonging to that hospital.
+
+A doctor from Hospital A should not automatically receive access to Hospital B's subscription records or internal shift configuration.
+
+The Teams document may also contain historical invitation-related fields. The current implementation stores newly generated raw tokens in a server-only collection, which is an improvement. However, old `activeInviteToken` fields are still referenced in the code.
+
+Required correction: Separate the discoverable hospital directory from private team records. Restrict private team, subscription and shift information to the appropriate hospital members or administrators.
+
+Check whether historical raw invitation tokens remain in existing Firestore documents. Their actual presence has not been verified.
+
+### TEAM-A03 — Multiple active invitation links can be generated simultaneously
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:328–419, 553–630`
+
+The new invitation policy dated 15 December is sensible:
+
+* One reusable team link.
+
+* Valid until regeneration or revocation.
+
+* Personal email invitations expire after seven days.
+
+* Every applicant still requires administrator approval.
+
+However, the implementation does not guarantee that only one reusable link exists.
+
+When two Team Admins simultaneously generate a link, both operations can check that no link exists before either creates one.
+
+Both links can subsequently be created, but only one is recorded as the current link.
+
+The same problem exists when two administrators regenerate simultaneously.
+
+Admin A
+
+Generate link
+
+Admin B
+
+Generate link
+
+Both find no existing link
+
+Link A
+
+Valid
+
+Link B
+
+Valid
+
+Only one link is recorded as current, but both may remain usable.
+
+This is not a direct bypass of membership approval. It is a failure of invitation lifecycle management.
+
+Required correction: Create, revoke and regenerate the current team invitation using a transactional operation that includes the authoritative link record.
+
+### TEAM-A04 — Revoking a personal invitation can affect the team link
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:435–509`
+
+The revoke endpoint clears the team's active invitation fields whenever an invitation associated with that hospital is revoked.
+
+It does not first establish whether the invitation being revoked is actually the current reusable team invitation.
+
+For example, revoking a personal invitation sent to a single doctor may also clear the metadata belonging to the department's main invitation link.
+
+The server-only link record is conditionally deleted, but the public team metadata is cleared unconditionally.
+
+Required correction: Personal invitation revocation must affect only the personal invitation. Team invitation revocation must affect only the matching current team link.
+
+### TEAM-A05 — Partial invitation creation without an audit record
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:408–419`
+
+The create-invite endpoint initially uses a database batch to save the invitation, team metadata and audit log.
+
+If that batch fails, a fallback writes the invitation directly.
+
+This can result in an invitation being created without its corresponding audit entry or synchronized team metadata.
+
+Required correction: Remove the partial-write fallback. Either the entire invitation operation succeeds or the application reports a failure without leaving inconsistent records.
+
+### TEAM-A06 — Join request to a second hospital can return misleading success
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:995–1095`
+
+The current direct join-request endpoint checks whether the user already has a pending membership.
+
+If a pending membership exists, the transaction returns without creating a new request.
+
+However, the endpoint can continue to notify administrators of the newly requested hospital and return `success: true`.
+
+Example:
+
+| Action                             | Result                          |
+| ---------------------------------- | ------------------------------- |
+| Doctor requests to join Hospital A | Pending approval                |
+| Doctor requests to join Hospital B | Existing pending record remains |
+| Hospital B administrators          | May receive a notification      |
+| Doctor                             | Receives success response       |
+| Actual membership record           | Still belongs to Hospital A     |
+
+This could explain certain confusing or stuck onboarding situations, although I have not established that it is the cause of any reported production incident.
+
+Required correction: Return an explicit `ALREADY_PENDING` response, including the existing team's identity. Require cancellation of the existing request before allowing a new one.
+
+### TEAM-A07 — Legacy hospital-name-based clinical access
+
+P0 · Conditional clinical privacy risk
+
+File: `firestore.rules:97–123, 203–220, 815–835`
+
+The newer clinical workspace architecture correctly uses canonical hospital IDs.
+
+However, legacy access remains possible through:
+
+* Hospital display name.
+
+* Previous hospital names.
+
+* Legacy hospital aliases.
+
+This compatibility logic is understandable because ErMate has existing records created before the canonical workspace model.
+
+The concern is that two distinct institutions with identical names could match a legacy record belonging to the other institution.
+
+General Hospital A
+
+Hospital ID: H-001
+
+General Hospital B
+
+Hospital ID: H-002
+
+Legacy case
+
+`hospital: "General Hospital"`
+
+Ambiguous institutional ownership
+
+The code supports this conditional risk. Whether such overlapping legacy records exist in production remains unverified.
+
+Required correction: Audit and migrate legacy cases and handovers to canonical hospital IDs. Quarantine ambiguous records for manual reconciliation.
+
+Do not simply remove the compatibility rules before migration, as that could lock clinicians out of legitimate historical records.
+
+### TEAM-A08 — Last-admin protection may count an unverified administrator
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:147–161, 2544–2570`
+
+ErMate already has an important safeguard preventing the last administrator from leaving or losing administrative authority.
+
+However, the administrator-counting logic uses `isTeamAdmin()`, which can accept administrative flags without verified membership.
+
+Consequently, a legacy unverified administrator may satisfy the safeguard even though that person cannot perform all the functions of a verified administrator.
+
+Required correction: Count only other active, verified administrators with matching canonical team IDs.
+
+Preserve the ability of a sole member to leave an otherwise empty team.
+
+### TEAM-A09 — Team settings are updated across multiple independent writes
+
+P1 · Confirmed in source
+
+File: `team.routes.ts:3027–3168`
+
+Changing the team settings currently updates several locations:
+
+| Data location   | Information                     |
+| --------------- | ------------------------------- |
+| teams           | Team name, department, capacity |
+| hospital_shifts | Shift settings and bed capacity |
+| team_members    | Member-level team information   |
+| users           | Profile mirrors                 |
+| teamInvites     | Invitation display information  |
+| teamAuditLog    | Administrative record           |
+
+These are not committed as one atomic operation.
+
+If a failure occurs halfway through, one screen may display the new information while another retains the previous information.
+
+The administrator may receive an error even though part of the operation has already succeeded.
+
+Required correction: Establish the team document as the authoritative source. Synchronize required mirrors through a versioned, retryable operation. Where feasible, use atomic transactions or batches.
+
+### TEAM-A10 — Bed capacity has more than one writable source
+
+P1 · Confirmed architectural inconsistency
+
+The hospital bed capacity is present in both the main team document and `hospital_shifts`. Firestore permits authorized rota managers to update capacity in `hospital_shifts`, while the Teams API reads capacity from the team document.
+
+This creates the possibility of conflicting capacities.
+
+For example, one administrator may configure 40 physical beds while another interface continues reading a capacity of 30.
+
+For ErMate, this matters beyond the dashboard because bed capacity is connected to patient allocation, census and MATE.
+
+Required correction: Define a single authoritative capacity field, with one permission-controlled update pathway.
+
+A capacity reduction must also check whether any occupied bed would become unavailable or hidden.
+
+### TEAM-A11 — Duty board accepts sessions without a hospital ID
+
+P1 · Confirmed in source
+
+File: `server/services/dutyBoard.ts:51–55, 83–85`
+
+The duty board correctly separates scheduled duty from actual clinician check-in.
+
+However, an active session with no `hospitalId` can be counted as an active session for the current team.
+
+A personal workspace session or older unscoped session could therefore be interpreted as hospital attendance.
+
+Required correction: Hospital attendance must require an explicitly matching canonical hospital ID. Ambiguous historical sessions should appear as unverified rather than checked in.
+
+### TEAM-A12 — Duty overrides are not atomic with audit logging
+
+P2 · Confirmed in source
+
+File: `team.routes.ts:3985–4033`
+
+The override pathway first writes the duty-board override and then independently writes its audit record.
+
+If the override succeeds but the audit write fails, the API returns an error despite the attendance status having changed.
+
+The same issue exists when clearing an override.
+
+Required correction: Save the override and audit record in the same transaction or batch, including a final check of the administrator's permissions.
+
+### TEAM-A13 — Hospital matching remains ambiguous
+
+P1 · Confirmed in source
+
+File: `server/services/hospitalTeamMatch.ts:28–48, 77–117`
+
+The hospital-matching engine uses directory ID, normalized name and district.
+
+When both directory IDs exist, it correctly compares the IDs.
+
+When directory IDs are unavailable, however, matching hospital names may be considered sufficient if either district is missing.
+
+The same-hospital matching rule also influences duplicate-team prevention.
+
+Risk: A genuine hospital team could be incorrectly treated as an existing team from a different institution.
+
+Required correction: Require a verified location or directory identity before resolving ambiguous institutions. Treat a name-only match as a possible match, not a confirmed identity.
+
+### TEAM-A14 — Profile mirror fields are not comprehensively protected
+
+P1 · Confirmed rules gap; impact requires tracing
+
+File: `firestore.rules:432–510`
+
+The user profile rules correctly protect several important fields, including subscription expiry, purchased status, credits and selected administrator flags.
+
+However, other fields such as `hospitalId`, `teamId`, `isRotaManager` and `rotaManager` are not explicitly protected by the inspected profile rules.
+
+The canonical membership document itself is much better protected.
+
+This is not evidence that a user can directly gain hospital access, because the main authorization rules rely on `team_members`. Nevertheless, any remaining component that trusts these profile mirrors could behave incorrectly.
+
+Required correction: Inventory every profile field used for authorization, entitlement, hospital selection and clinical workspace resolution. Make all authority-bearing fields server-controlled.
+
+### TEAM-A15 — Growing scalability concerns
+
+P2 · Confirmed in source
+
+Several operations retrieve larger datasets than necessary.
+
+| Operation            | Current concern                                            |
+| -------------------- | ---------------------------------------------------------- |
+| Hospital team finder | Reads up to 2,000 team documents                           |
+| Rota planner         | Retrieves team duties before filtering dates               |
+| Duty board           | Retrieves team duties before filtering the relevant window |
+| My shifts            | Retrieves duties by email before further filtering         |
+| Team settings        | Propagates changes across multiple member records          |
+
+This may not noticeably affect a small emergency department. As ErMate expands to hundreds of hospitals, it increases Firestore reads, response time and infrastructure costs.
+
+Required correction: Introduce indexed, scoped queries, pagination and appropriate date-range constraints.
+
+### TEAM-A16 — Frontend component complexity
+
+P2 · Maintainability
+
+The main `TeamRosterBoard.tsx` component is 2,942 lines long, while the Teams backend route file contains 4,135 lines.
+
+This is not inherently a functional defect. However, it increases the likelihood that future changes to one feature will accidentally affect another.
+
+Eventually, separate the modules into functional domains:
+
+### Recommended modular architecture
+
+Teams workspace
+
+Membership & invitations
+
+Roles & governance
+
+Rota & calendar
+
+Duty board & attendance
+
+Clinical census & handover
+
+Subscription & payments
+
+Team settings & audit
+
+I would not undertake this refactoring until the security and functional defects are corrected.
+
+### 5\. Role and permission audit
+
+ErMate is correctly moving towards separating clinical designation from administrative responsibility.
+
+For example, a consultant can be a Team Admin without being the HOD, and a resident can be responsible for the duty roster without having broader administrative authority.
+
+The following is the recommended permission contract against which all existing endpoints should be tested.
+
+| Permission                        | Member | Rota Manager | Team Admin | HOD |
+| --------------------------------- | ------ | ------------ | ---------- | --- |
+| View team                         | ✓      | ✓            | ✓          | ✓   |
+| View duty roster                  | ✓      | ✓            | ✓          | ✓   |
+| Manage own duty                   | ✓      | ✓            | ✓          | ✓   |
+| Publish rota                      | —      | ✓            | ✓          | ✓   |
+| Override duty board               | —      | ✓            | ✓          | ✓   |
+| Manage invitations                | —      | —            | ✓          | ✓   |
+| Approve members                   | —      | —            | ✓          | ✓   |
+| Remove members                    | —      | —            | ✓          | ✓   |
+| Appoint Team Admin                | —      | —            | ✓          | ✓   |
+| Appoint Rota Manager              | —      | —            | ✓          | ✓   |
+| Manage team subscription          | —      | —            | ✓          | ✓   |
+| Manage team identity              | —      | —            | ✓          | ✓   |
+| Departmental mortality governance | —      | —            | —          | ✓   |
+| Verify hospital institution       | —      | —            | —          | —   |
+
+Institutional verification remains the responsibility of the ErMate platform administrator.
+
+The distinction between the Team Admin and the HOD for mortality-related governance is already explicitly documented in the Firestore rules. I agree with preserving it.
+
+### Platform administrator security
+
+The platform administrator is currently identified through a hardcoded email comparison.
+
+For a growing hospital platform, I recommend moving toward Firebase custom claims, verified administrative identity, MFA and separate privileged administrative sessions.
+
+This should be a controlled migration, not an immediate replacement of your existing administrator account.
+
+### 6\. Rota management audit
+
+The rota engine is among the strongest parts of the current Teams architecture.
+
+* Prepare duty roster
+
+    Identify doctors, shift timings and dates.
+
+* Validate assignments
+
+    Match real active and verified team members.
+
+* Check conflicts
+
+    Identify overlapping duties and conflicting entries.
+
+* Preview changes
+
+    Display new, changed, moved and cancelled duties.
+
+* Confirm publication
+
+    Validate the preview revision and permissions again.
+
+* Transactional publication
+
+    Save the roster changes together.
+
+* Notify clinicians and synchronize calendars
+
+### Positive findings verified in the code
+
+| Safeguard                                               | Assessment             |
+| ------------------------------------------------------- | ---------------------- |
+| Preview does not modify published rota                  | Present                |
+| Concurrent editing protection                           | Revision token present |
+| Rechecking permissions at publication                   | Present                |
+| Unknown doctor rejection                                | Present                |
+| Overlapping duty detection                              | Present                |
+| Duplicate assignment handling                           | Present                |
+| Cancellation support                                    | Present                |
+| IST date handling                                       | Present                |
+| Doctor UID association                                  | Present                |
+| Previous team's shifts excluded from personal reminders | Present                |
+
+### Remaining runtime tests
+
+Particular attention should be given to night duties crossing midnight, monthly roster boundaries, concurrent publication by two administrators, last-minute changes, members leaving during publication and failed Google Calendar synchronization.
+
+Calendar synchronization should never be allowed to become the authoritative source of ErMate's duty roster. The current design correctly keeps ErMate as the source of truth.
+
+### 7\. Duty board and attendance audit
+
+The scheduled-versus-actual distinction is an excellent design decision for a hospital.
+
+### Department duty board
+
+Illustrative example
+
+Scheduled
+
+### 6
+
+Checked in
+
+### 4
+
+Awaiting
+
+### 2
+
+Consultant 1
+
+Checked in
+
+Consultant 2
+
+Awaiting
+
+Resident 1
+
+Checked in
+
+Resident 2
+
+Checked in
+
+Resident 3
+
+Awaiting
+
+Medical Officer 1
+
+Checked in
+
+Published duty is not proof of physical presence.
+
+Current code supports checked-in, unscheduled check-in, checked-out, awaiting, upcoming and off-duty states. Administrator overrides also carry a reason and expiry.
+
+However, a clinician checking in through their device does not independently establish physical presence in the hospital. Therefore, the current duty board should be described as operational duty status, not a formally verified biometric attendance system.
+
+For future development, I would add duty coverage alerts, unfilled consultant shifts, unexpected overtime, delayed check-in and night-duty fatigue indicators.
+
+### 8\. Team subscription and payment audit
+
+The latest code reflects a significantly more developed subscription model than the original ErMate Teams proposal.
+
+### Current implemented billing policy
+
+Team seat
+
+### ₹300
+
+Per member / 30 days
+
+GST inclusive, according to source policy
+
+Individual AutoPay
+
+### ₹350
+
+Individual subscription
+
+Separate renewal pathway
+
+Prorated team coverage
+
+### ₹10
+
+Per uncovered day
+
+AI credits included
+
+### 0
+
+Team seat provides Pro access
+
+The code supports self-funded team seats, administrator-funded seats, protection of existing paid Individual Pro days, prorated charges and coverage for new members joining mid-cycle.
+
+### Interactive billing example
+
+The following calculator illustrates the current intended team billing policy. It does not execute a real payment.
+
+### Team subscription calculator
+
+Total active members
+
+Self-funded seats
+
+Active individual AutoPay
+
+Members requiring proration
+
+Uncovered days per prorated member
+
+15
+
+Full seats (15 × ₹300)
+
+₹4,500
+
+Prorated seats
+
+₹750
+
+Estimated administrator payment
+
+### ₹5,250
+
+Assumes mutually exclusive categories and identical uncovered days for prorated members. The actual checkout uses per-doctor records.
+
+### Payment safeguards identified
+
+| Payment control                               | Assessment                               |
+| --------------------------------------------- | ---------------------------------------- |
+| Active verified membership requirement        | Present                                  |
+| Self-payment versus team-payment coordination | Implemented                              |
+| Duplicate checkout prevention                 | Implemented                              |
+| Stale checkout reconciliation with Razorpay   | Implemented                              |
+| Individual Pro expiry protection              | Implemented                              |
+| Own paid seat preserved on leaving            | Implemented                              |
+| IST-based proration                           | Implemented                              |
+| Frozen payment breakdown                      | Documented in implementation             |
+| Late payment handling                         | Documented in implementation             |
+| Webhook amount and signature verification     | Requires full endpoint trace and testing |
+| Refund and chargeback handling                | Requires further verification            |
+| GST invoice accuracy                          | Requires further verification            |
+| Actual production entitlement                 | Not verified                             |
+
+I did not establish a confirmed payment-loss or payment-bypass defect from the inspected sections. Equally, I cannot certify that every payment pathway is safe without testing the checkout, webhook, entitlement resolver and reconciliation process together.
+
+### Essential financial test scenarios
+
+A dedicated payment audit must test simultaneous team and self-payment, payment completion after leaving a team, removal during checkout, payment on two devices, failed AutoPay cancellation, delayed webhooks, duplicate webhooks, expired Individual Pro and Razorpay success followed by database failure.
+
+No real payment should be performed during this verification.
+
+### 9\. Clinical workspace integration
+
+This is particularly important because Teams is not just an administrative feature. It controls the environment in which MATE and ErMate's documentation features operate.
+
+The following separation must be maintained.
+
+Individual workspace
+
+Personal cases
+
+Personal logbook
+
+Personal discussions
+
+Individual subscription
+
+Personal preferences
+
+Hospital workspace
+
+Shared clinical census
+
+Hospital bed allocation
+
+Clinical handover
+
+Departmental rota
+
+Authorized governance
+
+A clinician joining or leaving a team must not accidentally transfer ownership of personal cases.
+
+Likewise, a clinician leaving a team must lose hospital access without causing previously documented hospital patient records to disappear.
+
+### MATE integration requirements
+
+| Scenario                                 | Required behaviour                                            |
+| ---------------------------------------- | ------------------------------------------------------------- |
+| Doctor joins a hospital                  | Explicit hospital workspace resolution                        |
+| Doctor leaves a hospital                 | Revoke hospital workspace access                              |
+| Doctor changes hospitals                 | Clear previous hospital patient context                       |
+| Two doctors update one patient           | Prevent destructive overwriting                               |
+| Same bed number in two hospitals         | Resolve using canonical hospital ID                           |
+| Bed 11 contains 11A and 11B              | Resolve the patient before writing                            |
+| Team capacity changes                    | Preserve occupied beds                                        |
+| Hospital patient remains beyond 24 hours | Must not disappear solely because documentation is incomplete |
+| Doctor moves to ICU mode                 | Preserve correct patient identity and authorized workspace    |
+
+The earlier bed-resolution and workspace-safety requirements remain important here. They have not been fully re-audited through the MATE engine in this Teams review.
+
+The inspected Firestore rules also explicitly keep the current ICU and OPD collections under individual ownership. Hospital-wide ICU or OPD collaboration should therefore not be assumed to be available simply because a doctor belongs to a team.
+
+### 10\. User interface and user experience audit
+
+The Teams section has become large enough that it should evolve into a dedicated departmental workspace rather than continuously adding features to a single screen.
+
+I would organize it as follows.
+
+### ErMate Teams
+
+Emergency Medicine · Concept layout
+
+Department overview
+
+### Emergency Team
+
+### 30
+
+Members
+
+### 6
+
+On duty
+
+### 24/40
+
+Beds
+
+Members
+
+Roles and approvals
+
+Rota
+
+Plan and publish
+
+Duty board
+
+Current staffing
+
+Clinical census
+
+Patients and beds
+
+Clinical governance
+
+Audits and KPIs
+
+Team plan
+
+Seats and usage
+
+Membership requests
+
+Review pending applications
+
+Proposed navigation with fictional demonstration figures.
+
+The normal clinician should see only what is relevant to their daily work. Administrative controls, payments, governance and institutional settings should appear based on permissions.
+
+This is a proposed interface improvement, not a screenshot of the current deployed application.
+
+### 11\. Existing December fixes that should be preserved
+
+These safeguards are already present in the inspected code and should not be unnecessarily rebuilt.
+
+| Existing correction                                       | Status   |
+| --------------------------------------------------------- | -------- |
+| Transactional Rota Manager assignment                     | Preserve |
+| Hospital reservation locks for team creation              | Preserve |
+| Separate institutional verification                       | Preserve |
+| Canonical team ID in roster retrieval                     | Preserve |
+| Removal of hospital-name fallback for roster queries      | Preserve |
+| Protection of existing individual paid subscription       | Preserve |
+| Transactional membership lifecycle operations             | Preserve |
+| Rota preview revision validation                          | Preserve |
+| Server-controlled payment entitlement fields              | Preserve |
+| Hashed invitation records                                 | Preserve |
+| Server-only storage of new reusable raw invitation tokens | Preserve |
+| Network failure distinguished from no membership          | Preserve |
+| Unknown shift not automatically mapped to first shift     | Preserve |
+| HOD clinical governance distinction                       | Preserve |
+
+Some of these fixes still require the targeted corrections identified above. Their underlying architecture should remain intact.
+
+### 12\. Consolidated audit tracker
+
+Total
+
+### 16
+
+Critical
+
+### 1
+
+High
+
+### 12
+
+Medium
+
+### 3
+
+Distribution of proposed issue priorities
+
+AllP0P1P2
+
+0 of 16 marked for review
+
+Reset
+
+Verified membership consistency
+
+TEAM-A01
+
+P1
+
+Cross-hospital metadata access
+
+TEAM-A02
+
+P1
+
+Concurrent invitation generation
+
+TEAM-A03
+
+P1
+
+Incorrect invitation revocation scope
+
+TEAM-A04
+
+P1
+
+Partial invite writes
+
+TEAM-A05
+
+P1
+
+Misleading pending-request success
+
+TEAM-A06
+
+P1
+
+Legacy clinical hospital-name access
+
+TEAM-A07
+
+P0
+
+Last verified administrator protection
+
+TEAM-A08
+
+P1
+
+Partial team settings updates
+
+TEAM-A09
+
+P1
+
+Multiple bed capacity sources
+
+TEAM-A10
+
+P1
+
+Unscoped duty attendance
+
+TEAM-A11
+
+P1
+
+Duty override audit consistency
+
+TEAM-A12
+
+P2
+
+Ambiguous hospital matching
+
+TEAM-A13
+
+P1
+
+Unprotected profile mirrors
+
+TEAM-A14
+
+P1
+
+Firestore query scalability
+
+TEAM-A15
+
+P2
+
+Large component and route files
+
+TEAM-A16
+
+P2
+
+ Copy audit trackerChecking an item marks it for your review only. It does not establish that a defect has been corrected.
+
+### 13\. Mandatory testing before wider hospital rollout
+
+I recommend creating two fictional hospitals, including two institutions with the same display name, and separate accounts for each permission level.
+
+| Test                                            | Expected result                       |
+| ----------------------------------------------- | ------------------------------------- |
+| Hospital A reads Hospital B patient data        | Denied                                |
+| Hospital A reads Hospital B private roster      | Denied                                |
+| Pending member reads clinical census            | Denied                                |
+| Unverified administrator creates invitation     | Denied                                |
+| Normal member appoints administrator            | Denied                                |
+| Two admins create invitation simultaneously     | Exactly one current reusable link     |
+| Revoke personal invitation                      | Main team link unaffected             |
+| Request second hospital while pending           | Explicit conflict response            |
+| Remove last verified administrator              | Denied when other members remain      |
+| Removed member accesses old cases               | Denied                                |
+| Removed member opens personal logbook           | Allowed                               |
+| Two admins publish different rotas              | Stale revision rejected               |
+| Doctor has overlapping shifts                   | Publication rejected                  |
+| Personal session appears on hospital duty board | Denied                                |
+| Admin override fails to save audit              | Entire operation fails                |
+| Simultaneous team and self checkout             | Duplicate charge prevented            |
+| Duplicate payment webhook                       | Entitlement applied only once         |
+| Capacity reduced below occupied beds            | Unsafe reduction prevented            |
+| Same bed number in different hospitals          | Correct patient isolation             |
+| Membership changes during active MATE session   | Previous hospital context invalidated |
+
+The repository already contains numerous verification scripts, including team onboarding, membership, seat payments, rota grid, calendar, duty board and notification tests.
+
+These should be executed and extended rather than creating a completely separate testing framework.
+
+No tests have been executed as part of this review. Repository cloning was unavailable in the local execution environment, so I inspected the source through the connected GitHub repository instead.
+
+### 14\. Recommended Studio audit and correction prompt
+
+I would give Studio the following prompt before authorizing any modifications.
+
+# ERMATE — TEAMS SECTION RE-AUDIT AND STABILIZATION
+
+## Objective
+
+Stabilize the existing ErMate Teams architecture. Do not rebuild Teams, create a duplicate Firebase project, introduce duplicate collections or modify unrelated clinical functionality.
+
+Reference audit commit: `027f2c5cb5f4834b7632006d79bb0682645868aa`.
+
+First identify the current HEAD commit and compare it with the reference commit.
+
+## STEP 0 — READ-ONLY RE-AUDIT
+
+Do not modify code yet.
+
+Independently validate the following audit findings against the current source:
+
+- TEAM-A01: Inconsistent active and verified membership checks.
+- TEAM-A02: Broad Firestore reads of private team, subscription and shift records.
+- TEAM-A03: Concurrent invitation creation and regeneration.
+- TEAM-A04: Personal invitation revocation clearing team-link metadata.
+- TEAM-A05: Partial invitation persistence after batch failure.
+- TEAM-A06: Existing pending request returning misleading success for another hospital.
+- TEAM-A07: Legacy hospital-name-based clinical access and institution collisions.
+- TEAM-A08: Last-admin protection counting unverified administrators.
+- TEAM-A09: Non-atomic team settings and mirror updates.
+- TEAM-A10: Multiple writable bed capacity sources.
+- TEAM-A11: Duty sessions without canonical hospital ID being counted as team attendance.
+- TEAM-A12: Non-atomic duty override and audit writes.
+- TEAM-A13: Ambiguous hospital matching.
+- TEAM-A14: Insufficient protection of authority-bearing user profile fields.
+- TEAM-A15: Unbounded or unnecessarily broad Firestore queries.
+- TEAM-A16: Teams component and backend complexity.
+
+For every issue report:
+
+1. Current status: CONFIRMED / ALREADY FIXED / NOT REPRODUCIBLE / RUNTIME REQUIRED.
+2. Exact source file, function and line numbers.
+3. Current implementation.
+4. Reproducible failure scenario.
+5. Clinical, security, financial or operational impact.
+6. Minimal proposed correction.
+7. Required regression tests.
+8. Existing features that may be affected.
+
+Also audit all Teams functionality not covered by the above findings, particularly payment webhooks, entitlement expiry, member removal, notification delivery, Google Calendar synchronization and MATE workspace isolation.
+
+## NON-NEGOTIABLE REQUIREMENTS
+
+- Preserve existing hospital and clinical records.
+- Preserve existing Firebase project and authentication.
+- Preserve current Razorpay payment configuration.
+- Do not modify production subscriptions or credits.
+- Preserve the ₹300 team-seat policy and existing paid individual entitlements.
+- Preserve the distinction between HOD, Team Admin and Rota Manager.
+- Preserve current rota publication and preview safeguards.
+- Preserve hospital membership approval.
+- Preserve personal logbook ownership.
+- Preserve MATE, Scribe, pediatric routing, case sheets and discharge summaries.
+- Never infer that an active clinical patient has left based only on incomplete documentation or elapsed time.
+- Do not remove legacy data-access rules without a validated migration and reconciliation plan.
+- Do not deploy or publish.
+
+## VERIFICATION
+
+Run existing Teams verification scripts in a safe test environment. Add targeted regression tests where necessary.
+
+Use fictional institutions and test users. Do not use real patient records or execute real payments.
+
+Separate source-code verification from runtime verification.
+
+Return the complete re-audit report and a prioritized correction plan.
+
+STOP after the report. Await approval before implementation.
+
+### 15\. Final assessment and development priorities
+
+Phase 1 — Security and clinical isolation
+
+Canonical membership, legacy hospital data, Firestore permissions and authority-bearing profile fields.
+
+Phase 2 — Membership stabilization
+
+Invitation lifecycle, pending requests, administrator protection and hospital identity.
+
+Phase 3 — Financial verification
+
+Team seats, Razorpay reconciliation, subscription expiry and payment concurrency.
+
+Phase 4 — Operational reliability
+
+Rota, duty board, capacity synchronization, notification delivery and audit consistency.
+
+Phase 5 — Expansion
+
+Departmental dashboards, clinical governance, staffing analytics and modular interface improvements.
+
+### Audit limitations
+
+The GitHub `main` commit was verified, but its equivalence to the deployed ErMate application was not. Live Firebase records, deployed rules, Razorpay transactions, cross-device synchronization and mobile UI behaviour were not tested. The report is a substantial static review, not an exhaustive repository or production certification. The severity assignments, proposed permission matrix and interface improvements are my recommendations.
+
+### My conclusion
+
+Dr Neeraj, I see ErMate developing into three complementary products within the same application:
+
+* ErMate Scribe: The clinician's documentation companion.
+
+* MATE: The clinician's intelligent clinical workflow assistant.
+
+* ErMate Teams: The HOD's departmental operational and clinical governance platform.
+
+Teams could become a major differentiator for ErMate's hospital adoption. Its value is no longer limited to sharing an AI subscription among doctors.
+
+For now, I would freeze major new Teams functionality, complete the targeted stabilization audit, and then expand the departmental management capabilities.
+
+The priority is not adding more features. It is ensuring that the considerable functionality already built works reliably together.
