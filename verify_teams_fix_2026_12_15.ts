@@ -48,7 +48,7 @@ ok(/memberTeamId\(m\) !== teamId/.test(routes.slice(routes.indexOf("async functi
 ok(/can't be changed from Team Settings/.test(upd), "P0-6 server: hospital name not changed by Team Admins");
 ok(/wantCap < 1 \|\| wantCap > 1000/.test(upd), "P0-6 server: bed capacity 1–1000");
 ok(/collection\("team_members"\)\.where\("hospitalId", "==", teamId\)/.test(upd) && /collection\("team_members"\)\.where\("teamId", "==", teamId\)/.test(upd), "P0-6 server: finds members by hospitalId and teamId");
-ok(/collection\("users"\)\.doc\(d\.id\)/.test(upd), "P0-6 server: active members' users records updated");
+ok(/collection\("users"\)\.doc\((d\.id|memberUid)\)/.test(upd), "P0-6 server: active members' users records updated"); // A22: per-member transaction
 ok(/tx\.set\(shiftRef, shiftUpdates, \{ merge: true \}\)/.test(upd) && !/\.catch\(\(\) => \{\}\)/.test(upd.slice(0, upd.indexOf("Copies on each member"))), "P0-6 server: shift settings write is not silently ignored (inside the transaction)");
 ok(/updateTeamWorkspace\(teamId, \{ teamName: name, department: dept, erPhysicalBedCapacity: cap \}\)/.test(board), "P0-6 app: Team Settings save calls update-team");
 ok(/erPhysicalBedCapacity=\{erPhysicalBedCapacity\}/.test(section(psv, "<TeamRosterBoard", "/>")), "P0-6 app: Team page receives real bed capacity");

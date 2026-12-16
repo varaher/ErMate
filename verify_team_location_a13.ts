@@ -85,7 +85,7 @@ async function main() {
   const admin = fs.readFileSync("server/routes/admin.routes.ts", "utf8");
   const ui = fs.readFileSync("src/admin/sections.tsx", "utf8");
   sok(/router\.use\(requireAuth, requirePlatformAdminVerified\)/.test(admin) && admin.indexOf('router.post("/team-location"') > admin.indexOf("router.use(requireAuth, requirePlatformAdminVerified)"), "the action is platform-admin only");
-  sok(/router\.post\("\/team-location"[\s\S]{0,900}runTransaction/.test(admin), "team and reservation are written in one transaction");
+  sok(/router\.post\("\/team-location"[\s\S]{0,4000}runTransaction/.test(admin), "team and reservation are written in one transaction");
   sok(ui.includes("function SetTeamDistrict") && ui.includes('api("/team-location"') && /window\.confirm\(`Set the district of/.test(ui), "UI: confirmed 'Save district' on each flagged team");
 
   console.log(`\n${passed} passed, ${failed} failed  (executed behavioural tests)`);

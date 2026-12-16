@@ -21,7 +21,7 @@ export const BED_CAPACITY_MAX = 1000;
  * awaiting a ward, ICU or transport still occupies the ER bed and must block a capacity reduction.
  */
 export function occupiesBed(c: any): boolean {
-  return !!c && !isCaseArchived(c) && c.status !== "Discharged";
+  return !!c && !isCaseArchived(c) && c.status !== "Discharged" && !c.leftErAt; // A25: "Left ER" releases the bed
 }
 
 /** Highest bed NUMBER held by a patient still in the ER (e.g. "32B" → 32), and every such bed. */

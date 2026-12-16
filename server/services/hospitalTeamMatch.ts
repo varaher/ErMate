@@ -148,3 +148,43 @@ export function conflictingLockEntries(mine: HospitalIdentity, lockData: any): H
   }
   return out;
 }
+/**
+ * TEAM-A07 (16 Dec 2026): records saved before team ids are shared by hospital NAME (the rules let any active
+ * member whose hospitalName / hospital / legacyHospitalNames equals that name read them). A second team with
+ * the same hospital name — even in another district — would give its doctors that same access. So a second
+ * same-name team may be created only once no such old records remain (moved to their team, or quarantined).
+ */
+export const LEGACY_NAME_COLLECTIONS = ["cases", "handovers", "handoverPatients", "handover_patients", "quick_paste_patients"];
+
+/** Live teams (≥1 active member) whose hospital NAME matches, in ANY district. */
+export async function liveSameNameTeams(db: any, nameKey: string, excludeTeamId?: string): Promise<{ teamId: string; hospitalName: string; teamName: string }[]> {
+  if (!nameKey) return [];
+  const out: { teamId: string; hospitalName: string; teamName: string }[] = [];
+  const teamsSnap = await db.collection("teams").limit(2000).get();
+  for (const docSnap of teamsSnap.docs) {
+    if (excludeTeamId && docSnap.id === excludeTeamId) continue;
+    const team = docSnap.data() || {};
+    const k = String(team.hospitalNameKey || "") || hospitalKey(team.hospitalName);
+    if (k !== nameKey) continue;
+    const membersSnap = await db.collection("team_members").where("hospitalId", "==", docSnap.id).get();
+    if (!membersSnap.docs.some((d: any) => isActive(d.data()?.status))) continue;
+    out.push({ teamId: docSnap.id, hospitalName: String(team.hospitalName || ""), teamName: String(team.teamName || "") });
+  }
+  return out;
+}
+
+/** True when any old, name-only record (cases without workspaceType, old handover lists) carries one of these names. Fails CLOSED. */
+export async function legacyNameRecordsExist(db: any, names: string[]): Promise<boolean> {
+  const list = [...new Set(names.map((n) => String(n || "").trim()).filter(Boolean))].slice(0, 20);
+  for (const name of list) {
+    for (const col of LEGACY_NAME_COLLECTIONS) {
+      try {
+        const snap = await db.collection(col).where("hospital", "==", name).limit(25).get();
+        if (snap.docs.some((d: any) => col !== "cases" || !(d.data() || {}).workspaceType)) return true;
+      } catch {
+        return true; // could not check → treat as present (privacy first)
+      }
+    }
+  }
+  return false;
+}

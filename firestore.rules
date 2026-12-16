@@ -31,7 +31,9 @@ service cloud.firestore {
     // True platform-level superadmin only. The ONLY identity allowed to cross
     // hospital boundaries.
     function isPlatformAdmin() {
-      return isLoggedIn() && ('email' in request.auth.token) && request.auth.token.email == 'varahgrp@gmail.com';
+      // TEAM-A01 (16 Dec 2026): the email must also be verified by Firebase, same as the server.
+      return isLoggedIn() && ('email' in request.auth.token) && request.auth.token.email == 'varahgrp@gmail.com'
+        && request.auth.token.get('email_verified', false) == true;
     }
 
     // Deprecated. Kept only so older rule references cannot silently grant
@@ -57,8 +59,17 @@ service cloud.firestore {
 
     // ── Membership helpers (team_members/{uid} is the root of trust) ──
 
+    // TEAM-A19 (16 Dec 2026): a member record whose teamId and hospitalId point to DIFFERENT teams is
+    // refused everywhere (no access, no admin power) instead of silently picking one. Team Health lists
+    // these under "Team ids disagree" so they can be fixed by hand.
+    function teamIdsAgree(m) {
+      return m.get('teamId', null) == null || m.get('teamId', '') == ''
+        || m.get('hospitalId', null) == null || m.get('hospitalId', '') == ''
+        || m.get('teamId', '') == m.get('hospitalId', '');
+    }
+
     function checkActiveMember(m, hospId) {
-      return m.get('status', '') in ['active', 'Active (Joined)']
+      return teamIdsAgree(m) && m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
         && (
           m.get('hospitalId', '') == hospId
@@ -79,7 +90,7 @@ service cloud.firestore {
     }
 
     function checkAnyActiveMember(m) {
-      return m.get('status', '') in ['active', 'Active (Joined)']
+      return teamIdsAgree(m) && m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
         && (
           (m.get('hospitalId', null) is string && m.get('hospitalId', '') != '')
@@ -95,7 +106,7 @@ service cloud.firestore {
     }
 
     function checkLegacyMember(m, hospitalValue) {
-      return m.get('status', '') in ['active', 'Active (Joined)']
+      return teamIdsAgree(m) && m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
         && (
           m.get('hospitalId', '') == hospitalValue
@@ -124,7 +135,7 @@ service cloud.firestore {
     // must not read colleagues' mortality audits. Team management in rules (rota, shift timings, member
     // shift edits) goes through checkRotaManagerMember below, which already accepts any Team Admin.
     function checkAdminMember(m, hospId) {
-      return m.get('status', '') in ['active', 'Active (Joined)']
+      return teamIdsAgree(m) && m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
         && isExactAdminRole(m.get('role', ''))
         && (
@@ -151,7 +162,7 @@ service cloud.firestore {
     }
 
     function checkRotaManagerMember(m, hospId) {
-      return m.get('status', '') in ['active', 'Active (Joined)']
+      return teamIdsAgree(m) && m.get('status', '') in ['active', 'Active (Joined)']
         && m.get('membershipVerified', false) == true
         && (
           m.get('isRotaManager', false) == true

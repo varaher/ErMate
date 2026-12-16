@@ -21,6 +21,7 @@ import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChe
 import { istDay, usageKey } from "../services/aiUsage.ts";
 import teamRouter from "./team.routes.ts";
 import { hospitalKey, hospitalLockDocIds } from "../services/hospitalTeamMatch.ts";
+import { platformAdminCheck } from "../services/platformAdmin.ts";
 import { buildActivity, unreadCount } from "../services/adminActivity.ts";
 import { usdToInrRate } from "../services/aiPrices.ts";
 
@@ -34,13 +35,12 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * and — when ADMIN_UIDS is set — one of those exact Firebase UIDs.
  */
 export function requirePlatformAdminVerified(req: AuthRequest, res: Response, next: NextFunction) {
-  const email = String(req.user?.email || "").trim().toLowerCase();
-  if (email !== OWNER_EMAIL) return res.status(403).json({ error: "Not available." });
-  if (req.user?.email_verified !== true) {
+  // TEAM-A01: the same check as the Team APIs (server/services/platformAdmin.ts).
+  const check = platformAdminCheck(req.user as any);
+  if (check === "email_not_verified") {
     return res.status(403).json({ code: "EMAIL_NOT_VERIFIED", error: "Sign in with Google, or verify this email address first." });
   }
-  const allow = String(process.env.ADMIN_UIDS || "").split(",").map(s => s.trim()).filter(Boolean);
-  if (allow.length > 0 && !allow.includes(String(req.user?.uid || ""))) return res.status(403).json({ error: "Not available." });
+  if (check !== "ok") return res.status(403).json({ error: "Not available." });
   return next();
 }
 
@@ -1176,11 +1176,35 @@ router.get("/team-health", async (_req, res) => {
 
     // ₹300 Team plan reconciliation (re-audit PAY-TEAM-03 / refunds): payments where charged seats and
     // covered doctors differ, and refunded team payments. Read-only; refunds stay a manual decision.
-    const [reviewSnap, teamLedgerSnap, switchedSnap] = await Promise.all([
-      db.collection("paymentIntents").where("needsReview", "==", true).limit(300).get(),
-      db.collection("creditLedger").where("kind", "==", "team_seat").limit(2000).get(),
-      db.collection("autopaySubscriptions").where("cancelReason", "==", "switch_to_team_plan").limit(2000).get(),
+    // TEAM-A24 (16 Dec 2026): the payment checks report complete / truncated / failed like every other scan;
+    // a failed query no longer stops the whole page, and it is never shown as "none found".
+    const scanQuery = async (name: string, q: any, limit: number): Promise<any[]> => {
+      try {
+        const snap = await q.limit(limit).get();
+        scanStatus[name] = { status: snap.docs.length >= limit ? "truncated" : "complete", read: snap.docs.length, limit };
+        return snap.docs;
+      } catch (scanErr: any) {
+        scanStatus[name] = { status: "failed", read: 0, limit, error: String(scanErr?.message || scanErr).slice(0, 200) };
+        return [];
+      }
+    };
+    const [reviewDocs, teamLedgerDocs, switchedDocs, directoryDocs] = await Promise.all([
+      scanQuery("paymentIntents (needs review)", db.collection("paymentIntents").where("needsReview", "==", true), 300),
+      scanQuery("creditLedger (team seats)", db.collection("creditLedger").where("kind", "==", "team_seat"), 2000),
+      scanQuery("autopaySubscriptions (switched to team)", db.collection("autopaySubscriptions").where("cancelReason", "==", "switch_to_team_plan"), 2000),
+      scanQuery("hospital_directory", db.collection("hospital_directory"), 5000),
     ]);
+    const reviewSnap = { docs: reviewDocs }, teamLedgerSnap = { docs: teamLedgerDocs }, switchedSnap = { docs: switchedDocs };
+    // TEAM-A26: districts the hospital directory lists for each name-only hospital (one spelling to pick from).
+    const dirDistrictsByName = new Map<string, Set<string>>();
+    for (const d of directoryDocs) {
+      const x = d.data() || {};
+      const nk = nameKeyOf(x.name || ""), dist = str(x.district).trim();
+      if (!nk || !dist) continue;
+      if (!dirDistrictsByName.has(nk)) dirDistrictsByName.set(nk, new Set());
+      dirDistrictsByName.get(nk)!.add(dist);
+    }
+    for (const row of nameOnlyHospitalMatches) row.directoryDistricts = [...(dirDistrictsByName.get(row.nameKey) || [])].sort();
     // PAY-TEAM-14: a ₹350 renewal that was already in progress when the doctor switched still went
     // through. The money and the extra paid days are kept (existing AutoPay code); listed for review.
     const chargedAfterSwitch = switchedSnap.docs
@@ -1243,10 +1267,37 @@ router.get("/team-health", async (_req, res) => {
 router.post("/team-location", async (req: AuthRequest, res) => {
   try {
     const teamId = str(req.body?.teamId).trim();
-    const district = str(req.body?.district).replace(/\s+/g, " ").trim();
+    const typed = str(req.body?.district).replace(/\s+/g, " ").trim();
+    const allowNewDistrict = req.body?.allowNewDistrict === true;
     if (!teamId) return res.status(400).json({ error: "Team is required." });
-    if (!district || district.length > 80 || !/[a-z]/i.test(district)) return res.status(400).json({ error: "Enter the district (letters, up to 80 characters)." });
+    if (!typed || typed.length > 80 || !/[a-z]/i.test(typed)) return res.status(400).json({ error: "Enter the district (letters, up to 80 characters)." });
     const teamRef = db.collection("teams").doc(teamId);
+
+    // TEAM-A26 (16 Dec 2026): one spelling per district. Use the hospital directory's spelling when the typed
+    // district matches one (case, spaces and punctuation ignored). If the directory lists THIS hospital only in
+    // other districts, ask the admin to confirm before saving a new one.
+    const pre = await teamRef.get();
+    if (!pre.exists) return res.status(404).json({ error: "Team not found." });
+    const preTeam: any = pre.data() || {};
+    const preNameKey = String(preTeam.hospitalNameKey || "") || hospitalKey(preTeam.hospitalName);
+    const dirDocs = (await db.collection("hospital_directory").limit(5000).get()).docs.map((d: any) => d.data() || {});
+    const typedKey = hospitalKey(typed);
+    const known = new Map<string, string>(); // districtKey → directory spelling
+    const forThisHospital = new Set<string>();
+    for (const d of dirDocs) {
+      const dist = str(d.district).trim();
+      if (!dist) continue;
+      const k = hospitalKey(dist);
+      if (!known.has(k)) known.set(k, dist);
+      if (preNameKey && hospitalKey(d.name) === preNameKey) forThisHospital.add(dist);
+    }
+    // Re-saving the district the team already has (e.g. to repair its reservation) keeps that spelling, no question.
+    const sameAsNow = !!preTeam.district && hospitalKey(preTeam.district) === typedKey;
+    const district = sameAsNow ? String(preTeam.district) : (known.get(typedKey) || typed);
+    if (!sameAsNow && forThisHospital.size > 0 && ![...forThisHospital].some((x) => hospitalKey(x) === typedKey) && !allowNewDistrict) {
+      return res.status(409).json({ code: "DISTRICT_NOT_IN_DIRECTORY", directoryDistricts: [...forThisHospital].sort(), error: `The hospital directory lists ${str(preTeam.hospitalName) || "this hospital"} in: ${[...forThisHospital].sort().join(", ")}. Check the district, or confirm to save "${district}" anyway.` });
+    }
+
     const result = await db.runTransaction(async (tx: any) => {
       const snap = await tx.get(teamRef);
       if (!snap.exists) { const e: any = new Error("Team not found."); e.status = 404; throw e; }
@@ -1255,14 +1306,45 @@ router.post("/team-location", async (req: AuthRequest, res) => {
       if (!nameKey) { const e: any = new Error("This team has no hospital name."); e.status = 409; throw e; }
       const directoryId = t.hospitalDirectoryId ? String(t.hospitalDirectoryId) : "";
       const lockRefs = hospitalLockDocIds({ nameKey, directoryId: directoryId || undefined }).map((k) => db.collection("hospital_team_locks").doc(k));
-      for (const r of lockRefs) await tx.get(r); // reads before writes
-      const previous = t.district ? String(t.district) : "";
-      if (previous === district) return { unchanged: true, previous };
-      const now = new Date().toISOString();
-      tx.update(teamRef, { district, hospitalNameKey: nameKey, updatedAt: now });
-      for (const r of lockRefs) {
-        tx.set(r, { teams: { [teamId]: { teamId, nameKey, district, directoryId, hospitalName: str(t.hospitalName) } }, updatedAt: now }, { merge: true });
+      const lockSnaps: any[] = [];
+      for (const r of lockRefs) lockSnaps.push(await tx.get(r)); // all reads before writes
+
+      // TEAM-A26: refuse if another LIVE team of this hospital name is already in this district — that would
+      // be two teams for one hospital. (Another team with NO district is left alone: it is already flagged on
+      // Team Health and gets its own district next; refusing here would deadlock two name-only teams.)
+      const sameNameTeams = await tx.get(db.collection("teams").where("hospitalNameKey", "==", nameKey));
+      const others = new Map<string, { district: string; teamName: string }>();
+      for (const d of sameNameTeams.docs) if (d.id !== teamId) others.set(d.id, { district: str(d.data()?.district), teamName: str(d.data()?.teamName) });
+      for (const ls of lockSnaps) {
+        const entries = ls.exists && ls.data()?.teams && typeof ls.data().teams === "object" ? ls.data().teams : {};
+        for (const [otherId, e] of Object.entries<any>(entries)) if (otherId !== teamId && !others.has(otherId)) others.set(otherId, { district: str(e?.district), teamName: "" });
       }
+      for (const [otherId, o] of others) {
+        if (!o.district || hospitalKey(o.district) !== hospitalKey(district)) continue;
+        const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", otherId));
+        if (!holders.docs.some((h: any) => ["active", "Active (Joined)", "Active"].includes(str(h.data()?.status)))) continue;
+        const e: any = new Error(`${o.teamName || otherId} is already the ${str(t.hospitalName)} team in ${o.district}. Two teams for one hospital — resolve it under "Same hospital, more than one team" first.`);
+        e.status = 409; e.code = "DISTRICT_CONFLICT"; e.otherTeamId = otherId; throw e;
+      }
+
+      const previous = t.district ? String(t.district) : "";
+      const lockOk = lockSnaps.every((ls) => {
+        const e = ls.exists ? ls.data()?.teams?.[teamId] : null;
+        return !!e && str(e.district) === district && str(e.nameKey) === nameKey;
+      });
+      const now = new Date().toISOString();
+      const writeLocks = () => {
+        for (const r of lockRefs) {
+          tx.set(r, { teams: { [teamId]: { teamId, nameKey, district, directoryId, hospitalName: str(t.hospitalName) } }, updatedAt: now }, { merge: true });
+        }
+      };
+      if (previous === district) {
+        // TEAM-A26: same district again — repair a missing or stale reservation entry, nothing else.
+        if (!lockOk) writeLocks();
+        return { unchanged: true, repaired: !lockOk, previous };
+      }
+      tx.update(teamRef, { district, hospitalNameKey: nameKey, updatedAt: now });
+      writeLocks();
       tx.set(db.collection("teamAuditLog").doc(), {
         action: "set_team_district", actorUid: req.user!.uid, actorEmail: req.user!.email || null, actorRole: "platform_admin",
         teamId, hospitalName: t.hospitalName || null, from: previous || null, to: district, timestamp: now,
@@ -1270,11 +1352,11 @@ router.post("/team-location", async (req: AuthRequest, res) => {
       tx.set(db.collection("adminAuditLog").doc(), {
         at: now, action: "team_district_set", actorUid: req.user!.uid, actorEmail: req.user!.email || null, teamId, from: previous || null, to: district,
       });
-      return { unchanged: false, previous };
+      return { unchanged: false, repaired: false, previous };
     });
     res.json({ ok: true, teamId, district, ...result });
   } catch (e: any) {
-    res.status(e?.status || 500).json({ error: e?.status ? e.message : "Could not save the district.", detail: errDetail(e) });
+    res.status(e?.status || 500).json({ error: e?.status ? e.message : "Could not save the district.", code: e?.code, otherTeamId: e?.otherTeamId, detail: errDetail(e) });
   }
 });
 

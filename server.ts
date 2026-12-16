@@ -21,13 +21,14 @@ import { eq, desc } from "drizzle-orm";
 import { requireAuth, type AuthRequest } from "./src/middleware/auth.ts";
 import { aiUsageContextMiddleware } from "./server/services/aiUsage.ts";
 import adminRouter from "./server/routes/admin.routes.ts";
+import { isVerifiedPlatformAdmin } from "./server/services/platformAdmin.ts";
 import { sarvamOcr } from "./server/sarvamDocOcr.ts";
 
 // Learned AI rules change the instructions given to the AI for EVERY user,
 // so only the verified platform admin may create, approve or delete them.
 function requirePlatformAdmin(req: AuthRequest, res: express.Response, next: express.NextFunction) {
-  const email = String(req.user?.email || "").trim().toLowerCase();
-  if (email !== "varahgrp@gmail.com") {
+  // TEAM-A01: same verified check as the admin portal and Team APIs.
+  if (!isVerifiedPlatformAdmin(req.user as any)) {
     return res.status(403).json({ success: false, error: "Only the ErMate platform admin can change AI learning rules." });
   }
   return next();
