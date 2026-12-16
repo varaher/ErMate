@@ -44,9 +44,12 @@ test("archived patient cannot be forced in (archivedAt and legacy isArchived)", 
   assert.equal(isOnHandoverList(mk({ isArchived: true }), ["CASE-001"], []), false);
   assert.equal(isOnHandoverList(mk({ archivedAt: new Date().toISOString(), status: "Observation" }), ["CASE-001"], []), false);
 });
-test("discharged / transferred / completed / departed / death cannot be forced in or boarded", () => {
+test("discharged / transferred / completed / departed / death or confirmed physical departure cannot be forced in or boarded", () => {
   for (const s of ["Discharged", "Transferred", "Completed", "Archived", "Departed", "Deceased"]) { assert.equal(isOnHandoverList(mk({ status: s }), ["CASE-001"], []), false, s); assert.equal(hasLeftTheEr(mk({ status: s })), true, s); }
-  for (const d of ["Discharge", "LAMA", "Absconded", "Death"]) assert.equal(isOnHandoverList(mk({ dispositionDetails: { dispositionType: d } }), ["CASE-001"], []), false, d);
+  for (const d of ["Discharge", "LAMA", "Absconded", "Death"]) {
+    assert.equal(isOnHandoverList(mk({ dispositionDetails: { dispositionType: d } }), ["CASE-001"], []), true, `${d} decision alone still in ER`);
+    assert.equal(isOnHandoverList(mk({ leftErAt: new Date().toISOString(), dispositionDetails: { dispositionType: d } }), ["CASE-001"], []), false, `${d} with leftErAt`);
+  }
 });
 test("manual removal wins; a manual include needs a known reason", () => {
   assert.equal(isOnHandoverList(mk(), ["CASE-001"], ["CASE-001"]), false);

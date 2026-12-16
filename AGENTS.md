@@ -45,6 +45,17 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-16] — ErMate: Handover Clinical Integrity, Unified Model & Export Consistency
+- **Medication & Clinical Data Integrity (`src/utils/handoverModel.ts`, `src/utils/handoverAssessment.ts`, `src/components/HandoverView.tsx`)**:
+  - Removed `classifyTreatments` completely from `HandoverView.tsx`; wired `classifyMedications` (blocking intra-item, sibling-record, and note-negated contradictions before `given`) and hardened `buildQuickPasteDone` across Registry, Quick Paste, PDF, Word, Booklet, Plain Text, Clipboard, and WhatsApp workflows.
+  - Preserved structured `investigationResults` (value, unit, reference range, flag, timestamp), `investigationsOrdered`, serial measurements (removed 18-char truncation), real observation timestamps (`extractLatestVitalsFromCase`, never fabricating wall-clock time), oxygen delivery (`extractOxygenDeliveryFromCase`), respiratory rate, and explicit negative findings.
+- **Confirmed Physical Departure (`src/types.ts`, `src/utils/caseLifecycle.ts`)**:
+  - Updated Handover eligibility (`hasConfirmedPhysicalDeparture`, `hasLeftTheEr`, `isBoardingForHandover`, `isOnHandoverList`) so disposition decisions alone keep Active patients boarding on Handover until confirmed physical departure or terminal status.
+- **Unified Model & Export Consistency (`src/components/HandoverView.tsx`, `src/utils/handoverPrintHtml.ts`, `src/utils/whatsappShare.ts`, `server.ts`)**:
+  - Standardized `getResolvedHandoverRows` so Card V3, Word (`buildHandoverWordDocument`), `/api/handover/pdf`, Booklet, Print Preview, Plain Text (`formatHandoverPlainText`), Clipboard, and WhatsApp (`formatHandoverWhatsApp`) consume the same clinician-reviewed snapshot with distinct clinical fields, zero `[S]`/`[B]`/`[A]`/`[R]` labels, and zero fabricated `"Under evaluation"`, `"Patient"`, or `"N/A"` fallbacks.
+- **Verification (`verify_handover_unification.ts` + all `verify_handover_*.ts`)**:
+  - Verified all 10 Handover verification suites, `tsc --noEmit`, production build, and headless Chromium print/PDF rendering.
+
 ### [2026-10-21] — ErMate: Distinct Draft Creation for New Patients With Open Case (MATE-ENSURE-DRAFT-POLICY-V1)
 - **Draft Creation Policy (`src/mate/ensureDraftPolicy.ts`)**:
   - Implemented `shouldAttachToOpenCase(openCaseId, forceNew)`: guards against attaching new Scribe sessions to an existing open case when starting a distinct patient in a vacant bed.

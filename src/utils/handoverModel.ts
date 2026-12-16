@@ -396,79 +396,455 @@ export function isSupportedByEvidence(line: string, evidence: string | undefined
  * Done = OSH treatment + everything the card lists as done + names of investigations with a documented result.
  * The sources are merged INDEPENDENTLY: a non-empty card.done never hides completed investigations.
  * "Ordered: …" entries are returned separately — they are orders, not completed treatment.
+ * Contradictory medication/action statements (e.g. "Heparin given" paired with "Heparin withheld") are
+ * NEVER shown with a checkmark and are surfaced as contradictory for clinician verification.
  */
 /** Card "done" wording that is NOT a completed action (16 Dec 2026, HOV-R06). */
 const NOT_COMPLETED = /\b(?:withheld|with-held|held|on\s+hold|hold|not\s+(?:given|administered|done|started|performed)|omitted|cancel(?:l)?ed|refused|declined|deferred|contraindicated|stopped|discontinued|if\s+(?:needed|required|indicated)|prn|sos)\b/i;
 const STILL_TO_DO = /\b(?:to\s+be\s+(?:given|done|sent|started)|planned|plan\s+to|pending|awaiting|awaited|due|scheduled)\b/i;
-export function buildQuickPasteDone(input: { osh?: string[]; cardDone?: string[]; investigationNames?: string[] }): { done: string[]; orderedNotGiven: string[]; notCompleted: string[] } {
+const DRUG_STOP_WORDS = new Set(["inj", "injection", "tab", "tablet", "cap", "capsule", "syr", "syrup", "iv", "im", "sc", "po", "sl", "stat", "od", "bd", "tds", "qid", "given", "administered", "started", "done", "completed", "withheld", "held", "hold", "not", "cancelled", "canceled", "stopped", "discontinued", "omitted", "refused", "declined", "ordered", "pending", "dose", "doses", "repeat", "mg", "mcg", "gm", "g", "ml", "l", "u", "units", "unit", "drug", "drugs", "med", "meds", "medication", "medications", "medicine", "medicines", "treatment", "therapy", "patient", "due", "for", "with", "from", "the", "and", "or", "on", "in", "to", "of", "at", "by", "as", "is", "was", "were", "per", "via", "into", "over", "if", "needed", "required", "indicated", "prn", "sos", "avoid", "deferred", "allergy", "bleeding", "active"]);
+const extractSubjectTokens = (s: string): string[] =>
+  (clean(s).toLowerCase().match(/[a-z0-9]+/g) || []).filter((w) => !/^\d+$/.test(w) && !DRUG_STOP_WORDS.has(w));
+
+export function buildQuickPasteDone(input: { osh?: string[]; cardDone?: string[]; investigationNames?: string[]; contextText?: string }): {
+  done: string[];
+  orderedNotGiven: string[];
+  notCompleted: string[];
+  contradictory: string[];
+} {
   const done: string[] = [];
   const orderedNotGiven: string[] = [];
   const notCompleted: string[] = [];
+  const contradictory: string[] = [];
+  const posCandidates: string[] = [];
   const osh = (input.osh || []).map(clean).filter(Boolean);
   if (osh.length) done.push(`OSH (before arrival): ${osh.join("; ")}`);
+
   (input.cardDone || []).forEach((d) => {
     const s = clean(d); if (!s) return;
     if (/^\s*ordered:/i.test(s)) orderedNotGiven.push(s.replace(/^\s*ordered:\s*/i, ""));
-    // A checkmark only for wording that does not say held / not given / cancelled / conditional / still to do.
     else if (NOT_COMPLETED.test(s)) notCompleted.push(s);
     else if (STILL_TO_DO.test(s)) orderedNotGiven.push(s);
-    else done.push(`✓ ${s}`);
+    else posCandidates.push(s);
   });
+
+  // Collect negated drug/subject tokens from notCompleted items and optional raw contextText
+  const negatedSubjects = new Set<string>();
+  notCompleted.forEach((nc) => extractSubjectTokens(nc).forEach((t) => negatedSubjects.add(t)));
+  const ctx = clean(input.contextText);
+  if (ctx) {
+    for (const seg of ctx.split(/\r?\n|\.\s+/)) {
+      if (NOT_COMPLETED.test(seg)) {
+        extractSubjectTokens(seg).forEach((t) => negatedSubjects.add(t));
+      }
+    }
+  }
+
+  for (const s of posCandidates) {
+    const tokens = extractSubjectTokens(s);
+    const hasConflict = tokens.some((tok) => negatedSubjects.has(tok));
+    if (hasConflict) {
+      contradictory.push(s);
+    } else {
+      done.push(`✓ ${s}`);
+    }
+  }
+
   const have = done.join(" ").toLowerCase();
   const names = uniq((input.investigationNames || []).map(clean).filter(Boolean)).filter((n) => !have.includes(`✓ ${n.toLowerCase()}`));
   if (names.length) done.push(`✓ Investigations with result: ${names.join(", ")}`);
   // Shown WITHOUT a checkmark and never as a task: what the card documents as held / not given / cancelled / conditional.
   if (notCompleted.length) done.push(`• Not given / held / cancelled (as documented): ${notCompleted.join("; ")}`);
-  return { done, orderedNotGiven, notCompleted };
+  if (contradictory.length) done.push(`⚠ Conflicting documentation — verify before acting: ${contradictory.join("; ")}`);
+  return { done, orderedNotGiven, notCompleted, contradictory };
 }
 
 // ── 8. Medication administration status (16 Dec 2026, HOV-R05) ──────────────
 // Verification (IPSG check) and administration are DIFFERENT events. "Given" needs item-level evidence:
 // a given/administered status, a documented clock time in timeGiven, or a note that names this drug as given
 // when this is the ONLY dose of that drug (a note cannot confirm two doses). Held / cancelled / not given are never tasks.
-export type MedStatus = "given" | "ordered" | "held" | "cancelled" | "not_given" | "unknown";
+// Contradictory items (e.g. status "given" with instruction "hold" / negated timeGiven / negated note / conflicting sibling record)
+// are NEVER promoted to `given` and are placed in `contradictory`.
+export type MedStatus = "given" | "ordered" | "held" | "cancelled" | "not_given" | "contradictory" | "unknown";
 export interface MedLine { text: string; status: MedStatus; ipsgChecked: boolean; evidence: string }
-export interface MedBuckets { given: string[]; ordered: string[]; held: string[]; cancelled: string[]; notGiven: string[]; unknown: string[]; lines: MedLine[] }
+export interface MedBuckets { given: string[]; ordered: string[]; held: string[]; cancelled: string[]; notGiven: string[]; contradictory: string[]; unknown: string[]; lines: MedLine[] }
 const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const normDrugKey = (s: string) => clean(s).toLowerCase().replace(/^(?:inj(?:ection)?\.?|tab(?:let)?\.?|cap(?:sule)?\.?|syr(?:up)?\.?)\s+/, "").trim();
+const NEG_INSTR_RE = /\b(?:hold|held|with-?held|on\s+hold|avoid|cancel(?:l)?ed|discontinue[d]?|stop(?:ped)?|not\s+(?:given|administered|done)|omitted|refused|declined|deferred|if\s+(?:needed|required|indicated)|prn|sos)\b/i;
+const NEG_TIME_RE = /\b(?:not\s*given|hold|held|with-?held|cancel(?:l)?ed|refused|omitted|declined)\b/i;
+
 export function classifyMedications(
   treatments: Array<{ drugName?: string; dose?: string; route?: string; instruction?: string; timeGiven?: string; ipsgVerified?: boolean; status?: string }> | null | undefined,
   notes?: Array<{ content?: string }> | null,
 ): MedBuckets {
-  const out: MedBuckets = { given: [], ordered: [], held: [], cancelled: [], notGiven: [], unknown: [], lines: [] };
+  const out: MedBuckets = { given: [], ordered: [], held: [], cancelled: [], notGiven: [], contradictory: [], unknown: [], lines: [] };
   const list = (treatments || []).filter((t) => clean(t?.drugName));
   const noteText = (notes || []).map((n) => clean(n?.content)).join("\n").toLowerCase();
   const countByDrug = new Map<string, number>();
   list.forEach((t) => { const k = clean(t.drugName).toLowerCase(); countByDrug.set(k, (countByDrug.get(k) || 0) + 1); });
-  for (const t of list) {
+
+  const draft = list.map((t) => {
     const drug = clean(t.drugName);
     const dose = clean(t.dose), route = clean(t.route), instr = clean(t.instruction), tg = clean(t.timeGiven);
     const st = clean(t.status).toLowerCase();
     const desc = [drug, dose, route && `(${route})`, instr && `— ${instr}`].filter(Boolean).join(" ");
-    const isClock = /\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]m)?\b/i.test(tg) && !/not\s*given|hold|held/i.test(tg);
+    const isClock = /\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]m)?\b/i.test(tg) && !NEG_TIME_RE.test(tg);
+
+    const hasPosStatus = /^(?:given|administered|completed|done)$/.test(st);
+    const hasNegStatus = /^(?:held|withheld|hold|on hold|cancelled|canceled|discontinued|stopped|not given|not_given|omitted|refused|declined)$/.test(st);
+    const hasNegInstr = NEG_INSTR_RE.test(instr);
+    const hasNegTime = NEG_TIME_RE.test(tg);
+
+    const d = escRe(drug.toLowerCase());
+    const dCore = escRe(normDrugKey(drug));
+    const negPattern = dCore && dCore !== d ? `(?:\\b${d}\\b|\\b${dCore}\\b)` : `\\b${d}\\b`;
+    const noteNegated = noteText
+      ? new RegExp(`(?:not\\s+given|with-?held|held|hold|avoid|cancel(?:l)?ed|omitted|refused|to\\s+be\\s+given|if\\s+needed)[^.;\\n]{0,40}${negPattern}|${negPattern}[^.;\\n]{0,40}(?:not\\s+given|with-?held|held|hold|avoid|cancel(?:l)?ed|omitted|refused|to\\s+be\\s+given|if\\s+needed)`, "i").test(noteText)
+      : false;
+    const noteGiven = noteText
+      ? new RegExp(`${negPattern}[^.;\\n]{0,40}\\b(?:was\\s+|is\\s+)?(?:given|administered|pushed|infused|started)\\b`, "i").test(noteText)
+      : false;
+
     let status: MedStatus = "unknown";
     let evidence = "administration not documented";
-    if (/^(?:given|administered|completed|done)$/.test(st)) { status = "given"; evidence = "status given"; }
-    else if (/^(?:held|withheld|hold|on hold)$/.test(st)) { status = "held"; evidence = "status held"; }
-    else if (/^(?:cancelled|canceled|discontinued|stopped)$/.test(st)) { status = "cancelled"; evidence = `status ${st}`; }
-    else if (/^(?:not given|not_given|omitted|refused)$/.test(st)) { status = "not_given"; evidence = `status ${st}`; }
-    else if (/\b(?:hold|held|withheld|avoid)\b/i.test(instr)) { status = "held"; evidence = "instruction says hold"; }
-    else if (/\b(?:cancel(?:l)?ed|discontinue[d]?|stop(?:ped)?)\b/i.test(instr)) { status = "cancelled"; evidence = "instruction says cancelled/stopped"; }
-    else if (/\bnot\s+given\b/i.test(instr) || /\bnot\s+given\b/i.test(tg)) { status = "not_given"; evidence = "documented not given"; }
-    else if (isClock) { status = "given"; evidence = `time given ${tg}`; }
-    else if (/^(?:ordered|pending|due|stat|to be given)$/.test(st) || /\b(?:to\s+be\s+given|pending|ordered|due|stat)\b/i.test(instr)) { status = "ordered"; evidence = "ordered, administration not documented"; }
-    else if (noteText) {
-      const d = escRe(drug.toLowerCase());
-      const negated = new RegExp(`(?:not\\s+given|withheld|held|hold|avoid|to\\s+be\\s+given|if\\s+needed)[^.\\n]{0,40}\\b${d}\\b|\\b${d}\\b[^.\\n]{0,40}(?:not\\s+given|withheld|held|hold|avoid|to\\s+be\\s+given|if\\s+needed)`, "i").test(noteText);
-      const given = new RegExp(`\\b${d}\\b[^.\\n]{0,40}\\b(?:was\\s+|is\\s+)?(?:given|administered|pushed|infused|started)\\b`, "i").test(noteText);
-      if (given && !negated) {
+
+    // Contradiction gates BEFORE any promotion to given
+    if ((hasPosStatus || isClock) && (hasNegStatus || hasNegInstr || hasNegTime || noteNegated)) {
+      status = "contradictory";
+      evidence = noteNegated
+        ? "contradictory: marked given/timed, but clinical note documents held/not given"
+        : hasNegTime
+          ? `contradictory: status ${st || "timed"} conflicts with timeGiven "${tg}"`
+          : `contradictory: ${st || "timed"} conflicts with instruction "${instr}"`;
+    } else if (hasNegStatus && isClock) {
+      status = "contradictory";
+      evidence = `contradictory: status ${st} conflicts with clock time "${tg}"`;
+    } else if (hasPosStatus) {
+      status = "given";
+      evidence = "status given";
+    } else if (/^(?:held|withheld|hold|on hold)$/.test(st)) {
+      status = "held";
+      evidence = "status held";
+    } else if (/^(?:cancelled|canceled|discontinued|stopped)$/.test(st)) {
+      status = "cancelled";
+      evidence = `status ${st}`;
+    } else if (/^(?:not given|not_given|omitted|refused|declined)$/.test(st)) {
+      status = "not_given";
+      evidence = `status ${st}`;
+    } else if (/\b(?:hold|held|with-?held|avoid)\b/i.test(instr)) {
+      status = "held";
+      evidence = "instruction says hold";
+    } else if (/\b(?:cancel(?:l)?ed|discontinue[d]?|stop(?:ped)?)\b/i.test(instr)) {
+      status = "cancelled";
+      evidence = "instruction says cancelled/stopped";
+    } else if (/\bnot\s+(?:given|administered)\b/i.test(instr) || hasNegTime) {
+      status = "not_given";
+      evidence = "documented not given";
+    } else if (/\b(?:if\s+(?:needed|required|indicated)|prn|sos)\b/i.test(instr)) {
+      status = "ordered";
+      evidence = "conditional/PRN order, administration not documented";
+    } else if (isClock) {
+      status = "given";
+      evidence = `time given ${tg}`;
+    } else if (/^(?:ordered|pending|due|stat|to be given)$/.test(st) || /\b(?:to\s+be\s+given|pending|ordered|due|stat)\b/i.test(instr)) {
+      status = "ordered";
+      evidence = "ordered, administration not documented";
+    } else if (noteText) {
+      if (noteGiven && !noteNegated) {
         if ((countByDrug.get(drug.toLowerCase()) || 0) === 1) { status = "given"; evidence = "note documents this drug as given"; }
         else evidence = "a note says this drug was given — which dose is not clear";
+      } else if (noteNegated) {
+        status = "not_given";
+        evidence = "note documents held/not given";
       }
     }
-    const line: MedLine = { text: status === "given" && isClock ? `${desc} at ${tg}` : desc, status, ipsgChecked: !!t.ipsgVerified, evidence };
+
+    return { drugKey: normDrugKey(drug) || drug.toLowerCase(), desc, tg, isClock, ipsgChecked: !!t.ipsgVerified, status, evidence };
+  });
+
+  // Duplicate sibling conflict check: if the same drug has BOTH a given entry and a held/cancelled/not_given/contradictory entry,
+  // neither may appear in `given` — promote the positive entry to `contradictory`.
+  const hasPosDrug = new Set<string>();
+  const hasNegDrug = new Set<string>();
+  for (const d of draft) {
+    if (d.status === "given") hasPosDrug.add(d.drugKey);
+    if (d.status === "held" || d.status === "cancelled" || d.status === "not_given" || d.status === "contradictory") hasNegDrug.add(d.drugKey);
+  }
+  const conflictedDrugs = new Set<string>([...hasPosDrug].filter((k) => hasNegDrug.has(k)));
+
+  for (const d of draft) {
+    let status = d.status;
+    let evidence = d.evidence;
+    if (status === "given" && conflictedDrugs.has(d.drugKey)) {
+      status = "contradictory";
+      evidence = "conflicting duplicate medication records (given vs held/not given) — verify";
+    }
+    const line: MedLine = {
+      text: status === "given" && d.isClock ? `${d.desc} at ${d.tg}` : d.desc,
+      status,
+      ipsgChecked: d.ipsgChecked,
+      evidence,
+    };
     out.lines.push(line);
-    const shown = line.text + (line.ipsgChecked && status !== "given" ? " (IPSG checked — administration not documented)" : status === "unknown" && evidence !== "administration not documented" ? ` (${evidence})` : "");
-    ({ given: out.given, ordered: out.ordered, held: out.held, cancelled: out.cancelled, not_given: out.notGiven, unknown: out.unknown } as Record<MedStatus, string[]>)[status].push(shown);
+    const shown =
+      status === "contradictory"
+        ? `${line.text} (${evidence})`
+        : line.text + (line.ipsgChecked && status !== "given" ? " (IPSG checked — administration not documented)" : status === "unknown" && evidence !== "administration not documented" ? ` (${evidence})` : "");
+    ({
+      given: out.given,
+      ordered: out.ordered,
+      held: out.held,
+      cancelled: out.cancelled,
+      not_given: out.notGiven,
+      contradictory: out.contradictory,
+      unknown: out.unknown,
+    } as Record<MedStatus, string[]>)[status].push(shown);
   }
   return out;
 }
+
+// ── 9. Structured investigation results, O2 delivery, serial vitals (no invented wall-clock time) ──
+export function formatStructuredInvestigationResult(r: {
+  name?: string;
+  value?: string;
+  unit?: string;
+  referenceRange?: string;
+  flag?: string;
+  isAbnormal?: boolean;
+  timestamp?: string;
+}): string {
+  const name = clean(r?.name);
+  const val = clean(r?.value);
+  if (!name || isPlaceholderResult(val)) return "";
+  const unit = clean(r?.unit);
+  const ref = clean(r?.referenceRange);
+  const flag = clean(r?.flag);
+  const time = clean(r?.timestamp);
+  const valWithUnit = unit && !val.toLowerCase().includes(unit.toLowerCase()) ? `${val} ${unit}` : val;
+  const flagTag = flag && flag.toUpperCase() !== "NORMAL" ? ` [${flag.toUpperCase()}]` : r?.isAbnormal ? " [ABNORMAL]" : "";
+  const refTag = ref ? ` (ref: ${ref})` : "";
+  const timeTag = time ? ` [${time}]` : "";
+  return `${name}: ${valWithUnit}${flagTag}${refTag}${timeTag}`;
+}
+
+export function extractOxygenDeliveryFromCase(c?: Partial<ClinicalCase> | null, rawText?: string): string {
+  const paO2 = clean((c as any)?.primaryAssessment?.survey?.breathing?.o2Delivery);
+  if (paO2) return paO2;
+  const adjO2 = clean((c as any)?.adjuncts?.oxygenDelivery);
+  if (adjO2) return adjO2;
+  const txt = clean(rawText);
+  if (!txt) return "";
+  if (/\bon\s+room\s+air\b|\broom\s+air\b|\bRA\b/.test(txt)) return "Room air";
+  const m = /\b(?:on|via)\s+(\d+(?:\.\d+)?\s*(?:L(?:\/min)?\s*(?:O2)?|lpm)\s*(?:via|on)?\s*(?:nasal\s+prongs|nasal\s+cannula|face\s*mask|NRBM|non-rebreather|HFNC|Venturi)?|NRBM(?:\s+\d+\s*L)?|HFNC|NIV|BiPAP|CPAP|ventilator|nasal\s+prongs(?:\s+\d+\s*L)?)\b/i.exec(txt);
+  return m ? clean(m[1]) : "";
+}
+
+function formatObsTimeOnly(ts: unknown): string {
+  const s = clean(ts);
+  if (!s) return "";
+  const hhmm = /^\d{1,2}:\d{2}(?:\s*[ap]m)?$/i.exec(s);
+  if (hhmm) return s;
+  const d = new Date(s);
+  if (!isNaN(d.getTime())) {
+    const h = String(d.getHours()).padStart(2, "0");
+    const m = String(d.getMinutes()).padStart(2, "0");
+    return `${h}:${m}`;
+  }
+  return "";
+}
+
+/**
+ * Extracts latest documented vitals + real observation timestamp (if present in vitalsHistory/notes/text —
+ * NEVER fabricates `new Date()` current wall-clock time), plus respiratory rate, oxygen delivery, and serial trend.
+ */
+export function extractLatestVitalsFromCase(opts: {
+  vitals?: any;
+  vitalsHistory?: any[];
+  notes?: Array<{ timestamp?: string; content?: string }>;
+  rawText?: string;
+  o2Delivery?: string;
+}): { latestText: string; o2Delivery: string; trendText: string; rr: string } {
+  const v = opts.vitals || {};
+  const hist = Array.isArray(opts.vitalsHistory) ? opts.vitalsHistory.filter(Boolean) : [];
+  const latestHist = hist.length ? hist[hist.length - 1] : null;
+  const o2 = clean(opts.o2Delivery) || "";
+
+  const formatRecordParts = (rec: any, includeO2?: string): { line: string; rr: string; timeStr: string } => {
+    const parts: string[] = [];
+    const bp = clean(rec?.bp) || (rec?.systolic && rec?.diastolic ? `${rec.systolic}/${rec.diastolic}` : "");
+    if (bp) parts.push(`BP ${bp}`);
+    const hr = clean(rec?.hr);
+    if (hr) parts.push(`HR ${hr}`);
+    const spo2 = clean(rec?.spo2);
+    if (spo2) {
+      const spo2Fmt = spo2.includes("%") ? spo2 : `${spo2}%`;
+      parts.push(includeO2 ? `SpO2 ${spo2Fmt} (${includeO2})` : `SpO2 ${spo2Fmt}`);
+    } else if (includeO2) {
+      parts.push(`O2: ${includeO2}`);
+    }
+    const rr = clean(rec?.rr);
+    if (rr) parts.push(`RR ${rr}`);
+    const temp = clean(rec?.temp);
+    if (temp) parts.push(`Temp ${temp}`);
+    const grbs = clean(rec?.grbs);
+    if (grbs) parts.push(`GRBS ${grbs}`);
+    const gcs = clean(rec?.gcs);
+    if (gcs) parts.push(`GCS ${gcs}`);
+    const timeStr = formatObsTimeOnly(rec?.timestamp);
+    return { line: parts.join(" · "), rr, timeStr };
+  };
+
+  // Build chronological serial trend if multiple vitalsHistory entries exist
+  const trendLines: string[] = [];
+  if (hist.length > 1) {
+    for (const h of hist) {
+      const { line, timeStr } = formatRecordParts(h);
+      if (line) trendLines.push(timeStr ? `[${timeStr}] ${line}` : line);
+    }
+  }
+
+  // Merge latestHist over v when latestHist has newer fields, otherwise use v
+  const mergedRec = {
+    bp: clean(latestHist?.bp) || (latestHist?.systolic && latestHist?.diastolic ? `${latestHist.systolic}/${latestHist.diastolic}` : "") || clean(v.bp),
+    hr: clean(latestHist?.hr) || clean(v.hr),
+    spo2: clean(latestHist?.spo2) || clean(v.spo2),
+    rr: clean(latestHist?.rr) || clean(v.rr),
+    temp: clean(latestHist?.temp) || clean(v.temp),
+    grbs: clean(v.grbs),
+    gcs: clean(v.gcs),
+    timestamp: clean(latestHist?.timestamp) || clean(v.timestamp),
+  };
+
+  let latestFromStruct = formatRecordParts(mergedRec, o2);
+  let textBased = "";
+  let textTime = "";
+  const combinedRaw = [clean(opts.rawText), ...(opts.notes || []).map((n) => clean(n?.content))].filter(Boolean).join("\n");
+  if (combinedRaw) {
+    const bpM = /\b(?:B\.?P\.?|blood\s+pressure)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3}\s*\/\s*\d{2,3})\b/i.exec(combinedRaw);
+    const hrM = /\b(?:HR|PR|pulse(?:\s*rate)?|heart\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\b/i.exec(combinedRaw);
+    const spM = /\b(?:Sp\s?O2|saturation|sats?)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*%?/i.exec(combinedRaw);
+    const rrM = /\b(?:RR|resp(?:iratory)?\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{1,2})\b/i.exec(combinedRaw);
+    const tpM = /\b(?:temp(?:erature)?|T)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3}(?:\.\d)?\s*(?:°?\s*[FC])?)/i.exec(combinedRaw);
+    const grM = /\b(?:GRBS|CBG|RBS)\s*[:=\-]?\s*(\d{2,3})\b/i.exec(combinedRaw);
+    const gcM = /\bGCS\s*[:=\-]?\s*(E\d\s*V[\dT]\s*M\d|\d{1,2}(?:\/15)?)\b/i.exec(combinedRaw);
+    const p: string[] = [];
+    if (bpM) p.push(`BP ${bpM[1].replace(/\s+/g, "")}`);
+    if (hrM) p.push(`HR ${hrM[1]}`);
+    if (spM) p.push(o2 ? `SpO2 ${spM[1]}% (${o2})` : `SpO2 ${spM[1]}%`);
+    if (rrM) p.push(`RR ${rrM[1]}`);
+    if (tpM) p.push(`Temp ${tpM[1].trim()}`);
+    if (grM) p.push(`GRBS ${grM[1]}`);
+    if (gcM) p.push(`GCS ${gcM[1].trim()}`);
+    textBased = p.join(" · ");
+    const tmM = /\b([01]?\d:[0-5]\d(?:\s*[AP]M)?)\b/i.exec(combinedRaw);
+    if (tmM) textTime = tmM[1];
+  }
+
+  // Note timestamp fallback ONLY if a real note has a real timestamp & vitals
+  let noteTime = "";
+  if (!latestFromStruct.timeStr && Array.isArray(opts.notes)) {
+    for (let i = opts.notes.length - 1; i >= 0; i--) {
+      if (/\b(?:BP|HR|PR|SpO2|RR|Temp|GCS|GRBS)\b/i.test(clean(opts.notes[i]?.content)) && opts.notes[i]?.timestamp) {
+        noteTime = formatObsTimeOnly(opts.notes[i].timestamp);
+        if (noteTime) break;
+      }
+    }
+  }
+
+  // Prefer structured latest if present; supplement with rawText vitals if structured missing
+  const body = latestFromStruct.line || textBased || (o2 ? `O2: ${o2}` : "");
+  const realTime = latestFromStruct.timeStr || noteTime || textTime;
+  const latestText = body ? (realTime ? `@ ${realTime} · ${body}` : body) : "Not documented";
+  return {
+    latestText,
+    o2Delivery: o2,
+    trendText: trendLines.join("\n"),
+    rr: latestFromStruct.rr || (combinedRaw.match(/\b(?:RR|resp(?:iratory)?\s*rate)\s*[:=\-]?\s*(\d{1,2})\b/i)?.[1] ?? ""),
+  };
+}
+
+// ── 10. Unified Plain-Text Handover Formatter (No [S]/[B]/[A]/[R] labels) ──
+export function formatHandoverPlainText(
+  rows: Array<{
+    bed?: string;
+    name?: string;
+    ageGender?: string;
+    erNo?: string;
+    vitals?: string;
+    o2Delivery?: string;
+    vitalsTrend?: string;
+    complaints?: string;
+    history?: string;
+    allergies?: string;
+    diagnosis?: string;
+    differentials?: string;
+    abcde?: string;
+    secondaryAssessment?: string;
+    devices?: string;
+    results?: string;
+    investigationsSent?: string;
+    assessment?: string;
+    planDone?: string;
+    planToBeDone?: string;
+    progressNotes?: string;
+    disposition?: string;
+    bystander?: string;
+    checks?: string;
+    alerts?: string;
+    treatingPhysician?: string;
+    admittingConsultant?: string;
+  }>,
+  meta?: { hospitalName?: string; date?: string; from?: string; to?: string; time?: string; title?: string },
+): string {
+  const header = [
+    `${(meta?.hospitalName || "EMERGENCY DEPARTMENT").toUpperCase()} — ${meta?.title || "CLINICAL SHIFT HANDOVER"}`,
+    [meta?.date && `Date: ${meta.date}`, meta?.from && `From: ${meta.from}`, meta?.to && `To: ${meta.to}`, meta?.time && `Shift Time: ${meta.time}`].filter(Boolean).join(" | "),
+    `Total Patients: ${rows.length}`,
+  ].filter(Boolean).join("\n");
+
+  const blocks = rows.map((r, i) => {
+    const identity = [
+      `${i + 1}. ${r.bed || "Bed not set"}`,
+      !isBedOnlyName(r.name) ? r.name : "",
+      clean(r.ageGender) || "Age/sex not documented",
+      clean(r.erNo) && r.erNo !== "N/A" ? `ER#: ${r.erNo}` : "",
+    ].filter(Boolean).join(" · ");
+
+    const linesOut: string[] = [identity];
+    const add = (label: string, val: unknown) => {
+      const t = clean(val);
+      if (t && !/^(?:not\s+(?:yet\s+)?documented|none|—)$/i.test(t)) linesOut.push(`  ${label}: ${t.replace(/\n+/g, "\n    ")}`);
+    };
+    add("Physician / Consultant", [clean(r.treatingPhysician), clean(r.admittingConsultant)].filter(Boolean).join(" / "));
+    add("Vitals", r.vitals);
+    if (clean(r.o2Delivery) && !clean(r.vitals).toLowerCase().includes(clean(r.o2Delivery).toLowerCase())) {
+      add("Oxygen Delivery", r.o2Delivery);
+    }
+    add("Vitals Trend", r.vitalsTrend);
+    add("Presenting Complaints & HOPI", r.complaints);
+    add("Past History / SAMPLE", r.history);
+    if (clean(r.allergies) && !clean(r.history).toLowerCase().includes(clean(r.allergies).toLowerCase())) {
+      add("Allergies", r.allergies);
+    }
+    add("Provisional Diagnosis", r.diagnosis);
+    add("Differentials", r.differentials);
+    add("Initial Assessment (ABCDE)", r.abcde);
+    add("Secondary Assessment", r.secondaryAssessment);
+    add("Lines / Devices / O2", r.devices);
+    add("Investigation Results", r.results);
+    add("Investigations Listed / Ordered (Result Not Documented)", r.investigationsSent);
+    if (!clean(r.diagnosis) && !clean(r.results) && !clean(r.abcde)) {
+      add("Clinical Assessment", r.assessment);
+    }
+    add("Done / Treatment Given", r.planDone);
+    add("To Be Done / Pending", r.planToBeDone);
+    add("Progress Notes / Reassessment", r.progressNotes);
+    add("Disposition", r.disposition);
+    add("Bystander Update", r.bystander);
+    add("Alerts", r.alerts);
+    add("Check Before Acting", r.checks);
+    return linesOut.join("\n");
+  });
+
+  return [header, ...blocks].join("\n\n----------------------------------------\n\n");
+}

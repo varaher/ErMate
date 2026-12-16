@@ -26,17 +26,26 @@ t("boarding patient the doctor removed is off the list; one whose status moved o
   assert.equal(isOnHandoverList(c, [], [c.id], now), false);
   assert.equal(isBoardingForHandover(mk({ status: "Admitted", dispositionDetails: { dispositionType: "Admit" } })), false);
 });
-t("a patient added by hand who has since been discharged / died drops off again", () => {
+t("a patient added by hand who has confirmed physical departure / terminal status drops off again", () => {
   for (const d of ["Discharge", "LAMA", "Death"]) {
-    const c = mk({ dispositionDetails: { dispositionType: d } });
-    assert.equal(isOnHandoverList(c, [c.id], [], now), false, d);
+    // Disposition decision alone while Active and physically in ER stays on the list
+    const stillHere = mk({ dispositionDetails: { dispositionType: d } });
+    assert.equal(isOnHandoverList(stillHere, [stillHere.id], [], now), true, d);
+    // Confirmed physical departure removes the patient even if manually included
+    const departed = mk({ leftErAt: iso(1), dispositionDetails: { dispositionType: d } });
+    assert.equal(isOnHandoverList(departed, [departed.id], [], now), false, d);
   }
   const odd = mk({ status: "Observation" });
   assert.equal(isOnHandoverList(odd, [odd.id], [], now), true);
 });
-t("discharged / LAMA / death are left out and NOT offered back", () => {
+t("discharged status or confirmed physical departure are left out and NOT offered back", () => {
   assert.equal(handoverLeftOutReason(mk({ status: "Discharged" }), now)!.mayStillBeHere, false);
-  for (const d of ["Discharge", "LAMA", "Absconded", "Death"]) assert.equal(handoverLeftOutReason(mk({ dispositionDetails: { dispositionType: d } }), now)!.mayStillBeHere, false, d);
+  for (const d of ["Discharge", "LAMA", "Absconded", "Death"]) {
+    // Active with disposition decision only is still on handover (null reason)
+    assert.equal(handoverLeftOutReason(mk({ dispositionDetails: { dispositionType: d } }), now), null, d);
+    // Non-active with disposition and confirmed departure is excluded and not offered back
+    assert.equal(handoverLeftOutReason(mk({ status: "Observation", hasLeftEr: true, dispositionDetails: { dispositionType: d } }), now)!.mayStillBeHere, false, d);
+  }
 });
 t("odd status (not Active/Triage) is offered back, with the status shown", () => {
   const r = handoverLeftOutReason(mk({ status: "Observation" }), now)!;

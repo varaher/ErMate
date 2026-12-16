@@ -23,6 +23,7 @@ import { aiUsageContextMiddleware } from "./server/services/aiUsage.ts";
 import adminRouter from "./server/routes/admin.routes.ts";
 import { isVerifiedPlatformAdmin } from "./server/services/platformAdmin.ts";
 import { sarvamOcr } from "./server/sarvamDocOcr.ts";
+import { isBedOnlyName } from "./src/utils/handoverModel.ts";
 
 // Learned AI rules change the instructions given to the AI for EVERY user,
 // so only the verified platform admin may create, approve or delete them.
@@ -2807,99 +2808,137 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
     doc.strokeColor("#cbd5e1").lineWidth(1).moveTo(margin, doc.y).lineTo(pageWidth - margin, doc.y).stroke();
     doc.moveDown(0.5);
 
-    // Patient Cards / Table
+    // Patient Cards / Table (Unified Handover Model)
     if (Array.isArray(patients) && patients.length > 0) {
+      const cleanStr = (v: unknown) => (typeof v === "string" ? v.trim() : typeof v === "number" ? String(v) : "");
+      const isPresent = (v: unknown) => {
+        const s = cleanStr(v);
+        return !!s && !/^(?:not\s+(?:yet\s+)?documented|under evaluation|n\/?a|none|nil|—|-+)$/i.test(s);
+      };
+
       patients.forEach((p: any, idx: number) => {
-        const bedStr = p.bed && p.bed !== "N/A" ? p.bed : "Unassigned";
-        const nameStr = p.name || p.patientName || "Patient";
-        const ageSexStr = p.ageGender || p.ageSex || "N/A";
-        const headerTitle = `${idx + 1}. [Bed: ${bedStr}]  ${nameStr} (${ageSexStr})`;
+        const rawBed = cleanStr(p.bed);
+        const bedStr = rawBed && !/^(?:n\/?a|unassigned|bed not set)$/i.test(rawBed) ? rawBed : "Bed not set";
+        const rawName = cleanStr(p.name || p.patientName);
+        const nameStr = rawName && !isBedOnlyName(rawName) ? rawName : "";
+        const rawAgeSex = cleanStr(p.ageGender || p.ageSex);
+        const ageSexStr = /\d/.test(rawAgeSex) ? rawAgeSex : "Age/sex not documented";
+        const erNoRaw = cleanStr(p.erNo);
+        const erNoStr = erNoRaw && !/^(?:n\/?a|nil|-+)$/i.test(erNoRaw) ? erNoRaw : "";
 
-        const treatingDoctor = p.treatingPhysician || p.doctor || "Not documented";
-        const admittingConsultant = p.admittingConsultant || "Not documented";
-        const subheaderStr = `ER No: ${p.erNo || "N/A"}  |  Treating Dr: ${treatingDoctor}  |  Consultant: ${admittingConsultant}  |  Vitals: ${p.vitals || "Not documented"}`;
+        const headerTitle = `${idx + 1}. [${bedStr}]${nameStr ? `  ${nameStr}` : ""} (${ageSexStr})`;
 
-        const complaintsText = p.complaints || p.situation || p.presentingComplaint || "Not documented";
-        const assessmentText = p.assessment && p.assessment !== "Under evaluation" ? p.assessment : "";
-        const doneText = p.planDone && p.planDone.trim().length > 0 ? p.planDone.trim() : "None documented";
-        // Never substitute assessment or diagnosis for a pending action; never use "Maintain monitoring & care" fallback
-        const todoText = p.planToBeDone && p.planToBeDone.trim().length > 0 ? p.planToBeDone.trim() : "No pending actions documented";
-        const alertText = p.alerts || p.bystander || "";
+        const treatingDoctor = cleanStr(p.treatingPhysician || p.doctor) || "Not documented";
+        const admittingConsultant = cleanStr(p.admittingConsultant) || "Not documented";
+        const vitalsBase = cleanStr(p.vitals) || "Not documented";
+        const o2Deliv = cleanStr(p.o2Delivery);
+        const vitalsWithO2 = o2Deliv && !vitalsBase.toLowerCase().includes(o2Deliv.toLowerCase()) && !/not documented/i.test(vitalsBase)
+          ? `${vitalsBase} (${o2Deliv})`
+          : o2Deliv && /not documented/i.test(vitalsBase)
+          ? `O2: ${o2Deliv}`
+          : vitalsBase;
+        const subheaderStr = [
+          erNoStr ? `ER No: ${erNoStr}` : "",
+          `Treating Dr: ${treatingDoctor}`,
+          `Consultant: ${admittingConsultant}`,
+          `Vitals: ${vitalsWithO2}`,
+        ].filter(Boolean).join("  |  ");
 
-        // Calculate card content height dynamically to prevent clipping and truncation
-        doc.font("Helvetica").fontSize(8.5);
-        const compHeight = doc.heightOfString(`Chief Complaints: ${complaintsText}`, { width: contentWidth });
-        const assessHeight = assessmentText ? doc.heightOfString(`Assessment: ${assessmentText}`, { width: contentWidth }) + 4 : 0;
-        const doneHeight = doc.heightOfString(doneText, { width: contentWidth });
-        const todoHeight = doc.heightOfString(todoText, { width: contentWidth });
-        const alertHeight = alertText ? doc.heightOfString(`Alerts / Bystander: ${alertText}`, { width: contentWidth }) + 4 : 0;
+        const complaintsText = cleanStr(p.complaints || p.situation || p.presentingComplaint) || "Not documented";
+        const histBase = cleanStr(p.history);
+        const allergiesStr = cleanStr(p.allergies);
+        const historyAllergiesText = [
+          histBase,
+          allergiesStr && !histBase.toLowerCase().includes(allergiesStr.toLowerCase()) ? `Allergy: ${allergiesStr}` : "",
+        ].filter(Boolean).join("\n");
 
-        const padding = 22;
-        // Total height if contained within a single bordered box (including section titles)
-        const cardHeight = 38 + compHeight + assessHeight + doneHeight + 12 + todoHeight + 12 + alertHeight + padding;
-        const fitsOnSinglePage = cardHeight <= (pageHeight - 70);
+        const vitalsTrendText = cleanStr(p.vitalsTrend);
+        const diagnosisText = cleanStr(p.diagnosis);
+        const differentialsText = cleanStr(p.differentials);
+        const abcdeText = cleanStr(p.abcde);
+        const secondaryText = cleanStr(p.secondaryAssessment);
+        const devicesText = cleanStr(p.devices);
+        const resultsText = cleanStr(p.results);
+        const invSentText = cleanStr(p.investigationsSent);
+        const rawAssess = cleanStr(p.assessment);
+        const hasStructuredClinical = Boolean(diagnosisText || differentialsText || abcdeText || secondaryText || devicesText || resultsText || invSentText);
+        const legacyAssessmentText = !hasStructuredClinical && rawAssess && rawAssess !== "Under evaluation" ? rawAssess : "";
+        const doneText = cleanStr(p.planDone) || "None documented";
+        // Never substitute assessment or diagnosis for a pending action
+        const todoText = cleanStr(p.planToBeDone) || "No pending actions documented";
+        const progressNotesText = cleanStr(p.progressNotes);
+        const dispositionText = cleanStr(p.disposition);
+        const bystanderText = cleanStr(p.bystander);
+        const alertsText = cleanStr(p.alerts);
+        const checksTextVal = cleanStr(p.checks);
+
+        const sections: Array<{ title: string; body: string; titleColor: string; bodyColor?: string }> = [];
+        if (isPresent(vitalsTrendText)) sections.push({ title: "Serial Vitals Trend:", body: vitalsTrendText, titleColor: "#334155" });
+        sections.push({ title: "Chief Complaints & HOPI:", body: complaintsText, titleColor: "#0f172a" });
+        if (isPresent(historyAllergiesText)) sections.push({ title: "Past History & Allergies:", body: historyAllergiesText, titleColor: "#334155" });
+        if (isPresent(diagnosisText)) sections.push({ title: "Provisional Diagnosis:", body: diagnosisText, titleColor: "#3730a3" });
+        if (isPresent(differentialsText)) sections.push({ title: "Differentials:", body: differentialsText, titleColor: "#4338ca" });
+        if (isPresent(abcdeText)) sections.push({ title: "Initial Assessment (ABCDE):", body: abcdeText, titleColor: "#0f172a" });
+        if (isPresent(secondaryText)) sections.push({ title: "Secondary Assessment:", body: secondaryText, titleColor: "#334155" });
+        if (isPresent(devicesText)) sections.push({ title: "Lines / Devices / O2:", body: devicesText, titleColor: "#334155" });
+        if (isPresent(resultsText)) sections.push({ title: "Investigation Results:", body: resultsText, titleColor: "#0369a1" });
+        if (isPresent(invSentText)) sections.push({ title: "Investigations Listed (Result Not Documented):", body: invSentText, titleColor: "#475569" });
+        if (legacyAssessmentText) sections.push({ title: "Clinical Assessment:", body: legacyAssessmentText, titleColor: "#1e293b" });
+        sections.push({ title: "Plan (Done / Treatment Given):", body: doneText, titleColor: "#065f46" });
+        sections.push({ title: "Plan (Pending / Action Needed):", body: todoText, titleColor: "#1e40af" });
+        if (isPresent(progressNotesText)) sections.push({ title: "Progress Notes / Reassessment:", body: progressNotesText, titleColor: "#334155" });
+        if (isPresent(dispositionText)) sections.push({ title: "Disposition:", body: dispositionText, titleColor: "#0f172a" });
+        if (isPresent(bystanderText)) sections.push({ title: "Bystander Update:", body: bystanderText, titleColor: "#475569" });
+        if (isPresent(alertsText)) sections.push({ title: "Critical Alerts:", body: alertsText, titleColor: "#991b1b", bodyColor: "#991b1b" });
+        if (isPresent(checksTextVal)) sections.push({ title: "Check Before Acting:", body: checksTextVal, titleColor: "#b45309", bodyColor: "#92400e" });
+
+        // Measure exact heights so nothing clips inside bordered cards
+        doc.font("Helvetica-Bold").fontSize(10.5);
+        const headerH = doc.heightOfString(headerTitle, { width: contentWidth });
+        doc.font("Helvetica-Bold").fontSize(8.5);
+        const subheaderH = doc.heightOfString(subheaderStr, { width: contentWidth });
+
+        let sectionsHeight = 0;
+        const measuredSections = sections.map((sec) => {
+          doc.font("Helvetica-Bold").fontSize(8.5);
+          const th = doc.heightOfString(sec.title, { width: contentWidth });
+          doc.font("Helvetica").fontSize(8.5);
+          const bh = doc.heightOfString(sec.body, { width: contentWidth });
+          sectionsHeight += th + bh + 5;
+          return { ...sec, th, bh };
+        });
+
+        const cardHeight = 16 + headerH + 4 + subheaderH + 8 + sectionsHeight + 10;
+        const fitsOnSinglePage = cardHeight <= (pageHeight - 75);
 
         if (fitsOnSinglePage) {
-          // If card does not fit on current page, start a fresh page
           if (doc.y + cardHeight > pageHeight - 45 && doc.y > 70) {
             doc.addPage();
           }
 
           const startY = doc.y;
-
-          // Background box & border
           doc.rect(margin, startY, cardWidth, cardHeight).fillAndStroke("#ffffff", "#0f172a");
 
           let curY = startY + 8;
-
-          // Header Line
           doc.fillColor("#0f172a").fontSize(10.5).font("Helvetica-Bold")
              .text(headerTitle, margin + 10, curY, { width: contentWidth });
-          curY += 16;
+          curY += headerH + 4;
 
-          // Subheader Line
           doc.fillColor("#334155").fontSize(8.5).font("Helvetica-Bold")
              .text(subheaderStr, margin + 10, curY, { width: contentWidth });
-          curY += 14;
+          curY += subheaderH + 6;
 
-          // Complaints
-          doc.fillColor("#0f172a").fontSize(8.5).font("Helvetica")
-             .text(`Chief Complaints: ${complaintsText}`, margin + 10, curY, { width: contentWidth });
-          curY += compHeight + 3;
-
-          // Assessment (if present)
-          if (assessmentText) {
-            doc.fillColor("#1e293b").fontSize(8.5).font("Helvetica")
-               .text(`Assessment: ${assessmentText}`, margin + 10, curY, { width: contentWidth });
-            curY += assessHeight;
-          }
-
-          // Plan Done (Separate Section)
-          doc.fillColor("#065f46").fontSize(8.5).font("Helvetica-Bold")
-             .text("Plan (Done / Completed):", margin + 10, curY, { width: contentWidth });
-          curY += 11;
-          doc.fillColor("#0f172a").fontSize(8.5).font("Helvetica")
-             .text(doneText, margin + 10, curY, { width: contentWidth });
-          curY += doneHeight + 4;
-
-          // Plan To Be Done (Separate Section - Never substituted with assessment or diagnosis!)
-          doc.fillColor("#1e40af").fontSize(8.5).font("Helvetica-Bold")
-             .text("Plan (Pending / Action Needed):", margin + 10, curY, { width: contentWidth });
-          curY += 11;
-          doc.fillColor("#0f172a").fontSize(8.5).font("Helvetica")
-             .text(todoText, margin + 10, curY, { width: contentWidth });
-          curY += todoHeight + 4;
-
-          // Alerts / Bystander (if present)
-          if (alertText) {
-            doc.fillColor("#991b1b").fontSize(8.5).font("Helvetica-Bold")
-               .text(`Alerts / Bystander: ${alertText}`, margin + 10, curY, { width: contentWidth });
-            curY += alertHeight;
+          for (const sec of measuredSections) {
+            doc.fillColor(sec.titleColor).fontSize(8.5).font("Helvetica-Bold")
+               .text(sec.title, margin + 10, curY, { width: contentWidth });
+            curY += sec.th + 1;
+            doc.fillColor(sec.bodyColor || "#0f172a").fontSize(8.5).font("Helvetica")
+               .text(sec.body, margin + 10, curY, { width: contentWidth });
+            curY += sec.bh + 4;
           }
 
           doc.y = startY + cardHeight + 8;
         } else {
-          // Flowing multi-page layout for long patient records or lengthy plans to guarantee zero clipping
           if (doc.y > pageHeight - 120) {
             doc.addPage();
           }
@@ -2914,7 +2953,7 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
             if (doc.y + totalH > pageHeight - 45) {
               doc.addPage();
               doc.fillColor("#64748b").fontSize(8).font("Helvetica-Oblique")
-                 .text(`[Continued: Bed ${bedStr} - ${nameStr} (${ageSexStr}) | ER No: ${p.erNo || "N/A"}]`, margin, doc.y);
+                 .text(`[Continued: ${bedStr}${nameStr ? ` - ${nameStr}` : ""} (${ageSexStr})${erNoStr ? ` | ER No: ${erNoStr}` : ""}]`, margin, doc.y);
               doc.moveDown(0.3);
             }
 
@@ -2928,14 +2967,8 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
           doc.fillColor("#334155").fontSize(8.5).font("Helvetica-Bold").text(subheaderStr, margin, doc.y, { width: contentWidth });
           doc.moveDown(0.4);
 
-          renderSection("Chief Complaints:", complaintsText, "#0f172a");
-          if (assessmentText) {
-            renderSection("Assessment:", assessmentText, "#1e293b");
-          }
-          renderSection("Plan (Done / Completed):", doneText, "#065f46");
-          renderSection("Plan (Pending / Action Needed):", todoText, "#1e40af");
-          if (alertText) {
-            renderSection("Alerts / Bystander:", alertText, "#991b1b");
+          for (const sec of sections) {
+            renderSection(sec.title, sec.body, sec.titleColor, sec.bodyColor);
           }
 
           doc.moveDown(0.4);

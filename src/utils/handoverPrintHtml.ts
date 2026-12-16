@@ -14,7 +14,12 @@ import { isBedOnlyName } from "./handoverModel.ts";
 
 export interface PrintRow {
   id?: string; bed?: string; name?: string; ageGender?: string; vitals?: string;
-  complaints?: string; history?: string; assessment?: string; planDone?: string; planToBeDone?: string; bystander?: string;
+  o2Delivery?: string; vitalsTrend?: string;
+  complaints?: string; history?: string; allergies?: string;
+  diagnosis?: string; differentials?: string; abcde?: string; secondaryAssessment?: string;
+  devices?: string; results?: string; investigationsSent?: string; progressNotes?: string;
+  disposition?: string; checks?: string; alerts?: string;
+  assessment?: string; planDone?: string; planToBeDone?: string; bystander?: string;
 }
 export interface PrintMeta { date: string; from: string; to: string; time: string; }
 
@@ -71,6 +76,100 @@ export function cleanAssessmentForPrint(text: string, vitals: string): string {
 
 const HEADING = /^[A-Z][A-Z0-9 /&()'’,.\-]{3,}(?:\s*\([^)]*\))?:?$/;
 const LABELLED = /^(PROVISIONAL DIAGNOSIS|ASSESSMENT)\s*:\s*/;
+
+const cleanField = (v: unknown) => (typeof v === "string" ? v.trim() : "");
+
+/**
+ * Builds the full-width assessment band text from unified PrintRow fields when present,
+ * falling back cleanly to legacy `assessment` text when unified fields are not supplied.
+ * Preserves every distinct clinical field without duplicating content already in `assessment`.
+ */
+export function buildUnifiedBandText(r: PrintRow): string {
+  const cleanedAssessment = cleanAssessmentForPrint(r.assessment || "", r.vitals || "");
+  const dx = cleanField(r.diagnosis);
+  const diff = cleanField(r.differentials);
+  const abcde = cleanField(r.abcde);
+  const sec = cleanField(r.secondaryAssessment);
+  const dev = cleanField(r.devices);
+  const res = cleanField(r.results);
+  const sent = cleanField(r.investigationsSent);
+  const prog = cleanField(r.progressNotes);
+  const disp = cleanField(r.disposition);
+  const chk = cleanField(r.checks);
+
+  const hasUnified = Boolean(dx || diff || abcde || sec || dev || res || sent || prog || disp || chk);
+  if (!hasUnified) return cleanedAssessment;
+
+  const sections: string[] = [];
+  if (dx) {
+    sections.push(`PROVISIONAL DIAGNOSIS: ${dx}`);
+  }
+  if (diff) {
+    sections.push(`DIFFERENTIALS\n${diff}`);
+  }
+  if (abcde) {
+    sections.push(`INITIAL ASSESSMENT\n${abcde}`);
+  }
+  if (sec) {
+    sections.push(`SECONDARY ASSESSMENT\n${sec}`);
+  }
+  if (dev) {
+    sections.push(`LINES / DEVICES / O2\n${dev}`);
+  }
+  if (res) {
+    sections.push(`INVESTIGATION FINDINGS\n${res}`);
+  }
+  if (sent) {
+    sections.push(`INVESTIGATIONS LISTED (RESULT NOT DOCUMENTED)\n${sent}`);
+  }
+
+  // Keep any non-redundant narrative ASSESSMENT or ADDENDUM block from legacy assessment text
+  if (cleanedAssessment) {
+    const addendumMatch = cleanedAssessment.match(/(?:^|\n)ADDENDUM\n([\s\S]*?)(?=\n[A-Z][A-Z /()-]{3,}\n|$)/);
+    if (addendumMatch && addendumMatch[1].trim()) {
+      sections.push(`ADDENDUM\n${addendumMatch[1].trim()}`);
+    }
+    const assessMatch = cleanedAssessment.match(/(?:^|\n)ASSESSMENT\n([\s\S]*?)(?=\n(?:INVESTIGATION FINDINGS|INVESTIGATIONS LISTED|INITIAL ASSESSMENT|LINES \/ DEVICES|PROGRESS NOTES|ADDENDUM|$))/);
+    if (assessMatch && assessMatch[1].trim()) {
+      const noteText = assessMatch[1].trim();
+      const joinedSoFar = sections.join("\n").toLowerCase();
+      if (!joinedSoFar.includes(noteText.toLowerCase())) {
+        sections.push(`ASSESSMENT\n${noteText}`);
+      }
+    }
+  }
+
+  if (prog) {
+    sections.push(`PROGRESS NOTES / REASSESSMENT\n${prog}`);
+  }
+  if (disp) {
+    sections.push(`DISPOSITION\n${disp}`);
+  }
+  if (chk) {
+    sections.push(`CHECK BEFORE ACTING\n${chk}`);
+  }
+
+  return sections.join("\n\n");
+}
+
+function buildRow1PatientSummary(r: PrintRow): { vitalsText: string; historyText: string } {
+  const baseVitals = r.vitals && !/not documented/i.test(String(r.vitals)) ? String(r.vitals).trim() : "";
+  const o2 = cleanField(r.o2Delivery);
+  const hasO2InVitals = o2 && baseVitals.toLowerCase().includes(o2.toLowerCase());
+  const trend = cleanField(r.vitalsTrend);
+  const vitalsParts = [
+    baseVitals,
+    o2 && !hasO2InVitals ? `O2: ${o2}` : "",
+    trend ? `Trend:\n${trend}` : "",
+  ].filter(Boolean);
+
+  const hist = cleanField(r.history);
+  const allergy = cleanField(r.allergies);
+  const hasAllergyInHist = allergy && hist.toLowerCase().includes(allergy.toLowerCase());
+  const historyText = [hist, allergy && !hasAllergyInHist ? `Allergy: ${allergy}` : ""].filter(Boolean).join("\n");
+
+  return { vitalsText: vitalsParts.join("\n"), historyText };
+}
 
 /** One paragraph per line (Word ignores white-space and often drops <br/>). Warning lines red. */
 export function paragraphsHtml(text: string): string {
@@ -131,16 +230,17 @@ export function twoColumnBlocks(text: string): [string, string] {
 
 /** Estimated printed height of one patient (both rows). Slightly generous, so a row never silently runs off the page. */
 export function estimateHybridHeight(r: PrintRow): number {
+  const { vitalsText, historyText } = buildRow1PatientSummary(r);
   const row1 = [
-    [r.bed, !isBedOnlyName(r.name) ? r.name : "", cleanAgeSex(r.ageGender), r.vitals].filter(Boolean).join("\n"),
-    r.complaints || "Not documented", r.history || "Not documented", r.planDone || "—", r.planToBeDone || "—", r.bystander || "Not documented",
+    [r.bed, !isBedOnlyName(r.name) ? r.name : "", cleanAgeSex(r.ageGender), vitalsText].filter(Boolean).join("\n"),
+    r.complaints || "Not documented", historyText || "Not documented", r.planDone || "—", r.planToBeDone || "—", r.bystander || "Not documented",
   ];
   let max = 1;
   row1.forEach((txt, i) => {
     const usable = (ROW1_PCT[i] / 100) * CONTENT_PX - 16;
     max = Math.max(max, lineCount(txt, Math.floor(usable / CHAR_PX)));
   });
-  const [bl, br] = twoColumnBlocks(cleanAssessmentForPrint(r.assessment || "", r.vitals || ""));
+  const [bl, br] = twoColumnBlocks(buildUnifiedBandText(r));
   const halfChars = Math.floor(((CONTENT_PX - 16) / 2 - 16) / CHAR_PX);
   const band = Math.max(lineCount(bl, halfChars), lineCount(br, halfChars));
   return Math.ceil(max * LINE_PX + PAD_PX + band * LINE_PX + PAD_PX + 16);
@@ -182,10 +282,11 @@ const cell = (text: string, empty: string) => {
 
 /** Both table rows of one patient. */
 export function patientRowsHtml(r: PrintRow): string {
-  const vitals = r.vitals && !/not documented/i.test(String(r.vitals))
-    ? `<div style="font-family:monospace;font-size:7.5pt;color:#374151;margin-top:4px;">${esc(r.vitals).replace(/\n/g, "<br/>")}</div>` : "";
+  const { vitalsText, historyText } = buildRow1PatientSummary(r);
+  const vitals = vitalsText
+    ? `<div style="font-family:monospace;font-size:7.5pt;color:#374151;margin-top:4px;">${esc(vitalsText).replace(/\n/g, "<br/>")}</div>` : "";
   const name = r.name && !isBedOnlyName(r.name) ? `<div style="font-weight:bold;color:#4f46e5;font-size:9pt;margin-top:3px;">${esc(r.name)}</div>` : "";
-  const assessment = cleanAssessmentForPrint(r.assessment || "", r.vitals || "");
+  const bandText = buildUnifiedBandText(r);
   return `
             <tr style="page-break-inside:avoid;">
               <td style="${TD}background-color:#fafafa;width:${ROW1_PCT[0]}%;">
@@ -195,7 +296,7 @@ export function patientRowsHtml(r: PrintRow): string {
                 ${vitals}
               </td>
               <td style="${TD}width:${ROW1_PCT[1]}%;">${cell(r.complaints || "", "Not documented")}</td>
-              <td style="${TD}width:${ROW1_PCT[2]}%;">${cell(r.history || "", "Not documented")}</td>
+              <td style="${TD}width:${ROW1_PCT[2]}%;">${cell(historyText || "", "Not documented")}</td>
               <td style="${TD}width:${ROW1_PCT[3]}%;">${cell(r.planDone || "", "—")}</td>
               <td style="${TD}width:${ROW1_PCT[4]}%;">${cell(r.planToBeDone || "", "—")}</td>
               <td style="${TD}width:${ROW1_PCT[5]}%;">${cell(r.bystander || "", "Not documented")}</td>
@@ -203,7 +304,7 @@ export function patientRowsHtml(r: PrintRow): string {
             <tr>
               <td colspan="6" style="${TD}background-color:#fcfcfd;border-top:1px dashed #6b7280;">
                 <div style="font-size:7.5pt;font-weight:bold;text-transform:uppercase;letter-spacing:1px;color:#4f46e5;margin-bottom:3px;">Provisional diagnosis / Initial assessment note &mdash; ${esc(r.bed || "Bed not set")}</div>
-                ${bandColumnsHtml(assessment)}
+                ${bandColumnsHtml(bandText)}
               </td>
             </tr>`;
 }

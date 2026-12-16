@@ -10,11 +10,16 @@ export interface HandoverShareRow {
   name?: string;
   ageSex?: string;
   headline?: string;
+  differentials?: string;
   vitals?: string;
+  o2Delivery?: string;
   /** e.g. "Hypotension (SBP 72 mmHg)". Shown with a CRITICAL tag. */
   critical?: string[];
+  results?: string;
   given?: string[];
+  pending?: string;
   plan?: string;
+  checks?: string;
 }
 
 export interface HandoverShareOptions {
@@ -46,17 +51,32 @@ export function formatHandoverWhatsApp(rows: HandoverShareRow[], opts: HandoverS
 
   rows.forEach((r) => {
     out.push("");
+    const cleanBed = r.bed && !/^(?:unassigned|bed not set|n\/?a)$/i.test(String(r.bed).trim())
+      ? `*Bed ${String(r.bed).replace(/^bed\s*/i, "")}*`
+      : "*Bed not set*";
+    const cleanName = opts.hideNames || /^(?:bed\s*#?\s*\d+[a-z]?|not documented|unidentified patient|bed not documented|anonymous|patient|bed patient|unknown|n\/a)$/i.test(String(r.name || "").trim())
+      ? ""
+      : clip(r.name, 60);
     const title = [
-      `*${r.bed ? `Bed ${String(r.bed).replace(/^bed\s*/i, "")}` : "Bed not set"}*`,
+      cleanBed,
       clip(r.ageSex, 20),
-      opts.hideNames ? "" : clip(r.name, 60),
+      cleanName,
     ].filter(Boolean).join(" · ");
     out.push(title);
     if (r.critical && r.critical.length) out.push(`*CRITICAL:* ${r.critical.map((c) => clip(c, 60)).join("; ")}`);
     if (r.headline) out.push(clip(r.headline, 160));
-    if (r.vitals) out.push(`Vitals: ${clip(r.vitals, 100)}`);
-    if (r.given && r.given.length) out.push(`Given: ${clip(r.given.join(", "), 160)}`);
-    if (r.plan) out.push(`Plan: ${clip(r.plan, 200)}`);
+    if (r.differentials) out.push(`Diff: ${clip(r.differentials, 120)}`);
+    if (r.vitals) {
+      const hasO2 = r.o2Delivery && r.vitals.toLowerCase().includes(r.o2Delivery.toLowerCase());
+      out.push(`Vitals: ${clip(r.vitals, 100)}${r.o2Delivery && !hasO2 ? ` (${clip(r.o2Delivery, 40)})` : ""}`);
+    } else if (r.o2Delivery) {
+      out.push(`O2: ${clip(r.o2Delivery, 60)}`);
+    }
+    if (r.results) out.push(`Results: ${clip(r.results, 160)}`);
+    if (r.given && r.given.length) out.push(`Given/Done: ${clip(r.given.join("; "), 160)}`);
+    if (r.pending) out.push(`To do: ${clip(r.pending, 180)}`);
+    else if (r.plan) out.push(`Plan: ${clip(r.plan, 200)}`);
+    if (r.checks) out.push(`Verify: ${clip(r.checks, 140)}`);
   });
 
   out.push("");

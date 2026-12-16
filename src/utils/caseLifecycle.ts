@@ -141,60 +141,95 @@ export function isCaseHandoverEligible(c: ClinicalCase, now = new Date()): boole
 }
 
 /**
- * Why a case is NOT on the handover list (14 Dec 2026). null = it is on the list (or was archived on purpose).
- * mayStillBeHere = the patient could still be physically in the ER (admission or referral decided but not yet
- * moved, an odd status, an empty draft), so the doctor can add them back with one tap instead of losing them.
+ * Confirmed physical departure from the ER (distinct from a disposition decision while the patient is still
+ * physically waiting in the department). Checked FIRST so neither a manual "Include" nor boarding keeps a
+ * physically departed patient on the active handover list.
+ */
+export function hasConfirmedPhysicalDeparture(c: ClinicalCase): boolean {
+  if (!c) return true;
+  if (isCaseArchived(c)) return true;
+  const anyCase = c as any;
+  const hasTimestamp = (v: unknown) => typeof v === "string" && v.trim().length > 0;
+  if (
+    anyCase.hasLeftEr === true ||
+    hasTimestamp(anyCase.leftErAt) ||
+    hasTimestamp(anyCase.departedAt) ||
+    hasTimestamp(anyCase.physicalDepartureAt) ||
+    hasTimestamp(anyCase.dischargedAt) ||
+    c.dispositionDetails?.leftEr === true ||
+    c.dispositionDetails?.physicallyDeparted === true ||
+    hasTimestamp(c.dispositionDetails?.departedAt)
+  ) {
+    return true;
+  }
+  const status = String(c.status || "").trim().toLowerCase();
+  return [
+    "discharged",
+    "transferred",
+    "completed",
+    "archived",
+    "deceased",
+    "death",
+    "lama",
+    "absconded",
+    "departed",
+  ].includes(status);
+}
+
+/**
+ * Explicit end-of-stay: archived, terminal status, or confirmed physical departure.
+ * A disposition decision alone (e.g. Discharge/LAMA/Admit/Refer while status is still Active and no departure
+ * timestamp/flag is recorded) does NOT remove the patient from Handover.
+ */
+export function hasLeftTheEr(c: ClinicalCase): boolean {
+  return hasConfirmedPhysicalDeparture(c);
+}
+
+/**
+ * Why a case is NOT on the handover list. null = it is on the list (or was archived on purpose).
+ * mayStillBeHere = the patient has not been confirmed as physically departed, so the doctor can add them back
+ * with one tap instead of losing them.
  */
 export function handoverLeftOutReason(c: ClinicalCase, now = new Date()): { label: string; mayStillBeHere: boolean } | null {
   if (!c || !c.id) return null;
+  if (c.archivedAt || (c as any).isArchived || (c.status as string) === "Archived") return null; // archived on purpose
   if (isCaseHandoverEligible(c, now)) return null;
-  if (isBoardingForHandover(c)) return null; // included by default
-  if (c.archivedAt || (c as any).isArchived) return null; // archived on purpose
+  if (isBoardingForHandover(c)) return null; // included by default while still physically in the ER
   const status = String(c.status || "");
   if (status === "Discharged") return { label: "Marked discharged", mayStillBeHere: false };
-  if (status === "Transferred" || status === "Completed" || status === "Archived") return { label: `Status: ${status}`, mayStillBeHere: false };
+  if (["Transferred", "Completed", "Archived", "Deceased", "Death", "LAMA", "Absconded", "Departed"].includes(status)) {
+    return { label: `Status: ${status}`, mayStillBeHere: false };
+  }
   const disp = c.dispositionDetails?.dispositionType;
+  if (hasConfirmedPhysicalDeparture(c)) {
+    return { label: disp ? `${disp} — departed ER` : "Physical departure recorded", mayStillBeHere: false };
+  }
   if (disp === "Admit") return { label: "Admission decided (still in the ER?)", mayStillBeHere: true };
   if (disp === "Refer") return { label: "Referral decided (still in the ER?)", mayStillBeHere: true };
-  if (disp === "Discharge") return { label: "Discharge recorded", mayStillBeHere: false };
-  if (disp === "LAMA" || disp === "Absconded") return { label: `${disp} recorded`, mayStillBeHere: false };
-  if (disp === "Death") return { label: "Death recorded", mayStillBeHere: false };
+  if (disp) return { label: `${disp} decided (still in the ER?)`, mayStillBeHere: true };
   if (status !== "Active" && status !== "Triage") return { label: `Status "${status || "not set"}" (not Active)`, mayStillBeHere: true };
   if (isCaseEligibleFor24hArchive(c, now)) return { label: "Empty record older than 24 hours", mayStillBeHere: true };
   return { label: "Not on the active list", mayStillBeHere: true };
 }
 
-/** Touched (created or edited) within the last `hours` — keeps the "left out" list short and relevant. */
 /**
- * Admission/referral DECIDED but the patient has not left the ER yet (status is still Active/Triage, not archived).
- * Handover-local rule (the shared lifecycle engine is untouched): such a patient stays on the handover by default,
- * with a "left the ER? remove" button, until their status changes. Discharge / LAMA / absconded / death are NOT boarding.
+ * Any disposition DECIDED (Admit, Refer, Discharge, LAMA, Absconded, Death, ER Observation) while the patient is
+ * still Active/Triage and NOT confirmed as physically departed. Handover-local rule (Dashboard's shared
+ * `isCaseOperationallyActive` is untouched): such a patient stays on the handover by default until confirmed
+ * physical departure or terminal status change.
  */
 export function isBoardingForHandover(c: ClinicalCase): boolean {
-  if (!c || !c.id || c.archivedAt || (c as any).isArchived) return false;
+  if (!c || !c.id || hasConfirmedPhysicalDeparture(c)) return false;
   const disp = c.dispositionDetails?.dispositionType;
-  if (disp !== "Admit" && disp !== "Refer") return false;
+  if (!disp) return false;
   const status = String(c.status || "");
   return status === "Active" || status === "Triage";
 }
 
 /**
- * Explicit end-of-stay: archived, a terminal status or a terminal disposition. Checked FIRST, so neither a manual
- * "Include" nor boarding can bring such a patient back.
- */
-export function hasLeftTheEr(c: ClinicalCase): boolean {
-  if (!c) return true;
-  if (c.archivedAt || (c as any).isArchived) return true;
-  const status = String(c.status || "").trim().toLowerCase();
-  if (["discharged", "transferred", "completed", "archived", "deceased", "death", "lama", "absconded", "departed"].includes(status)) return true;
-  const disp = String(c.dispositionDetails?.dispositionType || "").trim().toLowerCase();
-  return ["discharge", "lama", "absconded", "death"].includes(disp);
-}
-
-/**
- * Final handover list rule. Order matters: (1) a patient who has left the ER is never listed, forced or not;
- * (2) the doctor's own removal; (3) normally eligible / boarding (admission or referral decided, still Active);
- * (4) manual inclusion only when there is a known reason the patient may still be here.
+ * Final handover list rule. Order matters: (1) a patient with confirmed physical departure is never listed, forced
+ * or not; (2) the doctor's own removal; (3) normally eligible / awaiting departure while still Active/Triage;
+ * (4) manual inclusion only when the patient is not confirmed departed.
  */
 export function isOnHandoverList(c: ClinicalCase, forcedIds: string[], removedIds: string[], now = new Date()): boolean {
   if (!c || !c.id) return false;

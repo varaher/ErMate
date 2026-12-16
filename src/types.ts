@@ -386,6 +386,9 @@ export interface DispositionDetails {
   residentName: string;
   consultantName: string;
   observationNotes: string;
+  leftEr?: boolean;
+  physicallyDeparted?: boolean;
+  departedAt?: string;
   dischargeVitals?: {
     hr?: string;
     bp?: string;
@@ -567,7 +570,7 @@ export interface ClinicalCase {
   // Advanced features from UI screenshots
   medications?: Array<string | { drugName: string; dose?: string; route?: string; frequency?: string }>;
   investigationsOrdered?: Array<{ name: string; category?: string; orderedAt?: string; status?: string }>;
-  investigationResults?: Array<{ name: string; value: string; unit?: string; referenceRange?: string; isAbnormal?: boolean; flag?: "HIGH" | "LOW" | "ABNORMAL" | "NORMAL" }>;
+  investigationResults?: Array<{ name: string; value: string; unit?: string; referenceRange?: string; isAbnormal?: boolean; flag?: "HIGH" | "LOW" | "ABNORMAL" | "NORMAL"; timestamp?: string; status?: string }>;
   investigationLabsOrdered?: string;
   investigationImaging?: string;
   investigationResultsSummary?: string;
@@ -642,6 +645,13 @@ export interface ClinicalCase {
   lastEditedAt?: string;
   discussionMessages?: any[];
   clinicalSummary?: any;
+
+  // Physical ER departure metadata (distinct from disposition decision)
+  leftErAt?: string;
+  departedAt?: string;
+  physicalDepartureAt?: string;
+  dischargedAt?: string;
+  hasLeftEr?: boolean;
 
   // 24-hour soft-archive metadata (never hard-delete)
   archivedAt?: string;

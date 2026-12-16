@@ -72,7 +72,7 @@ export function hasDocumentedResult(line: string): boolean {
     .replace(/\s+/g, " ").trim();
   // A number counts only as a measured value: "GRBS 105", "Hb: 9.8", "pH 7.31", "Trop I 0.04" — not "2 days".
   if (/\b[A-Za-z][A-Za-z0-9 /().-]{0,30}?\s*[:=\-]?\s*[<>]?\d+(?:\.\d+)?\s*(?:mg\/dl|g\/dl|mmol\/l|meq\/l|%|ng\/ml|u\/l|iu\/l|mm\s?hg|\/cumm|lakhs?|k\/ul|sec|s)?\b/i.test(valuePart) && /\d/.test(valuePart)) return true;
-  if (/\b(?:normal|abnormal|positive|negative|elevated|raised|low|high|clear|detected|reactive|non-reactive|no\s+(?:acute|bleed|fracture|pneumothorax|effusion)|shows?|showed|reported|impression|suspected|adequate|congested|collapsing|dilated|reduced|preserved|good|poor|absent|present|rwma|consolidation|cardiomegaly)\b/i.test(line)) return true;
+  if (/\b(?:normal|abnormal|positive|negative|elevated|raised|low|high|clear|detected|reactive|non-reactive|no\s+(?:acute|bleed|fracture|pneumothorax|effusion|pe|dvt|free\s+fluid|consolidation|cardiomegaly|ischemia|mass|infarct|hemorrhage|haemorrhage|abnormality|evidence\s+of|obstruction|perforation|collection)|shows?|showed|reported|impression|suspected|adequate|congested|collapsing|dilated|reduced|preserved|good|poor|absent|present|rwma|consolidation|cardiomegaly)\b/i.test(line)) return true;
   // "Bedside Echo: Adequate LV function, IVC congested" — a named test followed by findings after a colon.
   const m = /^[A-Za-z][A-Za-z0-9 /&().-]{1,40}:\s*(.+)$/.exec(valuePart);
   return !!(m && m[1].trim().length >= 3 && !/^(?:at|@|by|on)?\s*$/i.test(m[1].trim()) && !/^(?:pending|awaited|sent|ordered|to\s+do|planned?|advised|scheduled|due|slot)\b/i.test(m[1].trim()));
@@ -116,7 +116,12 @@ export function vitalsOnly(text: string | null | undefined): string {
   // (e.g. "heart rate 1017") is not read — it is left for the clinician to check.
   pick("BP", /\b(?:B\.?P\.?|blood\s+pressure)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*(?:\/|,|by|over)\s*(\d{2,3})\b/i, (m) => `BP ${m[1]}/${m[2]}`);
   pick("HR", /\b(?:HR|PR|pulse(?:\s*rate)?|heart\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\b(?!\d)/i);
-  pick("SpO2", /\b(?:Sp\s?O2|saturation|sats?)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\b\s*%?/i, (m) => `SpO2 ${m[1]}%`);
+  pick("SpO2", /\b(?:Sp\s?O2|saturation|sats?)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*%?(?:\s*(?:\(\s*|\b(?:on|via|with)\s+)?(room\s+air|\bRA\b|\d+(?:\.\d+)?\s*(?:L(?:\/min)?|lpm)\s*(?:O2|oxygen)?(?:\s*(?:via|on)\s+(?:nasal\s+prongs|nasal\s+cannula|face\s*mask|mask|NRBM|non-rebreather|Venturi|HFNC))?|NRBM(?:\s+\d+\s*L)?|HFNC|NIV|BiPAP|CPAP)\)?)?/i, (m) => {
+    const o2raw = (m[2] || "").replace(/\s+/g, " ").trim();
+    if (!o2raw) return `SpO2 ${m[1]}%`;
+    const o2Fmt = /^(?:room\s+air|RA)$/i.test(o2raw) ? "room air" : o2raw;
+    return `SpO2 ${m[1]}% (${o2Fmt})`;
+  });
   pick("RR", /\b(?:RR|resp(?:iratory)?\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{1,2})\b/i);
   pick("Temp", /\b(?:temp(?:erature)?|T)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3}(?:\.\d)?)\s*(°?\s*[FC]\b|degrees?\s*(?:F|C|fahrenheit|celsius|centigrade)\b)?/i,
     (m) => `Temp ${m[1]}${m[2] ? (/c/i.test(m[2].replace(/degrees?/i, "")) ? "°C" : "°F") : ""}`);

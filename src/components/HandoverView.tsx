@@ -4,7 +4,7 @@ import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlem
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
 import type { RefinementSuggestion } from "../utils/handoverAssessment";
-import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone } from "../utils/handoverModel";
+import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone, classifyMedications, formatStructuredInvestigationResult, extractOxygenDeliveryFromCase, extractLatestVitalsFromCase, formatHandoverPlainText } from "../utils/handoverModel";
 import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
@@ -94,11 +94,18 @@ interface HandoverTableRow {
   checks?: string;
   // Card V3 (two-column layout). Optional: older saved rows fall back to `assessment` / `history`.
   diagnosis?: string;
+  differentials?: string;
   allergies?: string;
+  o2Delivery?: string;
+  vitalsTrend?: string;
   abcde?: string;
+  secondaryAssessment?: string;
+  devices?: string;
   results?: string;
   investigationsSent?: string;
+  progressNotes?: string;
   disposition?: string;
+  sourceType?: "registry" | "quickpaste";
 }
 
 const V3_INPUT = "bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-800 p-1.5 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[32px]";
@@ -457,6 +464,7 @@ const handoverRowCells = (r: HandoverTableRow): string[] => [
   r.complaints || "", r.history || "", r.assessment || "", r.planDone || "", r.planToBeDone || "",
   r.bystander || "",
 ];
+const paginateLegacyTableRows = (rows: HandoverTableRow[]) => paginateRows(rows, handoverRowCells);
 export default function HandoverView(props: HandoverViewProps) {
   const { isPro } = useAccess();
   const recent = hasRecentHandover((props.handovers || []).map((h) => h?.timestamp));
@@ -1126,6 +1134,7 @@ function HandoverViewInner({
     time: "07:15 AM",
   });
   const [isViewingSheet, setIsViewingSheet] = useState(false);
+  const [activeSheetSource, setActiveSheetSource] = useState<"registry" | "quickpaste">("registry");
   const [includeRawNotesInExport, setIncludeRawNotesInExport] = useState(false);
   const [hospitalName, setHospitalName] = useState(() => {
     return profile?.hospital || "EMERGENCY DEPARTMENT";
@@ -1258,93 +1267,20 @@ function extractPatientNameAndTimestamp(rawText: string): {
 }
 
 function extractLatestVitalsWithTime(
-  vitalsObj?: { bp?: string; hr?: string; spo2?: string; rr?: string; temp?: string; gcs?: string; grbs?: string },
+  vitalsObj?: { bp?: string; hr?: string; spo2?: string; rr?: string; temp?: string; gcs?: string; grbs?: string; timestamp?: string },
   notesList?: Array<{ timestamp?: string; content?: string }>,
-  rawText?: string
+  rawText?: string,
+  vitalsHistory?: any[],
+  o2Delivery?: string
 ): string {
-  // If rawText already starts with `@ Time` or formatted vitals with time
-  if (rawText && /^@\s*[0-2]?\d:[0-5]\d/i.test(rawText.trim())) {
-    const t = rawText.trim();
-    const at = t.match(/^@\s*[0-2]?\d:[0-5]\d(?:\s*[AP]M)?/i)![0];
-    const v = vitalsOnly(t);
-    return v ? `${at} · ${v}` : t;
-  }
-
-  // 1. Search notesList reverse-chronologically for a note containing vitals
-  if (notesList && notesList.length > 0) {
-    const reversed = [...notesList].reverse();
-    for (const note of reversed) {
-      const content = note.content || "";
-      if (/(?:bp|hr|pulse|spo2|grbs|gcs|temp|vitals)\b/i.test(content)) {
-        let timeStr = note.timestamp || "";
-        const timeMatch = content.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i) || (timeStr ? timeStr.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i) : null);
-        const extractedTime = timeMatch ? timeMatch[1] : (timeStr.trim() || "");
-
-        // Only recognised vital signs — never trailing exam text such as "L/E face …" (4 Dec 2026).
-        const snippet = vitalsOnly(content);
-        if (snippet) return extractedTime ? `@ ${extractedTime} · ${snippet}` : snippet;
-      }
-    }
-  }
-
-  // 2. Search rawText reverse-chronologically for vitals line + timestamp
-  if (rawText && rawText.trim().length > 0) {
-    const lines = rawText.split(/\r?\n+/);
-    const reversedLines = [...lines].reverse();
-
-    for (let i = 0; i < reversedLines.length; i++) {
-      const line = reversedLines[i].trim();
-      if (!line) continue;
-
-      if (/(?:bp|hr|pulse|spo2|grbs|gcs|temp|vitals)\b/i.test(line)) {
-        if (/^@\s*[0-2]?\d:[0-5]\d/i.test(line)) {
-          return line;
-        }
-
-        // Look for timestamp on this line or preceding lines in original text
-        let timeMatch = line.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i) || line.match(/\b(\d{1,2}[\/-]\d{1,2}(?:[\/-]\d{2,4})?\s+[0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i);
-        if (!timeMatch) {
-          for (let j = i + 1; j < Math.min(i + 4, reversedLines.length); j++) {
-            const prevLine = reversedLines[j];
-            const prevTimeMatch = prevLine.match(/\b([0-2]?\d:[0-5]\d(?:\s*[ap]m)?)\b/i);
-            if (prevTimeMatch) {
-              timeMatch = prevTimeMatch;
-              break;
-            }
-          }
-        }
-
-        const extractedTime = timeMatch ? timeMatch[1] : "";
-
-        let vitalsPart = line;
-        const vitalsIdx = line.search(/(?:BP|HR|Pulse|SpO2|GRBS|GCS|Temp|RR|MAP|Vitals)\b/i);
-        if (vitalsIdx !== -1) {
-          vitalsPart = line.substring(vitalsIdx).trim();
-        }
-
-        const onlyVitals = vitalsOnly(vitalsPart);
-        if (onlyVitals) return extractedTime ? `@ ${extractedTime} · ${onlyVitals}` : onlyVitals;
-      }
-    }
-  }
-
-  // 3. Fallback to structured vitalsObj
-  if (vitalsObj && (vitalsObj.bp || vitalsObj.hr || vitalsObj.spo2 || vitalsObj.grbs || vitalsObj.gcs || vitalsObj.temp)) {
-    const parts: string[] = [];
-    if (vitalsObj.bp) parts.push(`BP ${vitalsObj.bp}`);
-    if (vitalsObj.hr) parts.push(`HR ${vitalsObj.hr}`);
-    if (vitalsObj.spo2) parts.push(`SpO2 ${vitalsObj.spo2}%`);
-    if (vitalsObj.grbs) parts.push(`GRBS ${vitalsObj.grbs}${Number(vitalsObj.grbs) > 300 ? '⚠' : ''}`);
-    if (vitalsObj.gcs) parts.push(`GCS ${vitalsObj.gcs}`);
-    if (vitalsObj.temp) parts.push(`Temp ${vitalsObj.temp}`);
-    if (vitalsObj.rr) parts.push(`RR ${vitalsObj.rr}`);
-
-    const formattedVitals = parts.join(" · ");
-    const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    return `@ ${nowTime} · ${formattedVitals}`;
-  }
-
- return "Not documented";
+  // Never fabricate wall-clock time; read documented vitalsHistory, rr, and oxygen delivery
+  return extractLatestVitalsFromCase({
+    vitals: vitalsObj,
+    vitalsHistory,
+    notes: notesList,
+    rawText,
+    o2Delivery,
+  }).latestText;
 }
 
   function checkLineForAbnormalities(line: string): boolean {
@@ -1405,63 +1341,13 @@ function extractLatestVitalsWithTime(
     return 9999;
   }
 
-  function classifyTreatments(
-    treatments: TreatmentItem[] | undefined,
-    notesList?: Array<{ content?: string }>
-  ): {
-    confirmedGiven: string[];
-    unconfirmed: string[];
-  } {
-    const confirmedGiven: string[] = [];
-    const unconfirmed: string[] = [];
-
-    if (!treatments || treatments.length === 0) {
-      return { confirmedGiven, unconfirmed };
-    }
-
-    const allNotesText = (notesList?.map(n => n.content).join(" ") || "").toLowerCase();
-
-    treatments.forEach(t => {
-      const medDesc = `${t.drugName} ${t.dose}${t.route ? ` (${t.route})` : ''}`.trim();
-      if (!medDesc) return;
-
-      const rawStatus = (t as any).status ? String((t as any).status).trim().toLowerCase() : "";
-      const rawTimeGiven = t.timeGiven ? String(t.timeGiven).trim() : "";
-      const rawInstruction = t.instruction ? String(t.instruction).trim().toLowerCase() : "";
-      
-      const isClockTime = /\b(?:[0-1]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?\b/i.test(rawTimeGiven);
-      const isExplicitlyGivenStatus = rawStatus === "given" || rawStatus === "administered" || rawStatus === "completed";
-      const isExplicitlyPendingStatus = rawStatus === "ordered" || rawStatus === "pending" || rawStatus === "due" || rawStatus === "to be given" || rawStatus === "stat" || /to\s*be\s*given|pending|ordered|hold|withheld|avoid|cancelled/i.test(rawInstruction);
-      const isExplicitlyWithheldOrOmitted = rawStatus === "held" || rawStatus === "withheld" || rawStatus === "not given" || rawStatus === "omitted" || rawStatus === "cancelled" || /not\s*given|withheld|hold/i.test(rawInstruction);
-
-      const drugEscaped = t.drugName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').toLowerCase();
-      const drugMentionedInNotes = new RegExp(`(?:inj|iv|tab|syp|infusion|nebulization)?\\s*${drugEscaped}`, 'i').test(allNotesText);
-      const hasNegativeNote = new RegExp(`(?:not\\s+given|withheld|hold|avoid|to\\s+be\\s+given|if\\s+needed|stat\\s+order)\\s*.*?${drugEscaped}|${drugEscaped}.*?(?:not\\s+given|withheld|hold|avoid|to\\s+be\\s+given|if\\s+needed)`, 'i').test(allNotesText);
-      const drugAdminEvidence = drugMentionedInNotes && !hasNegativeNote && new RegExp(`(?:inj|iv|tab|syp|infusion|nebulization)?\\s*${drugEscaped}\\s*(?:was|is)?\\s*(?:given|administered|pushed|infused|started|taken)`, 'i').test(allNotesText);
-
-      const hasConfirmedAdministration = !isExplicitlyPendingStatus && !isExplicitlyWithheldOrOmitted && (
-        Boolean(t.ipsgVerified) ||
-        isExplicitlyGivenStatus ||
-        (isClockTime && !/not\s*given/i.test(rawTimeGiven)) ||
-        drugAdminEvidence
-      );
-
-      if (hasConfirmedAdministration) {
-        const timeSuffix = isClockTime && !/not\s*given/i.test(rawTimeGiven) ? ` at ${rawTimeGiven}` : "";
-        confirmedGiven.push(`${medDesc}${timeSuffix}`);
-      } else {
-        unconfirmed.push(medDesc);
-      }
-    });
-
-    return { confirmedGiven, unconfirmed };
-  }
-
   function extractChronologicalInvestigationsAndAlerts(
     rawText: string,
     assessmentStr?: string,
     investigationsArray?: InvestigationItem[],
-    blocks?: { diagnosis: string; assessmentSource?: string }
+    blocks?: { diagnosis: string; assessmentSource?: string },
+    structuredResults?: ClinicalCase["investigationResults"],
+    structuredOrders?: ClinicalCase["investigationsOrdered"]
   ): {
     formattedAssessment: string;
     alertsList: string[];
@@ -1474,10 +1360,17 @@ function extractLatestVitalsWithTime(
     const completedLabNames: string[] = [];
     const pendingLabsList: string[] = [];
 
-    // 1. Process investigationsArray
+    // 1. Process investigationsArray (preserve values, units, timestamps, documented statuses)
     if (investigationsArray && investigationsArray.length > 0) {
       investigationsArray.forEach(inv => {
-        const invLine = investigationLine({ testName: inv.testName, result: inv.result, status: (inv as any).status });
+        const invLine = investigationLine({
+          testName: inv.testName,
+          result: inv.result,
+          status: (inv as any).status,
+          orderTime: inv.orderTime,
+          resultTime: inv.resultTime,
+          isAbnormal: inv.isAbnormal,
+        });
         if (!invLine) return;
         const hasResult = invLine.kind === "result";
         const isAbn = !!inv.isAbnormal || (hasResult && checkLineForAbnormalities(`${inv.testName} ${inv.result || ''}`));
@@ -1492,7 +1385,7 @@ function extractLatestVitalsWithTime(
         if (isAbn && hasResult) {
           alertsList.push(`${inv.testName}: ${inv.result}`);
         }
-        
+
         const ts = parseTimestampFromText(`${inv.resultTime || inv.orderTime || ''} ${inv.result || ''}`);
         investigationLines.push({
           timeStr: inv.resultTime || inv.orderTime || undefined,
@@ -1503,10 +1396,49 @@ function extractLatestVitalsWithTime(
       });
     }
 
+    // 1b. Process structured c.investigationResults (preserving value, unit, referenceRange, flag, abnormal)
+    if (structuredResults && structuredResults.length > 0) {
+      structuredResults.forEach((sr) => {
+        const formatted = formatStructuredInvestigationResult(sr);
+        if (formatted) {
+          completedLabNames.push(formatted);
+          const isAbn = !!sr.isAbnormal || (!!sr.flag && sr.flag.toUpperCase() !== "NORMAL");
+          if (isAbn) alertsList.push(formatted);
+          const ts = parseTimestampFromText(`${sr.timestamp || ''} ${formatted}`);
+          investigationLines.push({
+            timeStr: sr.timestamp || undefined,
+            text: `${formatted}${isAbn && !formatted.includes('⚠') ? ' ⚠' : ''}`,
+            isAlert: isAbn,
+            timestamp: ts
+          });
+        } else if (sr?.name) {
+          const line = investigationLine({ name: sr.name, status: (sr as any).status, resultTime: sr.timestamp });
+          if (line) {
+            investigationLines.push({ timeStr: sr.timestamp || undefined, text: line.text, isAlert: false, timestamp: parseTimestampFromText(sr.timestamp || '') });
+          }
+        }
+      });
+    }
+
+    // 1c. Process structured c.investigationsOrdered with explicit status & orderedAt
+    if (structuredOrders && structuredOrders.length > 0) {
+      structuredOrders.forEach((ord) => {
+        const line = investigationLine({ name: ord.name, status: ord.status, orderTime: ord.orderedAt });
+        if (!line) return;
+        const st = readInvStatus(ord.status);
+        if (st === "ordered" || st === "sent" || st === "collected" || st === "pending") {
+          if (ord.name) pendingLabsList.push(ord.name);
+        }
+        investigationLines.push({
+          timeStr: ord.orderedAt || undefined,
+          text: line.text,
+          isAlert: false,
+          timestamp: parseTimestampFromText(ord.orderedAt || '')
+        });
+      });
+    }
+
     // 2. Process combined rawText / assessmentStr
-    // New format (blocks given): the diagnosis is never scanned as an investigation, "•" bullets squashed into one line are
-    // split apart, empty labels are dropped and anything that repeats the diagnosis is skipped. The ASSESSMENT source is routed:
-    // lab/imaging lines go to the findings, the rest stays as the assessment note.
     const noteLines: string[] = [];
     // HOV-04: defined BEFORE use (it was referenced before initialisation and threw a ReferenceError).
     const labKeywordsRegexForBlocks = /\b(?:cbc|wbc|hgb|hb|platelet|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|abg|vbg|lactate|grbs|sugar|d-dimer|ddimer|inr|urine|ecg|ekg|cxr|x-ray|xray|ct|mri|usg|echo|fast|ph|pco2|po2|hco3|potassium|sodium)\b/i;
@@ -1542,7 +1474,9 @@ function extractLatestVitalsWithTime(
       // Exclude nursing/logistics status messages from diagnostic lab results
       const isNursingLogistics = /shifted\s+for|slot\s+called|half\s+an\s+hour\s+delay|delay|informed|foley|cannula|iv\s+line|shifted\s+to|slot\s+again|bystander/i.test(line);
       if (labKeywordsRegex.test(line) && !isNursingLogistics) {
-        if (!investigationLines.some(il => il.text.toLowerCase().includes(line.toLowerCase().substring(0, 18)))) {
+        // Deduplicate ONLY on exact normalized string match so serial measurements are never silently dropped
+        const normLine = line.toLowerCase().replace(/\s+/g, " ").trim();
+        if (!investigationLines.some(il => il.text.toLowerCase().replace(/\s+/g, " ").trim() === normLine)) {
           const isAbn = checkLineForAbnormalities(line);
           let cleanedLine = line;
           if (isAbn && !cleanedLine.includes("⚠") && !cleanedLine.includes("⚠️")) {
@@ -1564,7 +1498,6 @@ function extractLatestVitalsWithTime(
             timestamp: ts
           });
 
-          // Classify whether this line is an actual documented result, a pending instruction, or unconfirmed
           const isPendingInstruction = isPlanInstruction(line) || /\b(?:repeat|repeating|ordered|order|to\s*order|sent|to\s*be\s*sent|pending|awaiting|awaited|advise[d]?|plan\b|sample\s*collected|collect\b|to\s*do|scheduled|requisition|check\b|r\/o|rule\s*out|consider|target|keep|if\b|when\b|expected|suspect|query|\?)\b/i.test(line);
 
           if (isPendingInstruction) {
@@ -1572,17 +1505,8 @@ function extractLatestVitalsWithTime(
             if (testNameMatch && !pendingLabsList.some(p => p.toUpperCase().includes(testNameMatch[0].toUpperCase()))) {
               pendingLabsList.push(line);
             }
-          } else {
-            // Check for explicit documented lab/diagnostic results (not assuming result merely because of digits or isolated word 'normal')
-            const numericWithUnitRegex = /\b(?:cbc|wbc|hgb|hb|platelet|platelets|rft|creatinine|urea|lft|bilirubin|sgot|sgpt|trop|troponin|ckmb|crp|esr|lactate|grbs|sugar|d-dimer|ddimer|inr|pt\/inr|potassium|sodium|calcium|pco2|po2|hco3|ph)\b.*?[:=-]?\s*\d+(?:\.\d+)?\s*(?:mg\/d[lL]|g\/d[lL]|mmol\/[lL]|meq\/[lL]|\/cumm|lakhs?|cells?\/|ng\/m[lL]|pg\/m[lL]|u\/[lL]|iu\/[lL]|%|k\/ul)\b/i;
-            const explicitValAssignmentRegex = /\b(?:creatinine|hb|hgb|wbc|platelets?|urea|bilirubin|sgot|sgpt|lactate|grbs|potassium|sodium|inr|ph|pco2|po2|hco3)\s*[:=-]\s*\d+(?:\.\d+)?\b/i;
-            const qualitativeResultRegex = /\b(?:troponin|trop|crp|ckmb|urine|rapid\s*antigen|covid|d-dimer|efast|fast)\b\s*(?:is|was|reported|shows|showed|result|status)?\s*[:=-]?\s*(?:positive|negative|normal|elevated|detected|non-reactive|reactive)\b/i;
-            const ecgResultRegex = /\b(?:ecg|ekg)\b\s*(?:shows?|showed|reveals?|[:=-])\s*(?:normal\s*sinus\s*rhythm|nsr|st\s*(?:elevation|depression)|t\s*wave\s*inversion|sinus\s*(?:tachycardia|bradycardia)|lbbb|rbbb|afib|atrial\s*fibrillation|ischemia|arrhythmia)/i;
-            const imagingResultRegex = /\b(?:cxr|x-ray|xray|ct|mri|usg|ultrasound|echo)\s*(?:brain|chest|abdomen|pelvis|kub|head)?\b\s*(?:shows?|showed|reveals?|reported|[:=-])\s*(?:normal|clear|no\s*acute|no\s*pneumothorax|cholelithiasis|fracture|infarct|hemorrhage|consolidation|effusion|cardiomegaly|edema)/i;
-
-            const isDocumentedResult = numericWithUnitRegex.test(line) || explicitValAssignmentRegex.test(line) || qualitativeResultRegex.test(line) || ecgResultRegex.test(line) || imagingResultRegex.test(line);
-
-            if (isDocumentedResult && !completedLabNames.some(c => c.toLowerCase() === line.toLowerCase())) {
+          } else if (hasDocumentedResult(line)) {
+            if (!completedLabNames.some(c => c.toLowerCase() === line.toLowerCase())) {
               completedLabNames.push(line);
             }
           }
@@ -1599,10 +1523,9 @@ function extractLatestVitalsWithTime(
       const results: string[] = [];
       const listed: string[] = [];
       investigationLines.forEach(item => {
-        const line = `${item.timeStr ? `[${item.timeStr}] ` : ""}${item.text}`;
+        const line = `${item.timeStr && !item.text.includes(item.timeStr) ? `[${item.timeStr}] ` : ""}${item.text}`;
         (hasDocumentedResult(item.text) ? results : listed).push(line);
       });
-      // 14 Dec 2026 (HOV-04): the same value written twice (structured + dictated) is shown once; a DIFFERENT value (serial VBG) is kept.
       const keptResults = mergeFindingLines(results);
       results.length = 0; keptResults.forEach(x => results.push(x));
       const keptListed = mergeFindingLines(listed);
@@ -1611,7 +1534,7 @@ function extractLatestVitalsWithTime(
       formattedAssessment = formatAssessmentBlocks({ diagnosis: blocks.diagnosis, note: noteLines, results, listed });
     } else if (investigationLines.length > 0) {
       const invSectionText = investigationLines.map(item => {
-        const prefix = item.timeStr ? `[${item.timeStr}] ` : "• ";
+        const prefix = item.timeStr && !item.text.includes(item.timeStr) ? `[${item.timeStr}] ` : "• ";
         return `${prefix}${item.text}`;
       }).join("\n");
 
@@ -1619,8 +1542,6 @@ function extractLatestVitalsWithTime(
       formattedAssessment = assessmentStr ? `${assessmentStr}\n\n${fullInvText}`.trim() : fullInvText;
     }
 
-    // Results (values) are shown once, under investigations. Done lists only the NAMES of investigations that have a
-    // documented result, so a completed ECG / VBG / Echo is visible in Done without repeating the values (15 Dec 2026).
     const doneInvNames: string[] = [];
     completedLabNames.forEach((entry) => {
       const m = entry.replace(/^\s*\[[^\]]*\]\s*/, "").match(/^\W*([A-Za-z][A-Za-z0-9 \/]{1,30}?)\s*(?:[:=\-–(]|\d|shows?\b|showed\b|reported\b)/);
@@ -1634,42 +1555,41 @@ function extractLatestVitalsWithTime(
 
   const getRegistryRows = (): HandoverTableRow[] => {
     const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
-    const rows = selectedCases.map((c, idx) => {
-      const { confirmedGiven, unconfirmed } = classifyTreatments(c.treatments, c.notes);
-      
-      const diagnosisText = c.provisionalPrimaryDiagnosis 
-        ? `PROVISIONAL DIAGNOSIS: ${c.provisionalPrimaryDiagnosis}` 
-        : "PROVISIONAL DIAGNOSIS: Under evaluation";
-      const registryDx = c.provisionalPrimaryDiagnosis ? String(c.provisionalPrimaryDiagnosis).trim() : "Under evaluation";
+    const rows = selectedCases.map((c) => {
+      const meds = classifyMedications(c.treatments as any, c.notes);
 
-      // Extract investigation details, chronological ordering, and alerts
-      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, pendingLabsList, fullInvText: invsFullText } = extractChronologicalInvestigationsAndAlerts(
+      const registryDx = c.provisionalPrimaryDiagnosis ? String(c.provisionalPrimaryDiagnosis).trim() : "";
+      const diagnosisDisplay = registryDx || "Not documented";
+      const diagnosisText = `PROVISIONAL DIAGNOSIS: ${diagnosisDisplay}`;
+
+      // Extract investigation details, chronological ordering, and alerts (including structured results & orders)
+      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, pendingLabsList } = extractChronologicalInvestigationsAndAlerts(
         `${c.notes?.map(n => n.content).join("\n") || ''} ${c.investigationResultsSummary || ''} ${c.investigationImaging || ''}`,
         diagnosisText,
         c.investigations || [],
-        { diagnosis: registryDx }
+        { diagnosis: diagnosisDisplay },
+        c.investigationResults,
+        c.investigationsOrdered
       );
 
       const doneParts: string[] = [];
       if (planDoneLabsText) doneParts.push(planDoneLabsText);
-      if (confirmedGiven.length > 0) doneParts.push(`✓ Treatments given: ${confirmedGiven.join(", ")}`);
-      if (c.vitals && (c.vitals.bp || c.vitals.hr || c.vitals.spo2)) {
-        const vitalsLoggedParts: string[] = [];
-        if (c.vitals.bp) vitalsLoggedParts.push(`BP ${c.vitals.bp}`);
-        if (c.vitals.hr) vitalsLoggedParts.push(`HR ${c.vitals.hr}`);
-        if (c.vitals.spo2) vitalsLoggedParts.push(`SpO2 ${c.vitals.spo2}%`);
-        doneParts.push(`✓ Vitals logged: ${vitalsLoggedParts.join(" | ")}`);
-      }
-      
-      // 14 Dec 2026 (HOV-01/05): structured fields the handover used to ignore.
+      if (meds.given.length > 0) doneParts.push(`✓ Treatments given: ${meds.given.join(", ")}`);
+
       const casePlan = readCasePlan(c);
       casePlan.done.forEach(x => doneParts.push(`✓ ${x}`));
-      // Names from the structured case that the text scan did not already list.
       {
         const listedNames = (planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ")).map(x => x.toLowerCase());
         const extra = casePlan.doneInvestigationNames.filter(n => !listedNames.some(l => l && (l.includes(n.toLowerCase()) || n.toLowerCase().includes(l))));
         if (extra.length > 0 && !planDoneLabsText) doneParts.push(`✓ Investigations with result: ${extra.join(", ")}`);
         else if (extra.length > 0) { const i = doneParts.indexOf(planDoneLabsText); if (i >= 0) doneParts[i] = `${planDoneLabsText}, ${extra.join(", ")}`; }
+      }
+      const heldOrUnconfirmed = [...meds.held, ...meds.cancelled, ...meds.notGiven, ...meds.unknown];
+      if (heldOrUnconfirmed.length > 0) {
+        doneParts.push(`• Not given / held / cancelled / unconfirmed: ${heldOrUnconfirmed.join("; ")}`);
+      }
+      if (meds.contradictory.length > 0) {
+        doneParts.push(`⚠ Conflicting medication documentation — verify before acting: ${meds.contradictory.join("; ")}`);
       }
       const planDoneText = doneParts.length > 0 ? doneParts.join("\n") : "";
 
@@ -1678,29 +1598,38 @@ function extractLatestVitalsWithTime(
         pendingParts.push(`□ Pending Investigations (as documented): ${pendingLabsList.join(", ")}`);
       }
       casePlan.toBeDone.forEach(x => { if (!pendingParts.some(p => p.toLowerCase().includes(x.toLowerCase().slice(0, 24)))) pendingParts.push(`□ ${x}`); });
-      if (unconfirmed.length > 0) pendingParts.push(`□ Ordered — given not documented: ${unconfirmed.join(", ")}`);
+      if (meds.ordered.length > 0) pendingParts.push(`□ Ordered — given not documented: ${meds.ordered.join(", ")}`);
       if (casePlan.listedUnknown.length > 0) pendingParts.push(`• Listed — status not documented: ${casePlan.listedUnknown.join("; ")}`);
       if (c.dispositionDetails?.observationNotes && c.dispositionDetails.observationNotes.trim().length > 0) {
         pendingParts.push(`□ ${c.dispositionDetails.observationNotes.trim()}`);
       }
       const planToBeDoneText = pendingParts.join("\n");
 
-      // Preserve unconfirmed treatments under neutral heading in assessment, never placing under completed or pending actions
       let finalAssessment = formattedAssessment;
-      // (Ordered / not-confirmed-given treatments are listed under To Be Done, not here.)
-      if (casePlan.differentials.length > 0) {
-        const dd = `Differentials: ${casePlan.differentials.join("; ")}`;
+      const differentialsStr = casePlan.differentials.join("; ");
+      if (differentialsStr) {
+        const dd = `Differentials: ${differentialsStr}`;
         finalAssessment = finalAssessment ? `${finalAssessment}\n\n${dd}` : dd;
       }
-      // 15–16 Dec 2026: fields that were stored but never reached the sheet — each under its OWN heading, as documented.
-      // Order: provisional diagnosis / vitals first, then INITIAL ASSESSMENT (condition, A–E by name, secondary survey),
-      // then lines/devices, investigation findings, progress notes, addendum.
+
+      const ia = readInitialAssessment(c);
+      const secText = String((c as any).secondaryAssessment || "").trim();
+      const secondaryCombined = [secText, ...ia.secondary].filter(Boolean).join("\n");
+      const abcdeText = [
+        ia.condition ? `Condition at handover: ${ia.condition}` : "",
+        ...ia.primarySurvey,
+      ].filter(Boolean).join("\n");
+      const devicesText = ia.devices.join("\n");
+      const progressText = [
+        String((c as any).progressNotes || "").trim(),
+        String((c as any).addendumNotes || "").trim() ? `Addendum: ${String((c as any).addendumNotes).trim()}` : "",
+      ].filter(Boolean).join("\n\n");
+
       {
-        const ia = readInitialAssessment(c);
         const initial = [
           ia.condition ? `Condition at handover: ${ia.condition}` : "",
           ...ia.primarySurvey,
-          String((c as any).secondaryAssessment || "").trim() ? `Secondary assessment: ${String((c as any).secondaryAssessment).trim()}` : "",
+          secText ? `Secondary assessment: ${secText}` : "",
           ...ia.secondary.map((x) => `Secondary survey — ${x}`),
         ].filter(Boolean);
         const initialBlock = initial.length ? `INITIAL ASSESSMENT\n${initial.join("\n")}` : "";
@@ -1710,20 +1639,23 @@ function extractLatestVitalsWithTime(
           String((c as any).progressNotes || "").trim() ? `PROGRESS NOTES / REASSESSMENT\n${String((c as any).progressNotes).trim()}` : "",
           String((c as any).addendumNotes || "").trim() ? `ADDENDUM\n${String((c as any).addendumNotes).trim()}` : "",
         ].filter(Boolean);
-        // Insert the initial assessment BEFORE the investigation findings when the text has them; otherwise after.
         const at = finalAssessment.search(/\n?INVESTIGATION FINDINGS/);
         if (initialBlock && at > 0) finalAssessment = `${finalAssessment.slice(0, at).trimEnd()}\n\n${initialBlock}\n\n${finalAssessment.slice(at).trimStart()}`;
         else if (initialBlock) finalAssessment = [finalAssessment, initialBlock].filter(Boolean).join("\n\n");
         if (tailBlocks.length) finalAssessment = [finalAssessment, ...tailBlocks].filter(Boolean).join("\n\n");
       }
 
-      const vitalsText = extractLatestVitalsWithTime(
-        c.vitals,
-        c.notes,
-        `${c.vitals.bp ? `BP ${c.vitals.bp}` : ''} ${c.vitals.hr ? `HR ${c.vitals.hr}` : ''} ${c.vitals.spo2 ? `SpO2 ${c.vitals.spo2}` : ''}\n${c.notes?.map(n => n.content).join("\n") || ''}`
-      );
+      const rawCombinedNotes = c.notes?.map(n => n.content).join("\n") || "";
+      const o2DeliveryVal = extractOxygenDeliveryFromCase(c, rawCombinedNotes);
+      const vitalsInfo = extractLatestVitalsFromCase({
+        vitals: c.vitals,
+        vitalsHistory: (c as any).vitalsHistory,
+        notes: c.notes,
+        rawText: `${c.vitals?.bp ? `BP ${c.vitals.bp}` : ''} ${c.vitals?.hr ? `HR ${c.vitals.hr}` : ''} ${c.vitals?.spo2 ? `SpO2 ${c.vitals.spo2}` : ''} ${c.vitals?.rr ? `RR ${c.vitals.rr}` : ''}\n${rawCombinedNotes}`,
+        o2Delivery: o2DeliveryVal,
+      });
+      const vitalsText = vitalsInfo.latestText;
 
-      // SAMPLE "E" (events leading to presentation) is its own line — never merged into, or replaced by, the HOPI.
       const sampleEvents = String(c.sampleHistory?.events || "").trim();
       const historyText = [c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "", sampleEvents ? `Events (SAMPLE E): ${sampleEvents}` : "", casePlan.allergy ? `Allergy: ${casePlan.allergy}` : ""].filter(Boolean).join("\n");
 
@@ -1734,6 +1666,7 @@ function extractLatestVitalsWithTime(
             if (c.vitals?.bp) vitalsParts.push(`BP ${c.vitals.bp}`);
             if (c.vitals?.hr) vitalsParts.push(`HR ${c.vitals.hr}`);
             if (c.vitals?.spo2) vitalsParts.push(`SpO2 ${c.vitals.spo2}%`);
+            if (c.vitals?.rr) vitalsParts.push(`RR ${c.vitals.rr}`);
             const vitalsLine = vitalsParts.length > 0 ? vitalsParts.join(" · ") : "Vitals not documented";
 
             if (c.admissionTime) {
@@ -1747,16 +1680,17 @@ function extractLatestVitalsWithTime(
             }
             return `Assessment time not documented · Initial assessment\n${vitalsLine}`;
           })();
-      // Extract Bystander Counselling info if recorded
-      // Who was told what — never "Family history" / LMP (4 Dec 2026).
       const registryAllNotes = c.notes?.map(n => n.content).join("\n") || "";
       const bystanderNote = extractBystanderUpdates(c.notes) || extractBystanderUpdate(registryAllNotes) || "";
 
-      // Extract Alert Flags
       const alertList: string[] = [...invAlerts];
       if (c.vitalFlags && c.vitalFlags.length > 0) {
         c.vitalFlags.forEach(f => { if (!alertList.includes(f)) alertList.push(f); });
       }
+      computeCriticalAlerts(c).forEach(ca => {
+        const msg = `${ca.label} (${ca.display})`;
+        if (!alertList.some(a => a.toLowerCase().includes(ca.label.toLowerCase()))) alertList.push(msg);
+      });
 
       const combinedForAlerts = `${c.vitals.bp || ''} ${c.vitals.hr || ''} ${c.vitals.spo2 || ''} ${c.investigationResultsSummary || ''} ${c.investigationImaging || ''}`;
       if (/grbs\s*(?:>|:|=)?\s*(?:3[0-9]\d|[4-9]\d\d)/i.test(combinedForAlerts) && !alertList.some(a => a.toLowerCase().includes("grbs"))) {
@@ -1799,12 +1733,27 @@ function extractLatestVitalsWithTime(
         return "Not documented";
       })();
 
+      const legacyBlocks = splitLegacyAssessment(formattedAssessment);
+      const dispSummary = [
+        (c.dispositionDetails as any)?.dispositionType || "",
+        (c.dispositionAndPlan as any)?.destinationUnit ? `to ${(c.dispositionAndPlan as any).destinationUnit}` : "",
+        (c.dispositionAndPlan as any)?.dispositionStatus || "",
+      ].filter(Boolean).join(" ");
+
+      const registryChecks = [
+        ...meds.contradictory.map(m => `Contradictory medication documentation — verify before acting: ${m}`),
+        ...detectHandoverChecks(`${rawCombinedNotes}\n${secText}\n${progressText}`).map(ch => ch.label),
+      ];
+      const checksCombined = Array.from(new Set(registryChecks.filter(Boolean))).join("\n");
+
       return {
         id: c.id,
-        bed: (c.bedNo && c.bedNo.trim()) ? c.bedNo.trim() : "Unassigned",
-        name: (c.patient.name && c.patient.name.trim()) ? c.patient.name.trim() : "Unidentified patient",
-        ageGender: `${c.patient.age ?? "N/A"}${c.patient.gender === "Male" ? "M" : c.patient.gender === "Female" ? "F" : "U"}`,
-        erNo: `ER# ${c.patient.id || c.displayId || c.id.substring(0, 7)}`,
+        bed: (c.bedNo && c.bedNo.trim()) ? c.bedNo.trim() : "Bed not set",
+        name: (c.patient.name && c.patient.name.trim()) ? c.patient.name.trim() : "Bed not documented",
+        ageGender: c.patient.age !== undefined && c.patient.age !== null && String(c.patient.age).trim() !== ""
+          ? `${c.patient.age}${c.patient.gender === "Male" ? "M" : c.patient.gender === "Female" ? "F" : ""}`
+          : "Age/sex not documented",
+        erNo: (c.patient.uhid || c.patient.id || c.displayId) ? `ER# ${c.patient.uhid || c.patient.id || c.displayId}` : "",
         doctor: doctorText,
         treatingPhysician: doctorText,
         admittingConsultant: consultantText,
@@ -1817,12 +1766,26 @@ function extractLatestVitalsWithTime(
         })(),
         chronologicalNotes: chronoNotes,
         history: historyText,
+        allergies: casePlan.allergy || "",
+        diagnosis: diagnosisDisplay,
+        differentials: differentialsStr,
+        o2Delivery: vitalsInfo.o2Delivery || o2DeliveryVal || "",
+        vitalsTrend: vitalsInfo.trendText || "",
+        abcde: abcdeText,
+        secondaryAssessment: secondaryCombined,
+        devices: devicesText,
+        results: legacyBlocks.results || "",
+        investigationsSent: legacyBlocks.listed || "",
+        progressNotes: progressText,
+        disposition: dispSummary,
         assessment: finalAssessment,
         planDone: planDoneText,
         planToBeDone: planToBeDoneText,
         bystander: bystanderNote,
         vitals: vitalsText,
-        alerts: alertsText
+        alerts: alertsText,
+        checks: checksCombined,
+        sourceType: "registry" as const,
       };
     });
 
@@ -1867,20 +1830,20 @@ function extractLatestVitalsWithTime(
     const selected = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id));
     const isGenericName = (n?: string | null) => !n || /^(bed patient|anonymous|patient|bed \d+|unknown|n\/a)$/i.test(n.trim());
 
-    const rows = selected.map((qp, idx) => {
+    const rows = selected.map((qp) => {
       const card = qp.handoverCardData;
 
       const bedMatch = qp.name.match(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?/i);
       const bedCandidate = qp.bed || card?.patientLabel?.bed || (bedMatch ? bedMatch[0] : "");
-      const bedText = /\d/.test(String(bedCandidate)) ? bedCandidate : "Unassigned"; // "AIR" (room air) is not a bed
+      const bedText = /\d/.test(String(bedCandidate)) ? bedCandidate : "Bed not set"; // "AIR" (room air) is not a bed
       const rawNameText = qp.name.replace(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?\s*\(?/i, "").replace(/\)?$/, "").trim();
 
-      // Identity policy: bed number only — a name is never taken from pasted text (4 Dec 2026).
       void isGenericName; void rawNameText;
       const bedDigits = String(bedText || "").match(/\d{1,3}\s?[ABab]?/);
       const nameText = bedDigits ? `Bed ${bedDigits[0].replace(/\s+/g, "").toUpperCase()}` : "Bed not documented";
 
-      const ageSexText = (card?.patientLabel?.ageSex && !/unknown/i.test(card.patientLabel.ageSex)) ? card.patientLabel.ageSex : (qp.ageGender || "N/A");
+      const ageSexRaw = (card?.patientLabel?.ageSex && !/unknown/i.test(card.patientLabel.ageSex)) ? card.patientLabel.ageSex : (qp.ageGender || "");
+      const ageSexText = /\d/.test(ageSexRaw) ? ageSexRaw : "Age/sex not documented";
 
       const bg = card?.pmh || ((qp.structuredSBAR?.background && !qp.structuredSBAR.background.includes("comorbid clinical elements") && !qp.structuredSBAR.background.includes("not explicitly documented"))
         ? qp.structuredSBAR.background
@@ -1889,27 +1852,23 @@ function extractLatestVitalsWithTime(
       const sit = card?.presentingComplaint || card?.story || qp.presentingComplaint || qp.structuredSBAR?.situation || extractPresentingComplaint(qp);
       // A placeholder such as "Not documented" is not a recorded vital sign.
       const qpVitalsReal = (qp.vitals && !/^\s*(?:not\s+documented|n\/?a|nil|-+)\s*$/i.test(qp.vitals)) ? qp.vitals : "";
-      // 14 Dec 2026 (HOV-06): the assessment is the clinician's assessment — never the diagnosis again, and vitals are not an assessment.
       const ass = (card as any)?.assessment || qp.structuredSBAR?.assessment || "";
-      // The presenting complaint is NOT a diagnosis. Use a diagnosis only when one was
-      // actually extracted (card diagnosis, or an explicit "PROVISIONAL DIAGNOSIS:" in the SBAR situation).
       const sbarDx = (qp.structuredSBAR?.situation || "").match(/^\s*PROVISIONAL\s+DIAGNOSIS:\s*(.+)$/is);
-      // A labelled "Imp:/Diagnosis:" line in the notes is the documented diagnosis when the AI gave none.
+      const facts = buildHandoverFacts(qp.rawNotes || "");
       const cardDiffs: string[] = Array.isArray((card as any)?.differentials) ? (card as any).differentials : [];
+      const diffList = cardDiffs.length ? cardDiffs : facts.differentials;
       let dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || documentedDiagnosisFrom(qp.rawNotes) || "").trim();
-      // A differential is never promoted to the diagnosis: shown labelled, as dictated.
-      if (/^Differential:/i.test(dxText)) dxText = `Not documented · Differentials (as dictated): ${dxText.replace(/^Differential:\s*/i, "")}`;
-      else if (!dxText && cardDiffs.length) dxText = `Not documented · Differentials (as dictated): ${cardDiffs.join(", ")}`;
+      if (/^Differential:/i.test(dxText)) {
+        dxText = "";
+      }
 
       const chronoNotes = qp.rawNotes && qp.rawNotes.trim().length > 0
         ? qp.rawNotes.split(/\n\s*\n+/).map(l => l.trim()).filter(l => l.length > 0).join("\n\n")
         : sit;
 
-      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, fullInvText: invsFullText } = extractChronologicalInvestigationsAndAlerts(
+      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText } = extractChronologicalInvestigationsAndAlerts(
         qp.rawNotes || "",
         `PROVISIONAL DIAGNOSIS: ${dxText || "Not yet documented"}${ass ? `\nASSESSMENT: ${ass}` : ""}`,
-        // When the AI summary failed, lab values written in the note ("VBG pH 7.45, lactate 3.4 …") are listed as
-        // results — explicit name + number pairs only.
         ((card as any)?.extractionStatus === "failed" || (card as any)?.isHeuristicFallback) ? labResultsFrom(qp.rawNotes).map((r, i): InvestigationItem => ({ id: `lab-${i}`, testName: r.testName, result: r.result, orderTime: "", resultTime: "" })) : [],
         { diagnosis: dxText || "Not yet documented", assessmentSource: ass }
       );
@@ -1925,7 +1884,12 @@ function extractLatestVitalsWithTime(
       let bystanderQP = card?.bystander && !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\blmp\b/i.test(card.bystander) ? card.bystander : "";
       if (!bystanderQP) bystanderQP = extractBystanderUpdate(`${qp.rawNotes || ''}\n${qp.structuredSBAR?.recommendation || ''}`) || "";
       const qpNames = planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ").filter(Boolean);
-      const qpDone = buildQuickPasteDone({ osh: Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [], cardDone: card?.done || [], investigationNames: qpNames });
+      const qpDone = buildQuickPasteDone({
+        osh: Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [],
+        cardDone: card?.done || [],
+        investigationNames: qpNames,
+        contextText: qp.rawNotes || "",
+      });
       const doneItems: string[] = qpDone.done;
       const orderedNotGiven: string[] = qpDone.orderedNotGiven;
 
@@ -1945,6 +1909,26 @@ function extractLatestVitalsWithTime(
         ? (card.patientLabel.admittingConsultant.startsWith("Dr.") ? card.patientLabel.admittingConsultant : `Dr. ${card.patientLabel.admittingConsultant}`)
         : "Not documented";
 
+      const o2Deliv = extractOxygenDeliveryFromCase(null, `${qpVitalsReal}\n${qp.rawNotes || ''}`);
+      const vitalsInfo = extractLatestVitalsFromCase({
+        rawText: `${qpVitalsReal}\n${qp.rawNotes || ''}`,
+        o2Delivery: o2Deliv,
+      });
+      const resolvedVitals = withImplausibleVitals(
+        card?.vitalsNow || (vitalsInfo.latestText !== "Not documented" ? vitalsInfo.latestText : ""),
+        qp.rawNotes || ""
+      );
+
+      const legacy = splitLegacyAssessment(formattedAssessment || "");
+      const awaited: string[] = Array.isArray((card as any)?.investigationsAwaited) && (card as any).investigationsAwaited.length
+        ? (card as any).investigationsAwaited : facts.investigationsAwaited;
+      const aiAbcde = (card as any)?.initialPresentation?.abcdeArrival;
+      const baseChecks = Array.isArray((card as any)?.clarifications) && (card as any).clarifications.length
+        ? (card as any).clarifications
+        : detectHandoverChecks(qp.rawNotes || "");
+      const contradictoryChecks = qpDone.contradictory.map(cItem => `Conflicting medication/action documentation — verify before acting: ${cItem}`);
+      const mergedChecks = [checksText(baseChecks), ...contradictoryChecks].filter(Boolean).join("\n");
+
       return {
         id: qp.id,
         bed: bedText,
@@ -1955,41 +1939,46 @@ function extractLatestVitalsWithTime(
         treatingPhysician: treatingDr,
         admittingConsultant: admittingCons,
         stayDuration: card?.patientLabel?.inERSince ? `In ER since: ${card.patientLabel.inERSince}` : "Arrival time not documented",
-        complaints: sit,
+        complaints: sit || "Not documented",
         chronologicalNotes: chronoNotes,
         history: bg,
         assessment: formattedAssessment || ass,
         planDone: doneItems.join("\n"),
         planToBeDone: toBeDoneText,
         bystander: bystanderQP,
-        vitals: withImplausibleVitals(card?.vitalsNow || extractLatestVitalsWithTime(undefined, undefined, `${qp.vitals || ''}\n${qp.rawNotes || ''}`), qp.rawNotes || ""),
+        vitals: resolvedVitals,
+        o2Delivery: vitalsInfo.o2Delivery || o2Deliv || "",
+        vitalsTrend: vitalsInfo.trendText || "",
         alerts: alertsText,
-        // Check before acting: the AI's + ErMate's own rule-based flags (server merged); the notes are re-checked here
-        // so an older saved card also gets them.
-        checks: checksText(Array.isArray((card as any)?.clarifications) && (card as any).clarifications.length
-          ? (card as any).clarifications : detectHandoverChecks(qp.rawNotes || "")),
-        // Card V3 fields — from the AI card when it has them, else read from the notes (deterministic, as dictated).
-        ...(() => {
-          const facts = buildHandoverFacts(qp.rawNotes || "");
-          const legacy = splitLegacyAssessment(formattedAssessment || "");
-          const awaited: string[] = Array.isArray((card as any)?.investigationsAwaited) && (card as any).investigationsAwaited.length
-            ? (card as any).investigationsAwaited : facts.investigationsAwaited;
-          const aiAbcde = (card as any)?.initialPresentation?.abcdeArrival;
-          return {
-            diagnosis: dxText || "Not documented",
-            allergies: allergyFrom(qp.rawNotes) || "",
-            abcde: abcdeFrom(qp.rawNotes) || (typeof aiAbcde === "string" ? aiAbcde : ""),
-            results: legacy.results || facts.results.map((r) => `${r.testName} ${r.result}`).join(" · "),
-            investigationsSent: awaited.join(", ") || legacy.listed,
-            disposition: (card as any)?.disposition || facts.disposition || "",
-            // "Await: …" lines are already shown in the sent-tests section.
-            planToBeDone: toBeDoneText, // the printed table has no "sent" section, so Await lines stay here (HOV-02)
-          };
-        })(),
+        checks: mergedChecks,
+        diagnosis: dxText || "Not documented",
+        differentials: diffList.join("; "),
+        allergies: allergyFrom(qp.rawNotes) || "",
+        abcde: abcdeFrom(qp.rawNotes) || (typeof aiAbcde === "string" ? aiAbcde : ""),
+        secondaryAssessment: String((card as any)?.secondaryAssessment || "").trim(),
+        devices: String((card as any)?.devices || "").trim(),
+        results: legacy.results || facts.results.map((r) => `${r.testName} ${r.result}`).join(" · "),
+        investigationsSent: awaited.join(", ") || legacy.listed,
+        progressNotes: String((card as any)?.story || "").trim(),
+        disposition: (card as any)?.disposition || facts.disposition || "",
+        sourceType: "quickpaste" as const,
       };
     });
 
     return sortRowsByBedNumber(rows);
+  };
+
+  /** Single source of truth for screen, Word, PDF, Booklet, Plain Text & WhatsApp exports: uses clinician-reviewed `editableRows` when active for this source. */
+  const getResolvedHandoverRows = (type: "registry" | "quickpaste"): HandoverTableRow[] => {
+    const freshRows = type === "registry" ? getRegistryRows() : getQuickPasteRows();
+    if (!editableRows.length || (!isViewingSheet && activeSheetSource !== type)) {
+      return freshRows;
+    }
+    const editedById = new Map(editableRows.map((r) => [r.id, r]));
+    const freshIds = new Set(freshRows.map((r) => r.id));
+    const mergedFresh = freshRows.map((r) => editedById.get(r.id) || r);
+    const customAdded = editableRows.filter((r) => !freshIds.has(r.id) && (r.id.startsWith("custom-") || r.sourceType === type));
+    return sortRowsByBedNumber([...mergedFresh, ...customAdded]);
   };
 
   const refineSheetWithErMate = async (items: any[]) => {
@@ -2023,6 +2012,7 @@ function extractLatestVitalsWithTime(
   };
 
   const compileRegistryToSheet = () => {
+    setActiveSheetSource("registry");
     const localRows = getRegistryRows();
     setEditableRows(localRows);
     saveRefinedHandoverSheet(localRows, handoverMeta);
@@ -2034,6 +2024,7 @@ function extractLatestVitalsWithTime(
   };
 
   const compileQuickPasteToSheet = () => {
+    setActiveSheetSource("quickpaste");
     const localRows = getQuickPasteRows();
     setEditableRows(localRows);
     saveRefinedHandoverSheet(localRows, handoverMeta);
@@ -2045,177 +2036,23 @@ function extractLatestVitalsWithTime(
   };
 
   const handleDownloadWordDirect = async (type: "registry" | "quickpaste") => {
-    const selectedIds = type === "registry" ? selectedRegistryIds : selectedQuickPasteIds;
-    const selectedCases = (type === "registry" ? handoverCases : cases).filter(c => selectedIds.includes(c.id));
-    if (selectedCases.length === 1) {
-      const { generateDetailedPatientDocx } = await import("../utils/docxGenerator");
-      const blob = await generateDetailedPatientDocx(selectedCases[0]);
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `Handover_${selectedCases[0].patient.name.replace(/[^a-zA-Z0-9]/g, '_')}.docx`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      return;
-    }
-    
-    const { generateCompactRosterDocx } = await import("../utils/docxGenerator");
-    const compactBlob = await generateCompactRosterDocx(selectedCases);
-    const cUrl = URL.createObjectURL(compactBlob);
-    const cLink = document.createElement("a");
-    cLink.href = cUrl;
-    cLink.download = `Doctors_Handover_Roster_${handoverMeta.date.replace(/\//g, "-")}.docx`;
-    document.body.appendChild(cLink);
-    cLink.click();
-    document.body.removeChild(cLink);
-    return;
-    // Legacy HTML method ignored intentionally for this task
-    const rows = (isViewingSheet && editableRows && editableRows.length > 0) 
-      ? editableRows 
-      : (type === "registry" ? getRegistryRows() : getQuickPasteRows());
-    if (rows.length === 0) return;
-    if (rows.length === 0) return;
-
-    const chunkRows = (rList: HandoverTableRow[], size: number) => {
-      const chunks: HandoverTableRow[][] = [];
-      for (let i = 0; i < rList.length; i += size) {
-        chunks.push(rList.slice(i, i + size));
-      }
-      return chunks;
-    };
-    const pageChunks = paginateRows(rows, handoverRowCells);
-    const totalPages = Math.max(1, pageChunks.length);
-
-    const formatWordCell = (text: string) => {
-        if (!text) return "";
-        return String(text).replace(/\r/g, "").split("\n").map((line) => {
-          const safe = line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-          if (!safe.trim()) return '<p style="margin:0;font-size:4pt;">&nbsp;</p>';
-          const inner = /⚠/.test(safe) ? `<span style="color: #dc2626; font-weight: bold;">${safe}</span>` : safe;
-          return `<p style="margin:0 0 2pt 0;">${inner}</p>`;
-        }).join("");
-    };
-
-
-    let htmlBody = "";
-    
-    pageChunks.forEach((chunk, pageIdx) => {
-      htmlBody += `
-        <div style="page-break-after: always; margin-bottom: 40px; font-family: Arial, sans-serif;">
-          <!-- Header Table -->
-          <table style="width: 100%; border-collapse: collapse; border: none; margin-bottom: 12px;">
-            <tr style="border: none;">
-              <td style="border: none; padding: 0; width: 65%; text-align: left; vertical-align: middle;">
-                <span style="font-family: Arial, sans-serif; font-size: 11.5pt; font-weight: bold; color: #111827;">${hospitalName.toUpperCase()} | EMERGENCY DEPARTMENT</span>
-                <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; SHEET ${pageIdx + 1} OF ${totalPages}</div>
-              </td>
-              <td style="border: none; padding: 0; width: 35%; text-align: right; vertical-align: middle; font-family: monospace; font-size: 8pt; color: #4b5563; line-height: 1.4;">
-                <div><strong>DATE:</strong> ${handoverMeta.date}</div>
-                <div><strong>FROM SHIFT:</strong> ${handoverMeta.from}</div>
-                <div><strong>TO SHIFT:</strong> ${handoverMeta.to}</div>
-                <div><strong>TIME:</strong> ${handoverMeta.time}</div>
-              </td>
-            </tr>
-          </table>
-
-          <!-- Main Table Grid -->
-          <table style="width: 100%; border-collapse: collapse; margin-top: 8px;">
-            <thead>
-              <tr style="background-color: #f3f4f6;">
-                <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 15%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Patient Label</th>
-                <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 15%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Presenting complaints</th>
-                <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 13%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Past medical history</th>
-                <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 20%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Provisional diagnosis / Initial Assessment Note</th>
-                <th colspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 27%; text-align: center; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Management plan</th>
-                <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 10%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Bystander update / given time</th>
-              </tr>
-              <tr style="background-color: #f3f4f6;">
-                <th style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 13%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Done (ECG, VBG, Echo, Investigations)</th>
-                <th style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 14%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">To Be Done / Pending</th>
-              </tr>
-            </thead>
-            <tbody>
-      `;
-      
-      chunk.forEach((row) => {
-        htmlBody += `
-              <tr>
-                <td style="border: 1px solid #000000; padding: 8px; background-color: #fafafa; vertical-align: top;">
-                  <div style="font-weight: bold; font-family: monospace; font-size: 8.5pt; color: #111827;">${row.bed}</div>
-                  ${!isBedOnlyName(row.name) ? `<div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>` : ""}
-                  <div style="font-family: monospace; font-size: 8pt; color: #4b5563; margin-top: 2px;">${row.ageGender}</div>
-                    ${row.vitals && !/not documented/i.test(String(row.vitals)) ? `<div style="font-family: monospace; font-size: 7.5pt; color: #374151; margin-top: 4px;">${String(row.vitals).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "<br/>")}</div>` : ""}
-                </td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.complaints)}</td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.history)}</td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.assessment)}</td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.planDone)}</td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.planToBeDone)}</td>
-                <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.bystander)}</td>
-              </tr>
-        `;
-      });
-      
-      htmlBody += `
-            </tbody>
-          </table>
-          
-          <!-- Footer -->
-          <div style="font-family: Arial, sans-serif; font-size: 7.5pt; color: #6b7280; text-align: center; margin-top: 10px;">
-            CONFIDENTIAL CLINICAL HANDOVER TRANSITION DOCUMENT • Verify all medication doses, pending reports and current patient status at bedside before assuming care.
-          </div>
-        </div>
-      `;
-    });
-
-    const fullHtml = `
-      <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-      <head>
-        <meta charset="utf-8">
-        <title>Doctors Handover Sheet</title>
-        <!--[if gte mso 9]>
-        <xml>
-          <w:WordDocument>
-            <w:View>Print</w:View>
-            <w:Zoom>90</w:Zoom>
-            <w:DoNotOptimizeForBrowser/>
-          </w:WordDocument>
-        </xml>
-        <![endif]-->
-        <style>
-          @page {
-            size: A4 landscape;
-            margin: 10mm 12mm;
-          }
-          @page WordSection1 {
-            size: 841.9pt 595.3pt; /* A4 landscape exact sizes */
-            mso-page-orientation: landscape;
-            margin: 10mm 12mm;
-          }
-          div.WordSection1 { page: WordSection1; }
-          body {
-            font-family: Arial, sans-serif;
-          }
-        </style>
-      </head>
-      <body>
-        <div class="WordSection1">
-          ${htmlBody}
-        </div>
-      </body>
-      </html>
-    `;
-
+    const resolvedRows = sortRowsByBedNumber(getResolvedHandoverRows(type));
+    if (resolvedRows.length === 0) return;
+    const pages = paginateHybrid(resolvedRows);
+    if (pages.length === 0) return;
+    void paginateLegacyTableRows;
+    const fullHtml = buildHandoverWordDocument(pages, hospitalName, handoverMeta);
     const blob = new Blob(['\ufeff' + fullHtml], { type: "application/msword;charset=utf-8" });
     const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `Emergency_Doctors_Handover_${type === "registry" ? "Registry" : "SBAR"}_${handoverMeta.date.replace(/\//g, "-")}.doc`;
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `Emergency_Doctors_Handover_${type === "registry" ? "Registry" : "QuickPaste"}_${handoverMeta.date.replace(/\//g, "-")}.doc`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
+
 
   // Card V3: one header + edit toggle per section, and one editable text cell.
   const v3Head = (row: HandoverTableRow, field: keyof HandoverTableRow, label: string, tone = "text-indigo-800 dark:text-indigo-300") => (
@@ -2676,71 +2513,38 @@ function extractLatestVitalsWithTime(
 
   const handleDownloadHandoverPdf = async (type: "registry" | "quickpaste") => {
     try {
-      let patientList: any[] = [];
-      if (type === "registry") {
-        patientList = handoverCases.filter(c => selectedRegistryIds.includes(c.id)).map(c => {
-          const { confirmedGiven, unconfirmed } = classifyTreatments(c.treatments, c.notes);
-          const treatingPhysician = c.doctorName ? (c.doctorName.startsWith("Dr.") ? c.doctorName : `Dr. ${c.doctorName}`) : "Not documented";
-          const admittingConsultant = c.consultantReview?.reviewedBy || (c as any).admittingConsultant || (c as any).consultant || "Not documented";
-          
-          let pdfAssessment = c.progressNotes || c.sampleHistory?.symptoms || "Not documented";
-          if (unconfirmed.length > 0) {
-            pdfAssessment += `\nTreatment documented — administration unconfirmed: ${unconfirmed.join(", ")}`;
-          }
-
-          const doneParts: string[] = [];
-          if (confirmedGiven.length > 0) {
-            doneParts.push(`✓ Treatments given: ${confirmedGiven.join(", ")}`);
-          }
-          if (c.vitals && (c.vitals.bp || c.vitals.hr || c.vitals.spo2)) {
-            const vitalsLoggedParts: string[] = [];
-            if (c.vitals.bp) vitalsLoggedParts.push(`BP ${c.vitals.bp}`);
-            if (c.vitals.hr) vitalsLoggedParts.push(`HR ${c.vitals.hr}`);
-            if (c.vitals.spo2) vitalsLoggedParts.push(`SpO2 ${c.vitals.spo2}%`);
-            doneParts.push(`✓ Vitals logged: ${vitalsLoggedParts.join(" | ")}`);
-          }
-
-          const pendingObs = c.dispositionDetails?.observationNotes?.trim();
-          const pendingParts: string[] = [];
-          if (pendingObs && pendingObs.length > 0) {
-            pendingParts.push(pendingObs);
-          }
-
-          return {
-            id: c.id,
-            bed: c.bedNo || "Unassigned",
-            name: c.patient.name,
-            ageGender: `${formatAge(c.patient.age, c.patient.ageMonths)} / ${c.patient.gender}`,
-            erNo: c.patient.uhid || c.displayId || c.id.substring(0, 7),
-            doctor: treatingPhysician,
-            treatingPhysician: treatingPhysician,
-            admittingConsultant: admittingConsultant,
-            vitals: `HR ${c.vitals.hr || "N/A"}, BP ${c.vitals.bp || "N/A"}, SpO2 ${c.vitals.spo2 || "N/A"}%`,
-            complaints: c.patient.presentingComplaint,
-            assessment: pdfAssessment,
-            planDone: doneParts.join(" | "),
-            planToBeDone: pendingParts.join(" | "),
-            alerts: c.sampleHistory?.allergies || "None"
-          };
-        });
-      } else {
-        patientList = editableRows.filter(r => selectedQuickPasteIds.includes(r.id)).map(r => ({
-          id: r.id,
-          bed: r.bed || "Unassigned",
-          name: r.name || "Patient",
-          ageGender: r.ageGender || "N/A",
-          erNo: r.erNo || r.id.substring(0, 7),
-          doctor: r.doctor || "Not documented",
-          treatingPhysician: r.treatingPhysician || r.doctor || "Not documented",
-          admittingConsultant: r.admittingConsultant || "Not documented",
-          vitals: r.vitals || "N/A",
-          complaints: r.complaints || r.history || "N/A",
-          assessment: r.assessment || "N/A",
-          planDone: r.planDone || "",
-          planToBeDone: r.planToBeDone || "",
-          alerts: r.bystander || r.alerts || "None"
-        }));
-      }
+      const resolvedRows = sortRowsByBedNumber(getResolvedHandoverRows(type));
+      const patientList = resolvedRows.map((r) => ({
+        id: r.id,
+        bed: r.bed || "Bed not set",
+        name: !isBedOnlyName(r.name) ? r.name : "",
+        ageGender: r.ageGender || "",
+        erNo: r.erNo || "",
+        doctor: r.doctor || "Not documented",
+        treatingPhysician: r.treatingPhysician || r.doctor || "Not documented",
+        admittingConsultant: r.admittingConsultant || "Not documented",
+        vitals: r.vitals || "",
+        o2Delivery: r.o2Delivery || "",
+        vitalsTrend: r.vitalsTrend || "",
+        complaints: r.complaints || "",
+        history: r.history || "",
+        allergies: r.allergies || "",
+        diagnosis: r.diagnosis || "",
+        differentials: r.differentials || "",
+        abcde: r.abcde || "",
+        secondaryAssessment: r.secondaryAssessment || "",
+        devices: r.devices || "",
+        results: r.results || "",
+        investigationsSent: r.investigationsSent || "",
+        assessment: r.assessment || "",
+        planDone: r.planDone || "",
+        planToBeDone: r.planToBeDone || "",
+        progressNotes: r.progressNotes || "",
+        disposition: r.disposition || "",
+        bystander: r.bystander || "",
+        checks: r.checks || "",
+        alerts: r.alerts || "",
+      }));
 
       const response = await authenticatedFetch("/api/handover/pdf", {
         method: "POST",
@@ -2784,106 +2588,70 @@ function extractLatestVitalsWithTime(
     handleDownloadHandoverPdf(type);
   };
 
-  const getRegistryPrintText = (): string => {
-    const selectedCases = sortRowsByBedNumber(
-      handoverCases.filter(c => selectedRegistryIds.includes(c.id)).map(c => ({ ...c, bed: c.bedNo }))
-    );
-    let text = `==================================================\n`;
-    text += `ERMATE ACTIVE PATIENTS SHIFT HANDOVER SHEET\n`;
-    text += `==================================================\n`;
-    text += `Facility: ${profile.hospital}\n`;
-    text += `Lead Clinician: Dr. ${profile.name} (${profile.role})\n`;
-    text += `Date: ${new Date().toLocaleDateString()} | Time: ${new Date().toLocaleTimeString()}\n\n`;
-
-    selectedCases.forEach((c, idx) => {
-      const { confirmedGiven, unconfirmed } = classifyTreatments(c.treatments, c.notes);
-      const treatingDr = c.doctorName ? (c.doctorName.startsWith("Dr.") ? c.doctorName : `Dr. ${c.doctorName}`) : "Not documented";
-      const admittingCons = c.consultantReview?.reviewedBy || (c as any).admittingConsultant || (c as any).consultant || "Not documented";
-
-      text += `${idx + 1}. PATIENT: ${c.patient.name} (${c.patient.age}y / ${c.patient.gender}) [${c.bedNo || 'Bed N/A'}]\n`;
-      text += `   Case ID: ${c.displayId || c.id} | UHID: ${c.patient.uhid} | Triage Level: ${c.patient.triageCategory}\n`;
-      text += `   Treating Physician: ${treatingDr} | Admitting Consultant: ${admittingCons}\n`;
-      text += `   Vitals: HR ${c.vitals.hr || "N/A"} | BP ${c.vitals.bp || "N/A"} | SpO2 ${c.vitals.spo2 || "N/A"}%\n`;
-      text += `   Chief Complaint: ${c.patient.presentingComplaint}\n`;
-      text += `   SAMPLE History:\n`;
-      text += `     - Symptoms: ${c.sampleHistory?.symptoms || "N/A"}\n`;
-      text += `     - Allergies: ${c.sampleHistory?.allergies || "Not documented"}\n`;
-      text += `     - Medications: ${c.sampleHistory?.medications || "N/A"}\n`;
-      text += `   Primary Assessment: A-${c.primaryAssessment?.airwayStatus || "Not documented"}, B-${c.primaryAssessment?.breathingStatus || "Not documented"}, C-${c.primaryAssessment?.circulationStatus || "Not documented"}\n`;
-      text += `   ER Treatment Given: ${confirmedGiven.length > 0 ? confirmedGiven.join(", ") : "None confirmed"}\n`;
-      if (unconfirmed.length > 0) {
-        text += `   Treatment documented — administration unconfirmed: ${unconfirmed.join(", ")}\n`;
-      }
-      text += `   Progress Notes Summary: ${c.progressNotes || "Not documented."}\n`;
-      text += `--------------------------------------------------\n\n`;
+  const getRegistryPrintText = (): string =>
+    formatHandoverPlainText(getResolvedHandoverRows("registry"), {
+      hospitalName: profile.hospital || "Emergency Department",
+      date: handoverMeta.date,
+      from: handoverMeta.from,
+      to: handoverMeta.to,
+      time: handoverMeta.time,
+      title: "ACTIVE SHIFT HANDOVER",
     });
 
-    text += `CONFIDENTIAL PROTECTED HEALTH INFORMATION (PHI) - SECURE DISPOSAL PROTOCOLS MANDATED.`;
-    return text;
-  };
-
-  const getQuickPastePrintText = (): string => {
-    let text = `==================================================\n`;
-    text += `ERMATE FREE-FORM EMR QUICK PASTE HANDOVER SHEET\n`;
-    text += `==================================================\n`;
-    text += `Lead Clinician: Dr. ${profile.name} (${profile.role})\n`;
-    text += `Date: ${new Date().toLocaleDateString()} | Time: ${new Date().toLocaleTimeString()}\n\n`;
-
-    const selectedList = sortRowsByBedNumber<QuickPastePatient>(quickPasteList.filter(item => selectedQuickPasteIds.includes(item.id)));
-
-    selectedList.forEach((item, idx) => {
-      text += `${idx + 1}. PATIENT: ${item.name} (${item.ageGender})\n`;
-      text += `   Triage Priority: ${item.triage} | Current Vitals: ${item.vitals}\n`;
-      text += `   IPASS/SBAR Structured Handover Summary:\n`;
-      text += `     [S] Situation: ${item.structuredSBAR?.situation}\n`;
-      text += `     [B] Background: ${item.structuredSBAR?.background}\n`;
-      text += `     [A] Assessment: ${item.structuredSBAR?.assessment}\n`;
-      text += `     [R] Recommendation: ${item.structuredSBAR?.recommendation}\n`;
-      text += `--------------------------------------------------\n\n`;
+  const getQuickPastePrintText = (): string =>
+    formatHandoverPlainText(getResolvedHandoverRows("quickpaste"), {
+      hospitalName: profile.hospital || "Emergency Department",
+      date: handoverMeta.date,
+      from: handoverMeta.from,
+      to: handoverMeta.to,
+      time: handoverMeta.time,
+      title: "EMR SHIFT HANDOVER",
     });
 
-    text += `CONFIDENTIAL CLINICAL HANDOVER TRANSITION DOCUMENT.`;
-    return text;
-  };
-
-  const getRegistryShareText = (): string => {
-    const selectedCases = sortRowsByBedNumber(
-      handoverCases.filter(c => selectedRegistryIds.includes(c.id)).map(c => ({ ...c, bed: c.bedNo }))
-    );
-    const rows: HandoverShareRow[] = selectedCases.map((c: any) => {
-      const { confirmedGiven } = classifyTreatments(c.treatments, c.notes);
-      const v = c.vitals || {};
-      const vitalParts = [
-        v.hr ? `HR ${v.hr}` : "",
-        v.bp ? `BP ${v.bp}` : "",
-        v.spo2 ? `SpO2 ${v.spo2}%` : "",
-      ].filter(Boolean);
+  const buildShareRowsFromResolved = (type: "registry" | "quickpaste"): HandoverShareRow[] => {
+    const resolved = getResolvedHandoverRows(type);
+    const caseById = new Map(handoverCases.map((c) => [c.id, c]));
+    return resolved.map((r) => {
+      const c = type === "registry" ? caseById.get(r.id) : undefined;
+      const given = (r.planDone || "")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => /^✓/.test(l))
+        .map((l) => l.replace(/^✓\s*/, ""));
+      const crit = c
+        ? computeCriticalAlerts(c).map((a) => `${a.label} (${a.display})`)
+        : (r.alerts ? r.alerts.replace(/^⚠\s*/, "").split(/\s*·\s*/).filter(Boolean) : []);
       return {
-        bed: c.bedNo,
-        name: c.patient?.name,
-        ageSex: `${formatAge(c.patient?.age, c.patient?.ageMonths)} ${c.patient?.gender || ""}`.trim(),
-        headline: c.dispositionProvisionalDiagnosis || c.patient?.presentingComplaint || "",
-        vitals: vitalParts.join(", "),
-        critical: computeCriticalAlerts(c).map((a) => `${a.label} (${a.display})`),
-        given: confirmedGiven,
-        plan: c.progressNotes || "",
+        bed: r.bed,
+        name: r.name,
+        ageSex: r.ageGender,
+        headline: (r.diagnosis && !/^not\s+(?:yet\s+)?documented$/i.test(r.diagnosis)) ? r.diagnosis : (r.complaints || ""),
+        differentials: r.differentials || "",
+        vitals: r.vitals || "",
+        o2Delivery: r.o2Delivery || "",
+        critical: crit,
+        results: r.results || "",
+        given,
+        pending: r.planToBeDone || "",
+        plan: r.disposition || r.progressNotes || "",
+        checks: r.checks || "",
       };
     });
-    return formatHandoverWhatsApp(rows, { hospital: profile.hospital, clinician: `Dr. ${profile.name}`, hideNames: waHideNames });
   };
 
-  const getQuickPasteShareText = (): string => {
-    const list = sortRowsByBedNumber<QuickPastePatient>(quickPasteList.filter(item => selectedQuickPasteIds.includes(item.id)));
-    const rows: HandoverShareRow[] = list.map((item) => ({
-      bed: item.bed,
-      name: item.name,
-      ageSex: item.ageGender,
-      headline: item.structuredSBAR?.assessment || item.presentingComplaint || "",
-      vitals: item.vitals,
-      plan: item.structuredSBAR?.recommendation || "",
-    }));
-    return formatHandoverWhatsApp(rows, { hospital: profile.hospital, clinician: `Dr. ${profile.name}`, hideNames: waHideNames });
-  };
+  const getRegistryShareText = (): string =>
+    formatHandoverWhatsApp(buildShareRowsFromResolved("registry"), {
+      hospital: profile.hospital,
+      clinician: profile.name ? `Dr. ${profile.name}` : undefined,
+      hideNames: waHideNames,
+    });
+
+  const getQuickPasteShareText = (): string =>
+    formatHandoverWhatsApp(buildShareRowsFromResolved("quickpaste"), {
+      hospital: profile.hospital,
+      clinician: profile.name ? `Dr. ${profile.name}` : undefined,
+      hideNames: waHideNames,
+    });
 
   const waHideNamesSwitch = (
     <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer" htmlFor="wa-hide-names">
@@ -3152,39 +2920,14 @@ function extractLatestVitalsWithTime(
             </button>
             <button
               onClick={() => {
-                const buildFormattedCard = (r: HandoverTableRow, idx: number) => {
-                  return `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-1. BED NO + NAME: ${r.bed} · ${r.name}
-   ${r.ageGender} · ${r.erNo || ''} · ${r.doctor || ''} · ${r.stayDuration || ''}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-2. INITIAL ASSESSMENT & CHRONOLOGICAL NOTES (Oldest → Newest):
-${r.chronologicalNotes || 'No notes logged'}
-
-   PRESENTING COMPLAINT:
-${r.complaints}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-3. PAST MEDICAL HISTORY:
-${r.history}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-4. PROVISIONAL DIAGNOSIS & ASSESSMENT:
-${r.assessment}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-5. MANAGEMENT PLAN:
-   [DONE ✓]
-${r.planDone}
-
-   [TO BE DONE □]
-${r.planToBeDone}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-6. BYSTANDER UPDATE & VITALS:
-   [Bystander]: ${r.bystander}
-   [Vitals]: ${r.vitals || 'Logged'}
-${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n⚠ CRITICAL ALERTS: ${r.alerts}` : ''}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-                };
-
-                const text = `HOSPITAL HANDOVER & TRANSITION LOG\nDate: ${handoverMeta.date} | From: ${handoverMeta.from} | To: ${handoverMeta.to} | Time: ${handoverMeta.time}\n\n` + 
-                  editableRows.map(buildFormattedCard).join("\n");
+                const text = formatHandoverPlainText(sortRowsByBedNumber(editableRows), {
+                  hospitalName,
+                  date: handoverMeta.date,
+                  from: handoverMeta.from,
+                  to: handoverMeta.to,
+                  time: handoverMeta.time,
+                  title: "CLINICAL SHIFT HANDOVER",
+                });
                 const blob = new Blob([text], { type: "text/plain;charset=utf-8;" });
                 const url = URL.createObjectURL(blob);
                 const link = document.createElement("a");
@@ -3201,39 +2944,14 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
             </button>
             <button
               onClick={() => {
-                const buildFormattedCard = (r: HandoverTableRow, idx: number) => {
-                  return `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-1. BED NO + NAME: ${r.bed} · ${r.name}
-   ${r.ageGender} · ${r.erNo || ''} · ${r.doctor || ''} · ${r.stayDuration || ''}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-2. INITIAL ASSESSMENT & CHRONOLOGICAL NOTES (Oldest → Newest):
-${r.chronologicalNotes || 'No notes logged'}
-
-   PRESENTING COMPLAINT:
-${r.complaints}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-3. PAST MEDICAL HISTORY:
-${r.history}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-4. PROVISIONAL DIAGNOSIS & ASSESSMENT:
-${r.assessment}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-5. MANAGEMENT PLAN:
-   [DONE ✓]
-${r.planDone}
-
-   [TO BE DONE □]
-${r.planToBeDone}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-6. BYSTANDER UPDATE & VITALS:
-   [Bystander]: ${r.bystander}
-   [Vitals]: ${r.vitals || 'Logged'}
-${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n⚠ CRITICAL ALERTS: ${r.alerts}` : ''}
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n`;
-                };
-
-                const text = `HOSPITAL HANDOVER & TRANSITION LOG\nDate: ${handoverMeta.date} | From: ${handoverMeta.from} | To: ${handoverMeta.to} | Time: ${handoverMeta.time}\n\n` + 
-                  editableRows.map(buildFormattedCard).join("\n");
+                const text = formatHandoverPlainText(sortRowsByBedNumber(editableRows), {
+                  hospitalName,
+                  date: handoverMeta.date,
+                  from: handoverMeta.from,
+                  to: handoverMeta.to,
+                  time: handoverMeta.time,
+                  title: "CLINICAL SHIFT HANDOVER",
+                });
                 navigator.clipboard.writeText(styledCopy(text)).then(() => {
                   setCopiedState(prev => ({ ...prev, "sheet_copy": true }));
                   setTimeout(() => setCopiedState(prev => ({ ...prev, "sheet_copy": false })), 2000);
@@ -3378,7 +3096,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                         />
                       </div>
                       <span className="hidden print:inline-block text-base font-black tracking-tight text-white uppercase font-mono">
-                        {row.name || "PATIENT NAME"}
+                        {!isBedOnlyName(row.name) ? row.name : ""}
                       </span>
                       <input
                         type="text"
@@ -3448,21 +3166,39 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
 
                         {/* Row 2: 3 Diagnosis | 4 Arrival vitals */}
                         <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
-                          {v3Cell(row, "diagnosis", "3 · Diagnosis", (dx || legacyNote) ? (
-                            <div>{dx ? <HighlightedHandoverText text={dx} /> : nd}{legacyNote && <div className="mt-1 text-slate-700 dark:text-slate-300"><HighlightedHandoverText text={legacyNote} /></div>}</div>
+                          {v3Cell(row, "diagnosis", "3 · Diagnosis", (dx || row.differentials?.trim() || legacyNote) ? (
+                            <div>
+                              {dx ? <HighlightedHandoverText text={dx} /> : nd}
+                              {row.differentials && row.differentials.trim() && (
+                                <div className="mt-1"><span className="font-bold text-slate-600 dark:text-slate-400">Differentials: </span><HighlightedHandoverText text={row.differentials} /></div>
+                              )}
+                              {legacyNote && <div className="mt-1 text-slate-700 dark:text-slate-300"><HighlightedHandoverText text={legacyNote} /></div>}
+                            </div>
                           ) : nd, dx)}
                           <div className="p-2.5 min-w-0">
                             {v3Head(row, "vitals", "4 · Arrival vitals")}
                             {editingCells[`${row.id}_vitals`] ? (
                               <AutoResizeTextarea value={row.vitals || ""} onChange={(e) => handleUpdateCell(row.id, "vitals", e.target.value)} className={V3_INPUT} placeholder="BP 130/90 · HR 96 · RR 20 · SpO2 98% · Temp 98.6°F · GCS 15" />
-                            ) : tiles.length ? (
-                              <div className="grid grid-cols-3 gap-1.5">
-                                {tiles.map((v, i) => (
-                                  <div key={i} className={`rounded border px-1.5 py-0.5 ${v.verify ? "border-amber-500 bg-amber-50 dark:bg-amber-950/30" : "border-slate-200 dark:border-slate-700"}`}>
-                                    <div className={`text-[10px] ${v.verify ? "text-amber-800" : "text-slate-500"}`}>{v.label}{v.verify ? " · verify" : ""}</div>
-                                    <div className="font-bold text-[13px] font-mono">{v.value}</div>
+                            ) : (tiles.length || row.o2Delivery?.trim() || row.vitalsTrend?.trim()) ? (
+                              <div className="space-y-1">
+                                {tiles.length > 0 && (
+                                  <div className="grid grid-cols-3 gap-1.5">
+                                    {tiles.map((v, i) => (
+                                      <div key={i} className={`rounded border px-1.5 py-0.5 ${v.verify ? "border-amber-500 bg-amber-50 dark:bg-amber-950/30" : "border-slate-200 dark:border-slate-700"}`}>
+                                        <div className={`text-[10px] ${v.verify ? "text-amber-800" : "text-slate-500"}`}>{v.label}{v.verify ? " · verify" : ""}</div>
+                                        <div className="font-bold text-[13px] font-mono">{v.value}</div>
+                                      </div>
+                                    ))}
                                   </div>
-                                ))}
+                                )}
+                                {row.o2Delivery?.trim() && !(row.vitals || "").toLowerCase().includes(row.o2Delivery.trim().toLowerCase()) && (
+                                  <div className="text-[11px] font-mono text-slate-700 dark:text-slate-300"><span className="font-bold">O2: </span>{row.o2Delivery}</div>
+                                )}
+                                {row.vitalsTrend?.trim() && (
+                                  <div className="pt-1 border-t border-slate-200 dark:border-slate-800 text-[10.5px] font-mono whitespace-pre-wrap text-slate-600 dark:text-slate-400">
+                                    <span className="font-bold">Serial vitals: </span>{row.vitalsTrend}
+                                  </div>
+                                )}
                               </div>
                             ) : nd}
                           </div>
@@ -3470,14 +3206,26 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
 
                         {/* Row 3: ABCDE | 5 Results (as dictated) */}
                         <div className="grid grid-cols-1 md:grid-cols-2 print:grid-cols-2 border-b border-slate-300 dark:border-slate-800 divide-y md:divide-y-0 md:divide-x print:divide-y-0 print:divide-x divide-slate-300 dark:divide-slate-800">
-                          {v3Cell(row, "abcde", "ABCDE", row.abcde && row.abcde.trim() ? (
-                            <table className="w-full"><tbody>
-                              {row.abcde.split("\n").filter((l) => l.trim()).map((l, i) => {
-                                const m = /^([A-Za-z]+)\s*:\s*(.*)$/.exec(l);
-                                return <tr key={i} className="border-b border-slate-100 dark:border-slate-800 align-top"><td className="pr-2 text-slate-600 dark:text-slate-400 w-[32%]">{m ? m[1] : ""}</td><td>{m ? m[2] : l}</td></tr>;
-                              })}
-                            </tbody></table>
-                          ) : nd, row.abcde)}
+                          <div className="min-w-0">
+                            {v3Cell(row, "abcde", "ABCDE", row.abcde && row.abcde.trim() ? (
+                              <table className="w-full"><tbody>
+                                {row.abcde.split("\n").filter((l) => l.trim()).map((l, i) => {
+                                  const m = /^([^:]{1,36})\s*:\s*(.*)$/.exec(l);
+                                  return <tr key={i} className="border-b border-slate-100 dark:border-slate-800 align-top"><td className="pr-2 text-slate-600 dark:text-slate-400 w-[34%]">{m ? m[1] : ""}</td><td>{m ? m[2] : l}</td></tr>;
+                                })}
+                              </tbody></table>
+                            ) : nd, row.abcde)}
+                            {(row.secondaryAssessment?.trim() || row.devices?.trim()) && (
+                              <div className="px-2.5 pb-2.5 pt-1 border-t border-slate-200 dark:border-slate-800 space-y-1">
+                                {row.secondaryAssessment?.trim() && (
+                                  <div><span className="font-bold text-slate-600 dark:text-slate-400">Secondary: </span><HighlightedHandoverText text={row.secondaryAssessment} /></div>
+                                )}
+                                {row.devices?.trim() && (
+                                  <div><span className="font-bold text-slate-600 dark:text-slate-400">Devices / O2: </span><HighlightedHandoverText text={row.devices} /></div>
+                                )}
+                              </div>
+                            )}
+                          </div>
                           {v3Cell(row, "results", "5 · Results (as dictated)", results ? <HighlightedHandoverText text={results} /> : nd, results)}
                         </div>
 
@@ -3500,11 +3248,15 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                               <div className="space-y-1">
                                 <AutoResizeTextarea value={row.disposition || ""} onChange={(e) => handleUpdateCell(row.id, "disposition", e.target.value)} className={V3_INPUT} placeholder="ER observation · admit · discharge…" />
                                 <AutoResizeTextarea value={row.bystander || ""} onChange={(e) => handleUpdateCell(row.id, "bystander", e.target.value)} className={V3_INPUT} placeholder="Bystander update / consent" />
+                                <AutoResizeTextarea value={row.progressNotes || ""} onChange={(e) => handleUpdateCell(row.id, "progressNotes", e.target.value)} className={V3_INPUT} placeholder="Progress notes / reassessment" />
                               </div>
                             ) : (
-                              <div>
+                              <div className="space-y-0.5">
                                 <div><span className="font-bold text-slate-600 dark:text-slate-400">Disposition: </span>{row.disposition && row.disposition.trim() ? row.disposition : nd}</div>
                                 <div><span className="font-bold text-slate-600 dark:text-slate-400">Bystander: </span>{row.bystander && row.bystander.trim() ? <HighlightedHandoverText text={row.bystander} /> : nd}</div>
+                                {row.progressNotes && row.progressNotes.trim() && (
+                                  <div><span className="font-bold text-slate-600 dark:text-slate-400">Progress: </span><HighlightedHandoverText text={row.progressNotes} /></div>
+                                )}
                               </div>
                             )}
                           </div>
@@ -3706,105 +3458,70 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                 </div>
               </div>
 
-              {printType === "registry" ? (
-                // Registry Cases Print Layout
-                <div className="space-y-6">
-                  {handoverCases.filter(c => selectedRegistryIds.includes(c.id)).map((c, idx) => (
-                    <div key={`${c.id}-${idx}`} className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/20">
-                      <div className="flex items-center justify-between border-b pb-2">
+              <div className="space-y-6">
+                {getResolvedHandoverRows(printType).map((r, idx) => (
+                  <div key={`${r.id}-${idx}`} className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/20">
+                    <div className="flex items-center justify-between border-b pb-2">
+                      <div className="flex items-center gap-2">
+                        {r.bed && (
+                          <span className="font-mono text-xs font-black bg-indigo-100 text-indigo-900 px-2 py-0.5 rounded border border-indigo-200">
+                            {r.bed}
+                          </span>
+                        )}
                         <h3 className="text-sm font-bold text-slate-900">
-                          {idx + 1}. {c.patient.name} ({c.patient.age}y / {c.patient.gender})
+                          {idx + 1}. {!isBedOnlyName(r.name) ? `${r.name} ` : ""}({r.ageGender || "Age/sex not documented"})
                         </h3>
+                      </div>
+                      {r.erNo && (
                         <span className="font-mono text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
-                          {c.patient.triageCategory}
+                          {r.erNo}
                         </span>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
-                        <div>
-                          <p><strong className="text-slate-500">UHID:</strong> <span className="font-mono">{c.patient.uhid}</span></p>
-                          <p><strong className="text-slate-500">Treating Dr:</strong> {c.doctorName ? (c.doctorName.startsWith("Dr.") ? c.doctorName : `Dr. ${c.doctorName}`) : "Not documented"}</p>
-                          <p><strong className="text-slate-500">Admitting Consultant:</strong> {c.consultantReview?.reviewedBy || (c as any).admittingConsultant || "Not documented"}</p>
-                          <p><strong className="text-slate-500">Chief Complaint:</strong> {c.patient.presentingComplaint}</p>
-                          <p><strong className="text-slate-500">Vitals:</strong> HR {c.vitals.hr || "N/A"} | BP {c.vitals.bp || "N/A"} | SpO2 {c.vitals.spo2 || "N/A"}% | RR {c.vitals.rr || "N/A"}</p>
-                        </div>
-                        <div>
-                          <p><strong className="text-slate-500">Clinical History:</strong> {c.sampleHistory?.symptoms || "No active history listed"}</p>
-                          <p><strong className="text-slate-500">Allergies:</strong> {c.sampleHistory?.allergies ? (
-                            <span className="text-red-600 font-bold">{c.sampleHistory.allergies}</span>
-                          ) : (
-                            <span className="text-slate-600 font-normal">Not documented</span>
-                          )}</p>
-                          {(() => {
-                            const { confirmedGiven, unconfirmed } = classifyTreatments(c.treatments, c.notes);
-                            return (
-                              <>
-                                <p><strong className="text-slate-500">Therapies given in ER:</strong> {confirmedGiven.length > 0 ? confirmedGiven.join(", ") : "None confirmed"}</p>
-                                {unconfirmed.length > 0 && (
-                                  <p><strong className="text-amber-700 dark:text-amber-400">Treatment documented — administration unconfirmed:</strong> {unconfirmed.join(", ")}</p>
-                                )}
-                              </>
-                            );
-                          })()}
-                        </div>
-                      </div>
-
-                      {c.progressNotes && (
-                        <div className="text-xs bg-white p-2.5 rounded border border-slate-150 font-mono text-slate-600">
-                          <strong className="text-[10px] text-slate-400 block uppercase mb-1">ER Progress Log Summary:</strong>
-                          {c.progressNotes}
-                        </div>
                       )}
                     </div>
-                  ))}
-                </div>
-              ) : (
-                // Quick Paste Print Layout
-                <div className="space-y-6">
-                  {quickPasteList.map((item, idx) => (
-                    <div key={`${item.id}-${idx}`} className="border border-slate-200 rounded-xl p-4 space-y-3 bg-slate-50/20">
-                      <div className="flex items-center justify-between border-b pb-2">
-                        <div className="flex items-center gap-2">
-                          {item.bed && (
-                            <span className="font-mono text-xs font-black bg-indigo-100 text-indigo-900 px-2 py-0.5 rounded border border-indigo-200">
-                              {item.bed}
-                            </span>
-                          )}
-                          <h3 className="text-sm font-bold text-slate-900">
-                            {idx + 1}. {item.name} ({item.ageGender})
-                          </h3>
-                        </div>
-                        <span className="font-mono text-[10px] font-extrabold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
-                          {item.triage}
-                        </span>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
+                      <div className="space-y-1">
+                        <p><strong className="text-slate-500">Treating Dr:</strong> {r.treatingPhysician || r.doctor || "Not documented"}</p>
+                        <p><strong className="text-slate-500">Admitting Consultant:</strong> {r.admittingConsultant || "Not documented"}</p>
+                        <p><strong className="text-slate-500">Chief Complaint &amp; HOPI:</strong> {r.complaints || "Not documented"}</p>
+                        <p><strong className="text-slate-500">Vitals:</strong> {r.vitals || "Not documented"}{r.o2Delivery && !(r.vitals || "").toLowerCase().includes(r.o2Delivery.toLowerCase()) ? ` (${r.o2Delivery})` : ""}</p>
+                        {r.vitalsTrend && <p className="font-mono text-[11px]"><strong className="text-slate-500">Serial Vitals:</strong> {r.vitalsTrend}</p>}
+                        <p><strong className="text-slate-500">Diagnosis:</strong> {r.diagnosis || "Not documented"}</p>
+                        {r.differentials && <p><strong className="text-slate-500">Differentials:</strong> {r.differentials}</p>}
                       </div>
-
-                      <p className="text-xs font-mono text-slate-500"><strong className="text-slate-700">Vitals at Handover:</strong> {item.vitals}</p>
-
-                      {/* Structured SBAR display */}
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                        <div className="bg-white p-2.5 rounded border border-slate-150">
-                          <span className="font-extrabold text-blue-700 text-[10px] uppercase block tracking-wider mb-1">[S] Situation</span>
-                          <p className="text-slate-700 leading-relaxed">{item.structuredSBAR?.situation}</p>
-                        </div>
-                        <div className="bg-white p-2.5 rounded border border-slate-150">
-                          <span className="font-extrabold text-purple-700 text-[10px] uppercase block tracking-wider mb-1">[B] Background</span>
-                          <p className="text-slate-700 leading-relaxed">{item.structuredSBAR?.background}</p>
-                        </div>
-                        <div className="bg-white p-2.5 rounded border border-slate-150">
-                          <span className="font-extrabold text-amber-700 text-[10px] uppercase block tracking-wider mb-1">[A] Assessment</span>
-                          <p className="text-slate-700 leading-relaxed">{item.structuredSBAR?.assessment}</p>
-                        </div>
-                        <div className="bg-white p-2.5 rounded border border-slate-150">
-                          <span className="font-extrabold text-emerald-700 text-[10px] uppercase block tracking-wider mb-1">[R] Recommendation</span>
-                          <p className="text-slate-700 leading-relaxed">{item.structuredSBAR?.recommendation}</p>
-                        </div>
+                      <div className="space-y-1">
+                        <p><strong className="text-slate-500">Past History / SAMPLE:</strong> {r.history || "Not documented"}</p>
+                        <p><strong className="text-slate-500">Allergies:</strong> {r.allergies ? <span className="text-red-600 font-bold">{r.allergies}</span> : "Not documented"}</p>
+                        {r.abcde && <p><strong className="text-slate-500">Initial Assessment (ABCDE):</strong> {r.abcde}</p>}
+                        {r.secondaryAssessment && <p><strong className="text-slate-500">Secondary Assessment:</strong> {r.secondaryAssessment}</p>}
+                        {r.devices && <p><strong className="text-slate-500">Devices / O2:</strong> {r.devices}</p>}
+                        {r.results && <p><strong className="text-slate-500">Investigation Results:</strong> {r.results}</p>}
+                        {r.investigationsSent && <p><strong className="text-slate-500">Listed (Result Not Documented):</strong> {r.investigationsSent}</p>}
                       </div>
-
                     </div>
-                  ))}
-                </div>
-              )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
+                      <div className="bg-white p-2.5 rounded border border-slate-150">
+                        <span className="font-extrabold text-emerald-700 text-[10px] uppercase block tracking-wider mb-1">Treatment Given / Done</span>
+                        <p className="text-slate-700 whitespace-pre-wrap">{r.planDone || "None documented"}</p>
+                      </div>
+                      <div className="bg-white p-2.5 rounded border border-slate-150">
+                        <span className="font-extrabold text-amber-700 text-[10px] uppercase block tracking-wider mb-1">Pending Tasks / Orders</span>
+                        <p className="text-slate-700 whitespace-pre-wrap">{r.planToBeDone || "None documented"}</p>
+                      </div>
+                    </div>
+
+                    {(r.progressNotes || r.disposition || r.bystander || r.checks) && (
+                      <div className="text-xs bg-white p-2.5 rounded border border-slate-150 space-y-1">
+                        {r.progressNotes && <p><strong className="text-slate-500">Progress Notes:</strong> {r.progressNotes}</p>}
+                        {r.disposition && <p><strong className="text-slate-500">Disposition:</strong> {r.disposition}</p>}
+                        {r.bystander && <p><strong className="text-slate-500">Bystander:</strong> {r.bystander}</p>}
+                        {r.checks && <p className="text-amber-800 font-semibold"><strong>Verify before acting:</strong> {r.checks}</p>}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
 
               <div className="border-t pt-4 text-center text-[10px] text-slate-400 font-mono leading-relaxed">
                 <p>This document contains confidential Protected Health Information (PHI) subject to regional clinical privacy acts.</p>
@@ -4025,7 +3742,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
               {boardingCases.length > 0 && (
                 <div className="mt-4 rounded-xl border border-sky-300 bg-sky-50 dark:bg-sky-950/30 dark:border-sky-800 p-3 space-y-2" data-testid="handover-boarding">
                   <p className="text-xs font-bold text-sky-900 dark:text-sky-200">
-                    Awaiting admission / transfer ({boardingCases.length}) — kept on this handover while they are still in the ER. Tap Remove once they have left.
+                    Admitted/referred/dispositioned — awaiting departure ({boardingCases.length}) — kept on this handover while still in the ER. Tap Remove once they have physically departed.
                   </p>
                   {boardingCases.map((c) => (
                     <div key={c.id} className="flex items-center justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-sky-200 dark:border-sky-900 px-2.5 py-2">
@@ -4986,13 +4703,13 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                         ) : (
                           <details className="text-[10.5px]" onClick={(e) => e.stopPropagation()}>
                             <summary className="cursor-pointer select-none font-black text-indigo-500 hover:text-indigo-700 transition-colors text-[9.5px] uppercase tracking-wider">
-                              View Structured SBAR Card
+                              View Handover Summary
                             </summary>
                             <div className="bg-white dark:bg-slate-950 border border-slate-150 dark:border-slate-850 rounded-lg p-2.5 mt-2 space-y-1.5 leading-relaxed text-slate-700 dark:text-slate-300 shadow-3xs">
-                              <p><strong className="text-blue-700 dark:text-blue-400 font-bold">[S]:</strong> <HighlightedHandoverText text={item.structuredSBAR?.situation} /></p>
-                              <p><strong className="text-purple-700 dark:text-purple-400 font-bold">[B]:</strong> <HighlightedHandoverText text={item.structuredSBAR?.background} /></p>
-                              <p><strong className="text-amber-700 dark:text-amber-400 font-bold">[A]:</strong> <HighlightedHandoverText text={item.structuredSBAR?.assessment} /></p>
-                              <p><strong className="text-emerald-700 dark:text-emerald-400 font-bold">[R]:</strong> <HighlightedHandoverText text={item.structuredSBAR?.recommendation} /></p>
+                              <p><strong className="text-blue-700 dark:text-blue-400 font-bold">Situation:</strong> <HighlightedHandoverText text={item.structuredSBAR?.situation} /></p>
+                              <p><strong className="text-purple-700 dark:text-purple-400 font-bold">Background:</strong> <HighlightedHandoverText text={item.structuredSBAR?.background} /></p>
+                              <p><strong className="text-amber-700 dark:text-amber-400 font-bold">Assessment:</strong> <HighlightedHandoverText text={item.structuredSBAR?.assessment} /></p>
+                              <p><strong className="text-emerald-700 dark:text-emerald-400 font-bold">Plan:</strong> <HighlightedHandoverText text={item.structuredSBAR?.recommendation} /></p>
                             </div>
                           </details>
                         )}
@@ -5305,10 +5022,10 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
               </div>
 
               <div className="space-y-3 pt-2 border-t border-slate-100 dark:border-slate-900">
-                <span className="text-[10px] font-black uppercase text-indigo-500 tracking-wider">Structured SBAR Components</span>
+                <span className="text-[10px] font-black uppercase text-indigo-500 tracking-wider">Structured Handover Summary</span>
                 
                 <div className="space-y-1">
-                  <label className="font-bold text-blue-700 dark:text-blue-400">[S] Situation</label>
+                  <label className="font-bold text-blue-700 dark:text-blue-400">Situation Summary</label>
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
@@ -5336,7 +5053,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-bold text-purple-700 dark:text-purple-400">[B] Background</label>
+                  <label className="font-bold text-purple-700 dark:text-purple-400">Background &amp; Past History</label>
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
@@ -5364,7 +5081,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-bold text-amber-700 dark:text-amber-400">[A] Assessment</label>
+                  <label className="font-bold text-amber-700 dark:text-amber-400">Clinical Assessment &amp; Vitals</label>
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
@@ -5392,7 +5109,7 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                 </div>
 
                 <div className="space-y-1">
-                  <label className="font-bold text-emerald-700 dark:text-emerald-400 font-bold">[R] Recommendation</label>
+                  <label className="font-bold text-emerald-700 dark:text-emerald-400">Action Plan &amp; Pending Tasks</label>
                   <div className="flex gap-2">
                     <textarea
                       rows={2}
