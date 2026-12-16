@@ -236,6 +236,15 @@ export function hasAnyClinicalContent(c: ClinicalCase): boolean {
     return false;
   };
   if (hasText(c.primaryAssessment)) return true;
+  // 16 Dec 2026 (HOV-R16): every structured clinical source counts. A case whose only entry is a lactate result, a
+  // procedure note, an infusion or a medication is a real patient — never an "empty shell" to auto-archive.
+  const x: any = c;
+  const arr = (v: unknown) => Array.isArray(v) && v.some((e) => hasText(e));
+  if (["investigationResults", "investigationsOrdered", "procedureNotes", "infusions", "medications", "vitalsHistory", "differentials"].some((k) => arr(x[k]))) return true;
+  if (["investigationResultsSummary", "investigationImaging", "investigationLabsOrdered", "provisionalDifferentialDiagnoses", "otherProcedures",
+       "otherMedications", "treatmentNotes", "addendumNotes", "secondaryAssessment"].some((k) => filled(x[k]))) return true;
+  if (filled(x.consultantReview?.reviewText) || filled(x.dispositionAndPlan?.managementPlan)) return true;
+  if (x.secondarySurvey && Object.values(x.secondarySurvey).some(filled)) return true;
   return false;
 }
 

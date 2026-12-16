@@ -166,7 +166,8 @@ t("V3 allergy kept exactly as dictated (and flagged separately)", () => {
 });
 t("V3 older saved cards: diagnosis / results / listed split out of the old one-box assessment", () => {
   const old = "PROVISIONAL DIAGNOSIS\nACS\n\nINVESTIGATION FINDINGS\nTrop I positive\n\nINVESTIGATIONS LISTED (RESULT NOT DOCUMENTED)\nCBC, RFT";
-  assert.deepEqual(splitLegacyAssessment(old), { diagnosis: "ACS", results: "Trop I positive", listed: "CBC, RFT", note: "" });
+  const sp = splitLegacyAssessment(old);
+  assert.deepEqual({ diagnosis: sp.diagnosis, results: sp.results, listed: sp.listed, note: sp.note }, { diagnosis: "ACS", results: "Trop I positive", listed: "CBC, RFT", note: "" });
 });
 t("V3 vitals tiles; a value with '?' is marked verify", () => {
   const v = vitalTiles("BP 130/90 · HR 1017? · GCS 15 (E4V5M6)");

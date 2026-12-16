@@ -12,6 +12,13 @@ export const ASSESSMENT_HEADINGS = {
   note: "ASSESSMENT",
   results: "INVESTIGATION FINDINGS",
   listed: "INVESTIGATIONS LISTED (RESULT NOT DOCUMENTED)",
+  // 16 Dec 2026 (HOV-R07): headings the registry builder writes. Without them the parser swallowed the initial
+  // assessment into the diagnosis and the progress notes into the results.
+  initial: "INITIAL ASSESSMENT",
+  devices: "LINES / DEVICES / O2",
+  progress: "PROGRESS NOTES / REASSESSMENT",
+  addendum: "ADDENDUM",
+  differentials: "DIFFERENTIALS",
 } as const;
 
 export type AssessmentKey = keyof typeof ASSESSMENT_HEADINGS;
@@ -57,12 +64,18 @@ export function hasDocumentedResult(line: string): boolean {
   if (/\s—\s(?:result not documented|ordered|sent|sample collected|performed, result not documented|pending \(as documented\)|listed, result not documented)\b/i.test(line)) return false;
   if (isPlanInstruction(line)) return false;                      // "GRBS Q8H", "to do routine bloods"
   if (isNarrativeFragment(line) || isDurationHistory(line) || isAssessmentFragment(line)) return false;
+  // 16 Dec 2026 (HOV-R03): a time or date is WHEN, never a result. "CT brain at 14:00" has no documented result.
+  const valuePart = line
+    .replace(/^\s*\[[^\]]*\]\s*/, "")
+    .replace(/\b(?:at|@|by|on|since|from|till|until)?\s*\b(?:(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]\.?m\.?)?|(?:[01]?\d|2[0-3])\.[0-5]\d\s*(?:[ap]\.?m\.?|hrs?|hours))(?:\s*(?:hrs?|hours))?(?![\d])/gi, " ")
+    .replace(/\b(?:on\s+)?\d{1,2}[\/-]\d{1,2}(?:[\/-]\d{2,4})?\b/g, " ")
+    .replace(/\s+/g, " ").trim();
   // A number counts only as a measured value: "GRBS 105", "Hb: 9.8", "pH 7.31", "Trop I 0.04" — not "2 days".
-  if (/\b[A-Za-z][A-Za-z0-9 /().-]{0,30}?\s*[:=\-]?\s*[<>]?\d+(?:\.\d+)?\s*(?:mg\/dl|g\/dl|mmol\/l|meq\/l|%|ng\/ml|u\/l|iu\/l|mm\s?hg|\/cumm|lakhs?|k\/ul|sec|s)?\b/i.test(line) && /\d/.test(line)) return true;
+  if (/\b[A-Za-z][A-Za-z0-9 /().-]{0,30}?\s*[:=\-]?\s*[<>]?\d+(?:\.\d+)?\s*(?:mg\/dl|g\/dl|mmol\/l|meq\/l|%|ng\/ml|u\/l|iu\/l|mm\s?hg|\/cumm|lakhs?|k\/ul|sec|s)?\b/i.test(valuePart) && /\d/.test(valuePart)) return true;
   if (/\b(?:normal|abnormal|positive|negative|elevated|raised|low|high|clear|detected|reactive|non-reactive|no\s+(?:acute|bleed|fracture|pneumothorax|effusion)|shows?|showed|reported|impression|suspected|adequate|congested|collapsing|dilated|reduced|preserved|good|poor|absent|present|rwma|consolidation|cardiomegaly)\b/i.test(line)) return true;
   // "Bedside Echo: Adequate LV function, IVC congested" — a named test followed by findings after a colon.
-  const m = /^[A-Za-z][A-Za-z0-9 /&().-]{1,40}:\s*(.+)$/.exec(line.trim());
-  return !!(m && m[1].trim().length >= 3 && !/^(?:pending|awaited|sent|ordered|to\s+do|planned?|advised)\b/i.test(m[1].trim()));
+  const m = /^[A-Za-z][A-Za-z0-9 /&().-]{1,40}:\s*(.+)$/.exec(valuePart);
+  return !!(m && m[1].trim().length >= 3 && !/^(?:at|@|by|on)?\s*$/i.test(m[1].trim()) && !/^(?:pending|awaited|sent|ordered|to\s+do|planned?|advised|scheduled|due|slot)\b/i.test(m[1].trim()));
 }
 
 // ── Handover text rules (4 Dec 2026, printed-handover audit) ──────────────────
@@ -139,26 +152,40 @@ export function splitSentences(text: string): string[] {
 export function extractBystanderUpdates(notes: Array<{ timestamp?: string; content?: string }> | null | undefined): string {
   const out: string[] = [];
   for (const n of notes || []) {
-    const upd = extractBystanderUpdate(n?.content);
-    if (!upd) continue;
+    // 16 Dec 2026 (HOV-R20): EVERY update in a note ("Wife told about admission" AND "Son informed about reports").
+    const upds = extractBystanderLines(n?.content);
+    if (!upds.length) continue;
     let tm = "";
     if (n?.timestamp) { const d = new Date(n.timestamp); if (!isNaN(d.getTime())) tm = `[${d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })}] `; }
-    const line = `${tm}${upd}`;
-    if (!out.includes(line)) out.push(line);
+    for (const upd of upds) {
+      const line = `${tm}${upd}`;
+      if (!out.includes(line)) out.push(line);
+    }
   }
   return out.join("\n");
 }
 
-export function extractBystanderUpdate(text: string | null | undefined): string | null {
-  const lines = String(text || "").split(/\n+|\s*•\s*/).map((l) => l.trim()).filter(Boolean);
-  for (const l of [...lines].reverse()) {                    // latest update wins
-    if (/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\bgynae?\b|\blmp\b/i.test(l)) continue;
-    if (/\b(?:bystanders?|relatives?|attenders?|family|wife|husband|son|daughter|mother|father|parents?|guardian|patient\s+and\s+family)\b/i.test(l)
-      && /\b(?:inform(?:ed)?|explain(?:ed)?|counsel(?:l)?ed|updated?|told|consent(?:ed)?|agreed|chose|refused|decision|pending|understood)\b/i.test(l)) {
-      return l.replace(/^(?:bystander(?:\s+update)?|family)\s*[:\-–]\s*/i, "").trim();
-    }
+const isBystanderLine = (l: string): boolean =>
+  !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\bgynae?\b|\blmp\b/i.test(l)
+  && /\b(?:bystanders?|relatives?|attenders?|family|wife|husband|son|daughter|mother|father|parents?|guardian|patient\s+and\s+family)\b/i.test(l)
+  && /\b(?:inform(?:ed)?|explain(?:ed)?|counsel(?:l)?ed|updated?|told|consent(?:ed)?|agreed|chose|refused|decision|pending|understood)\b/i.test(l);
+const stripBystanderLabel = (l: string) => l.replace(/^(?:bystander(?:\s+update)?|family)\s*[:\-–]\s*/i, "").trim();
+
+/** Every documented bystander / family update in one text, in the order written. */
+export function extractBystanderLines(text: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const l of String(text || "").split(/\n+|\s*•\s*/).map((x) => x.trim()).filter(Boolean)) {
+    if (!isBystanderLine(l)) continue;
+    const t = stripBystanderLabel(l);
+    if (t && !out.includes(t)) out.push(t);
   }
-  return null;
+  return out;
+}
+
+/** The LATEST bystander update in one text (kept for callers that want a single line). */
+export function extractBystanderUpdate(text: string | null | undefined): string | null {
+  const all = extractBystanderLines(text);
+  return all.length ? all[all.length - 1] : null;
 }
 
 /**
@@ -234,9 +261,14 @@ export function parseAssessmentBlocks(text: string | null | undefined): ParsedBl
   const pre: string[] = [];
   for (const l of lines) {
     const k = keyFor(l);
+    const dd = /^\s*Differentials\s*:\s*(.*)$/i.exec(l);
     if (k) {
       if (cur) blocks.push(cur);
       cur = { key: k, heading: ASSESSMENT_HEADINGS[k], body: "" };
+    } else if (dd && (cur || pre.length)) {
+      // "Differentials: …" appended after the findings is its own block, never part of the results / listed tests.
+      if (cur) blocks.push(cur);
+      cur = { key: "differentials", heading: ASSESSMENT_HEADINGS.differentials, body: dd[1] };
     } else if (cur) {
       cur.body += (cur.body ? "\n" : "") + l;
     } else pre.push(l);
@@ -734,20 +766,35 @@ export function allergyFrom(text: string | null | undefined): string | null {
 }
 
 /** Older cards keep diagnosis + results + listed tests in one "assessment" text — split them for the V3 card. */
-export function splitLegacyAssessment(assessment: string | null | undefined): { diagnosis: string; results: string; listed: string; note: string } {
-  const out = { diagnosis: "", results: "", listed: "", note: "" };
+/**
+ * Splits the headed assessment text into its sections. 16 Dec 2026 (HOV-R07): the initial assessment, lines/devices,
+ * progress notes, addendum and differentials each come back in their OWN field. Until every screen reads those fields,
+ * `note` also carries them WITH their heading, so nothing that was visible disappears; `assessmentNote` is the
+ * ASSESSMENT block alone.
+ */
+export function splitLegacyAssessment(assessment: string | null | undefined): {
+  diagnosis: string; results: string; listed: string; note: string;
+  assessmentNote: string; initial: string; devices: string; progress: string; addendum: string; differentials: string;
+} {
+  const out = { diagnosis: "", results: "", listed: "", note: "", assessmentNote: "", initial: "", devices: "", progress: "", addendum: "", differentials: "" };
+  const add = (a: string, b: string) => [a, b].filter(Boolean).join("\n");
   for (const b of parseAssessmentBlocks(assessment)) {
     if (b.key === "dx") out.diagnosis = b.body;
-    else if (b.key === "results") out.results = b.body;
-    else if (b.key === "listed") out.listed = b.body;
-    else out.note = [out.note, b.body].filter(Boolean).join("\n");
+    else if (b.key === "results") out.results = add(out.results, b.body);
+    else if (b.key === "listed") out.listed = add(out.listed, b.body);
+    else if (b.key === "initial" || b.key === "devices" || b.key === "progress" || b.key === "addendum" || b.key === "differentials") {
+      out[b.key] = add(out[b.key], b.body);
+      out.note = add(out.note, `${b.heading}\n${b.body}`);
+    } else { out.assessmentNote = add(out.assessmentNote, b.body); out.note = add(out.note, b.body); }
   }
   return out;
 }
 
 /** "BP 130/90 · RR 24 · GCS 15 (E4V5M6)" → tiles. A value with "?" is a value to verify. */
 export function vitalTiles(vitals: string | null | undefined): { label: string; value: string; verify: boolean }[] {
-  return String(vitals || "").split(/\s*·\s*|\n/).map((p) => p.trim()).filter(Boolean).map((p) => {
+  // 16 Dec 2026 (HOV-R23): a placeholder is NOT a vital — "Not documented" gives no tile, so readiness cannot count it.
+  const PLACEHOLDER = /^(?:not\s+(?:yet\s+)?documented|vitals\s+not\s+documented|n\/?a|nil|none|-+|unknown)\.?$/i;
+  return String(vitals || "").split(/\s*·\s*|\n/).map((p) => p.trim()).filter((p) => p && !PLACEHOLDER.test(p)).map((p) => {
     const m = /^([A-Za-z₂O2]+(?:\s*\(RA\))?)\s+(.+)$/.exec(p);
     return m ? { label: m[1], value: m[2], verify: /\?/.test(m[2]) } : { label: "", value: p, verify: /\?/.test(p) };
   });

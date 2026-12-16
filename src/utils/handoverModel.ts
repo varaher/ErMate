@@ -1,5 +1,5 @@
 // ============================================================
-// ErMate — Handover clinical model (14 Dec 2026, clinical-integrity audit)
+// ErMate — Handover clinical model (14 Dec 2026, clinical-integrity audit; 16 Dec 2026 audit fixes R02/R05/R06/R08/R18)
 // ============================================================
 // Pure, deterministic, NO AI, no network. One place that decides, for the registry AND Quick Paste sheets:
 //   - which investigation lines are results and which are only listed (never "pending" unless documented),
@@ -95,9 +95,13 @@ export function valuePairs(line: string): string[] {
 }
 
 /** Clinical tokens: words, units (mg/dl), signed numbers, ratios (120/80), times (08:00), dates (13/12/2026), percentages. */
+// 16 Dec 2026 (HOV-R02): a comparator belongs to its number — "<0.04" and ">0.04" are different tokens.
 const clinicalTokens = (s: string): Set<string> =>
-  new Set((String(s).normalize("NFC").toLowerCase().match(/[+-]?\d+(?:[.,:/]\d+)*%?|[a-z][a-z0-9]*(?:\/[a-z0-9]+)?/g) || []));
+  new Set(((String(s).normalize("NFC").toLowerCase().match(/(?:[<>≤≥]=?\s*)?[+-]?\d+(?:[.,:/]\d+)*%?|[a-z][a-z0-9]*(?:\/[a-z0-9]+)?/g) || []).map((t) => t.replace(/\s+/g, ""))));
 const isSubset = (a: Set<string>, b: Set<string>) => { for (const x of a) if (!b.has(x)) return false; return true; };
+/** Words that change the meaning of a finding. If the longer line has one the shorter line lacks, they are DIFFERENT findings.
+ *  (Blood-gas specimen words are not here: "pH: 7.31" is still the structured echo of "VBG: pH 7.31 …".) */
+const QUALIFIER = /^(?:no|not|non|nil|none|without|negative|neg|absent|never|denies|denied|hemolysed|haemolysed|hemolyzed|clotted|repeat|repeated|post|pre|after|before|prior|previous|old|outside|osh|referring|urine|csf|pleural|ascitic|corrected|uncorrected|fasting|random|rising|falling|trend|delta|query|suspected|likely|possible|ruled|r\/o|equivocal|borderline|critical)$/;
 /**
  * Merges lines from several sources (dictated narrative first, then structured entries). When uncertain, KEEP.
  * A line is dropped only when (1) its exact text repeats, or (2) it carries a value and EVERYTHING in it — every word,
@@ -118,7 +122,9 @@ export function mergeFindingLines(all: string[]): string[] {
     seenText.add(key);
     const tokens = clinicalTokens(line);
     const hasValue = /\d/.test(line);
-    if (hasValue && kept.some((k) => isSubset(tokens, k.tokens))) continue;
+    // Dropped only as a pure echo: every token is inside ONE earlier line AND that earlier line adds no qualifier
+    // (negation, specimen, haemolysis, repeat/serial, outside-hospital …). When uncertain, KEEP.
+    if (hasValue && kept.some((k) => isSubset(tokens, k.tokens) && ![...k.tokens].some((x) => !tokens.has(x) && QUALIFIER.test(x)))) continue;
     kept.push({ tokens });
     out.push(line);
   }
@@ -265,10 +271,13 @@ export function readInitialAssessment(c: ClinicalCase): InitialAssessment {
     if (txt || status || describeSection(pa.survey?.[k])) surveyHasContent = true;
     const abnormal = status === "Abnormal";
     const segs = txt.split(/\s*[;,]\s*|\.\s+/).map((x) => x.trim()).filter(Boolean);
-    let kept = status === "Normal" ? [] : segs.filter((x) => !isNormalWording(x) && !isVitalSegment(x));
+    // 16 Dec 2026 (HOV-R08): a "Normal" status NEVER hides abnormal free text. Both are shown and the conflict is flagged.
+    let kept = segs.filter((x) => !isNormalWording(x) && !isVitalSegment(x));
+    const conflict = status === "Normal" && kept.length > 0;
     if (abnormal && kept.length === 0 && txt) kept = [txt];
     const body = [kept.join(", "), detail ? `(${detail})` : ""].filter(Boolean).join(" ");
     if (!body && !abnormal) return "";
+    if (conflict) return `${letters[i]} — ${names[k]}: ${body} [⚠ status marked Normal but text above documented — verify]`;
     return `${letters[i]} — ${names[k]}: ${body || "abnormal (details not documented)"}${abnormal && body ? " [abnormal]" : ""}`;
   }).filter(Boolean);
   if (primarySurvey.length === 0 && surveyHasContent) primarySurvey.push("A–E: no abnormality documented");
@@ -346,29 +355,39 @@ export function buildEvidenceText(item: unknown): string {
   try { return JSON.stringify(strip(item)).toLowerCase(); } catch { return ""; }
 }
 const NEGATION = /(?:\bno|\bnot|\bnil|\bnone|\bdenies|\bdenied|\bwithout|\babsent|\bnever|\bnon|\bnegative|n't)[\s:,-]*$/;
+/** A negation word in the few words before a match ("no evidence of chest pain", "ruled out MI", "not given"). */
+const NEGATED_BEFORE = /(?:\b(?:no|not|nil|none|denies|denied|without|absent|never|non|negative|free\s+of|ruled\s+out|r\/o)\b|n't)[^.;\n"{}\[\]]{0,30}$/;
+const TIME_RE = /\b(?:[01]?\d|2[0-3]):[0-5]\d\b/g;
 /**
- * "Found in the record" = the suggestion appears VERBATIM in the record (after whitespace / case normalisation), at
- * word boundaries (so 80/120 is not found in 120/80, "aspirin 300 mg" is not found in "aspirin 300 mg/day"), and is
- * not negated there when the suggestion itself is not ("chest pain" is not found in "no chest pain"). Anything else —
- * paraphrase, merged facts, a dose or value from a different item — is "not found in the record" and needs the
- * clinician's check. This is a hint for the reviewer, never an approval.
+ * "Text match" = the suggestion's words appear VERBATIM in the record (after whitespace / case normalisation), at word
+ * boundaries (80/120 is not found in 120/80), NOT negated there ("chest pain" is not found in "no evidence of chest
+ * pain"), and every TIME the suggestion carries appears next to that match ("[14:00] Drug A given" is not found when
+ * the record says 08:00). 16 Dec 2026 (HOV-R18): times are no longer stripped and the negation window is wider.
+ * This is a hint for the reviewer, never an approval — the UI must say "text match only, verify context".
  */
 export function isSupportedByEvidence(line: string, evidence: string | undefined): boolean {
   if (!evidence) return false;
   const norm2 = (s: string) => s.toLowerCase().replace(/\\[nrt]/g, " ").replace(/\s+/g, " ").trim();
-  const core = norm2(String(line || "").replace(/^[✓□⚠\-•*\s]+/, "").replace(/\[[^\]]*\]/g, " "));
+  const raw = norm2(String(line || "").replace(/^[✓□⚠\-•*\s]+/, ""));
+  const times = raw.match(TIME_RE) || [];
+  const core = norm2(raw.replace(/\[[^\]]*\]/g, " ").replace(/^(?:at|@)\s*\d{1,2}[:.]\d{2}\s*/, ""));
   if (core.length < 2) return false;
   const ev = norm2(evidence);
-  const lineNegated = NEGATION.test(core.slice(0, 0)) || /^(?:no|not|nil|denies|without|absent|negative)\b/.test(core) || /\b(?:not|no|nil|without)\b/.test(core);
+  const lineNegated = /^(?:no|not|nil|denies|without|absent|negative)\b/.test(core) || /\b(?:not|no|nil|without)\b/.test(core);
   let from = 0;
   for (;;) {
     const i = ev.indexOf(core, from);
     if (i < 0) return false;
-    const before = ev[i - 1] || " ", after = ev[i + core.length] || " ";
-    const okBefore = !/[a-z0-9./]/.test(before), okAfter = !/[a-z0-9./]/.test(after);
-    const negatedThere = NEGATION.test(ev.slice(Math.max(0, i - 14), i));
-    if (okBefore && okAfter && (lineNegated || !negatedThere)) return true;
     from = i + 1;
+    const before = ev[i - 1] || " ", after = ev[i + core.length] || " ";
+    if (/[a-z0-9./]/.test(before) || /[a-z0-9./]/.test(after)) continue;
+    const negatedThere = NEGATION.test(ev.slice(Math.max(0, i - 14), i)) || NEGATED_BEFORE.test(ev.slice(Math.max(0, i - 50), i));
+    if (negatedThere && !lineNegated) continue;
+    if (times.length) {
+      const win = ev.slice(Math.max(0, i - 160), i + core.length + 160);
+      if (!times.every((t) => new RegExp(`(?<![0-9])${t.replace(/^0/, "0?")}(?![0-9])`).test(win))) continue;
+    }
+    return true;
   }
 }
 
@@ -378,18 +397,78 @@ export function isSupportedByEvidence(line: string, evidence: string | undefined
  * The sources are merged INDEPENDENTLY: a non-empty card.done never hides completed investigations.
  * "Ordered: …" entries are returned separately — they are orders, not completed treatment.
  */
-export function buildQuickPasteDone(input: { osh?: string[]; cardDone?: string[]; investigationNames?: string[] }): { done: string[]; orderedNotGiven: string[] } {
+/** Card "done" wording that is NOT a completed action (16 Dec 2026, HOV-R06). */
+const NOT_COMPLETED = /\b(?:withheld|with-held|held|on\s+hold|hold|not\s+(?:given|administered|done|started|performed)|omitted|cancel(?:l)?ed|refused|declined|deferred|contraindicated|stopped|discontinued|if\s+(?:needed|required|indicated)|prn|sos)\b/i;
+const STILL_TO_DO = /\b(?:to\s+be\s+(?:given|done|sent|started)|planned|plan\s+to|pending|awaiting|awaited|due|scheduled)\b/i;
+export function buildQuickPasteDone(input: { osh?: string[]; cardDone?: string[]; investigationNames?: string[] }): { done: string[]; orderedNotGiven: string[]; notCompleted: string[] } {
   const done: string[] = [];
   const orderedNotGiven: string[] = [];
+  const notCompleted: string[] = [];
   const osh = (input.osh || []).map(clean).filter(Boolean);
   if (osh.length) done.push(`OSH (before arrival): ${osh.join("; ")}`);
   (input.cardDone || []).forEach((d) => {
     const s = clean(d); if (!s) return;
     if (/^\s*ordered:/i.test(s)) orderedNotGiven.push(s.replace(/^\s*ordered:\s*/i, ""));
+    // A checkmark only for wording that does not say held / not given / cancelled / conditional / still to do.
+    else if (NOT_COMPLETED.test(s)) notCompleted.push(s);
+    else if (STILL_TO_DO.test(s)) orderedNotGiven.push(s);
     else done.push(`✓ ${s}`);
   });
   const have = done.join(" ").toLowerCase();
   const names = uniq((input.investigationNames || []).map(clean).filter(Boolean)).filter((n) => !have.includes(`✓ ${n.toLowerCase()}`));
   if (names.length) done.push(`✓ Investigations with result: ${names.join(", ")}`);
-  return { done, orderedNotGiven };
+  // Shown WITHOUT a checkmark and never as a task: what the card documents as held / not given / cancelled / conditional.
+  if (notCompleted.length) done.push(`• Not given / held / cancelled (as documented): ${notCompleted.join("; ")}`);
+  return { done, orderedNotGiven, notCompleted };
+}
+
+// ── 8. Medication administration status (16 Dec 2026, HOV-R05) ──────────────
+// Verification (IPSG check) and administration are DIFFERENT events. "Given" needs item-level evidence:
+// a given/administered status, a documented clock time in timeGiven, or a note that names this drug as given
+// when this is the ONLY dose of that drug (a note cannot confirm two doses). Held / cancelled / not given are never tasks.
+export type MedStatus = "given" | "ordered" | "held" | "cancelled" | "not_given" | "unknown";
+export interface MedLine { text: string; status: MedStatus; ipsgChecked: boolean; evidence: string }
+export interface MedBuckets { given: string[]; ordered: string[]; held: string[]; cancelled: string[]; notGiven: string[]; unknown: string[]; lines: MedLine[] }
+const escRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+export function classifyMedications(
+  treatments: Array<{ drugName?: string; dose?: string; route?: string; instruction?: string; timeGiven?: string; ipsgVerified?: boolean; status?: string }> | null | undefined,
+  notes?: Array<{ content?: string }> | null,
+): MedBuckets {
+  const out: MedBuckets = { given: [], ordered: [], held: [], cancelled: [], notGiven: [], unknown: [], lines: [] };
+  const list = (treatments || []).filter((t) => clean(t?.drugName));
+  const noteText = (notes || []).map((n) => clean(n?.content)).join("\n").toLowerCase();
+  const countByDrug = new Map<string, number>();
+  list.forEach((t) => { const k = clean(t.drugName).toLowerCase(); countByDrug.set(k, (countByDrug.get(k) || 0) + 1); });
+  for (const t of list) {
+    const drug = clean(t.drugName);
+    const dose = clean(t.dose), route = clean(t.route), instr = clean(t.instruction), tg = clean(t.timeGiven);
+    const st = clean(t.status).toLowerCase();
+    const desc = [drug, dose, route && `(${route})`, instr && `— ${instr}`].filter(Boolean).join(" ");
+    const isClock = /\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]m)?\b/i.test(tg) && !/not\s*given|hold|held/i.test(tg);
+    let status: MedStatus = "unknown";
+    let evidence = "administration not documented";
+    if (/^(?:given|administered|completed|done)$/.test(st)) { status = "given"; evidence = "status given"; }
+    else if (/^(?:held|withheld|hold|on hold)$/.test(st)) { status = "held"; evidence = "status held"; }
+    else if (/^(?:cancelled|canceled|discontinued|stopped)$/.test(st)) { status = "cancelled"; evidence = `status ${st}`; }
+    else if (/^(?:not given|not_given|omitted|refused)$/.test(st)) { status = "not_given"; evidence = `status ${st}`; }
+    else if (/\b(?:hold|held|withheld|avoid)\b/i.test(instr)) { status = "held"; evidence = "instruction says hold"; }
+    else if (/\b(?:cancel(?:l)?ed|discontinue[d]?|stop(?:ped)?)\b/i.test(instr)) { status = "cancelled"; evidence = "instruction says cancelled/stopped"; }
+    else if (/\bnot\s+given\b/i.test(instr) || /\bnot\s+given\b/i.test(tg)) { status = "not_given"; evidence = "documented not given"; }
+    else if (isClock) { status = "given"; evidence = `time given ${tg}`; }
+    else if (/^(?:ordered|pending|due|stat|to be given)$/.test(st) || /\b(?:to\s+be\s+given|pending|ordered|due|stat)\b/i.test(instr)) { status = "ordered"; evidence = "ordered, administration not documented"; }
+    else if (noteText) {
+      const d = escRe(drug.toLowerCase());
+      const negated = new RegExp(`(?:not\\s+given|withheld|held|hold|avoid|to\\s+be\\s+given|if\\s+needed)[^.\\n]{0,40}\\b${d}\\b|\\b${d}\\b[^.\\n]{0,40}(?:not\\s+given|withheld|held|hold|avoid|to\\s+be\\s+given|if\\s+needed)`, "i").test(noteText);
+      const given = new RegExp(`\\b${d}\\b[^.\\n]{0,40}\\b(?:was\\s+|is\\s+)?(?:given|administered|pushed|infused|started)\\b`, "i").test(noteText);
+      if (given && !negated) {
+        if ((countByDrug.get(drug.toLowerCase()) || 0) === 1) { status = "given"; evidence = "note documents this drug as given"; }
+        else evidence = "a note says this drug was given — which dose is not clear";
+      }
+    }
+    const line: MedLine = { text: status === "given" && isClock ? `${desc} at ${tg}` : desc, status, ipsgChecked: !!t.ipsgVerified, evidence };
+    out.lines.push(line);
+    const shown = line.text + (line.ipsgChecked && status !== "given" ? " (IPSG checked — administration not documented)" : status === "unknown" && evidence !== "administration not documented" ? ` (${evidence})` : "");
+    ({ given: out.given, ordered: out.ordered, held: out.held, cancelled: out.cancelled, not_given: out.notGiven, unknown: out.unknown } as Record<MedStatus, string[]>)[status].push(shown);
+  }
+  return out;
 }

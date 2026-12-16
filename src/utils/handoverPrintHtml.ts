@@ -36,23 +36,33 @@ export function cleanAgeSex(v: unknown): string {
   return /\d/.test(t) ? t : "Age/sex not documented";
 }
 
-const numbersOf = (s: string) => (s.match(/\d+(?:[./:]\d+)*/g) || []);
+/** "RR 20 on 5 L O2" → normalised observation pieces: "rr 20 on 5 l o2". Labels with two spellings share one name. */
+const obsPieces = (s: string): string[] =>
+  String(s || "")
+    .replace(/^\s*[•\-*]?\s*Vitals\s*:\s*/i, "")
+    .replace(/^@\s*[0-2]?\d:[0-5]\d(?:\s*[AP]M)?\s*·?\s*/i, "")
+    .split(/\s*(?:·|,|;|\||\n)\s*/)
+    .map((p) => p.toLowerCase().replace(/sp\s?o2|sats?|saturation/g, "spo2").replace(/pulse|heart rate|pr\b/g, "hr")
+      .replace(/resp(?:iratory)?\s*rate/g, "rr").replace(/temperature/g, "temp").replace(/[:=]/g, " ").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
 
 /**
  * Clean the assessment text for print:
  *  - an empty "(Dx: )" / "(Dx:)" label is removed (it carries no information);
- *  - a line that starts with "Vitals:" is dropped ONLY when every number in it already prints in the patient cell.
+ *  - a line that starts with "Vitals:" is dropped ONLY when every observation in it (label AND value AND any support /
+ *    time wording, e.g. "RR 20 on 5 L O2") already prints, exactly, in the patient cell. 16 Dec 2026 (HOV-R13): numbers
+ *    alone are never compared — "HR 20 · GRBS 5" does not cover "RR 20 on 5 L O2".
  */
 export function cleanAssessmentForPrint(text: string, vitals: string): string {
-  const inCell = new Set(numbersOf(String(vitals || "")));
+  const inCell = new Set(obsPieces(String(vitals || "")));
   return String(text || "")
     .replace(/\r/g, "")
     .replace(/[ \t]*\(\s*Dx\s*:?\s*\)/gi, "")
     .split("\n")
     .filter((line) => {
       if (!/^\s*[•\-*]?\s*Vitals\s*:/i.test(line)) return true;
-      const nums = numbersOf(line);
-      return !(nums.length > 0 && inCell.size > 0 && nums.every((n) => inCell.has(n)));
+      const pieces = obsPieces(line);
+      return !(pieces.length > 0 && inCell.size > 0 && pieces.every((p) => inCell.has(p)));
     })
     .join("\n")
     .replace(/\n{3,}/g, "\n\n")

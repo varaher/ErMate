@@ -81,6 +81,35 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
       }).filter(Boolean).join("; ")
     : "";
 
+  // 16 Dec 2026 (HOV-R19): arrays and nested structures are converted explicitly (str(array) used to give "").
+  const medsList = (v: any): string => Array.isArray(v)
+    ? v.map((m: any) => typeof m === "string" ? m : [str(m?.drugName), str(m?.dose), str(m?.route), str(m?.frequency)].filter(Boolean).join(" ")).filter((x: string) => x.trim()).join("; ")
+    : str(v);
+  const investigationResults = Array.isArray(p?.investigationResults)
+    ? p.investigationResults.map((r: any) => {
+        const n = str(r?.name).trim(); if (!n) return "";
+        const v = str(r?.value).trim();
+        const flag = str(r?.flag).trim() || (r?.isAbnormal ? "ABNORMAL" : "");
+        return `${n}: ${v ? `${v}${str(r?.unit) ? ` ${str(r.unit)}` : ""}` : "value not documented"}${flag ? ` [${flag}]` : ""}${str(r?.referenceRange) ? ` (ref ${str(r.referenceRange)})` : ""}`;
+      }).filter(Boolean).join("\n")
+    : "";
+  const investigationsOrdered = Array.isArray(p?.investigationsOrdered)
+    ? p.investigationsOrdered.map((o: any) => {
+        const n = str(o?.name).trim(); if (!n) return "";
+        return `${n} (${str(o?.status).trim() || "status not documented"}${str(o?.orderedAt) ? `, ordered ${str(o.orderedAt)}` : ""})`;
+      }).filter(Boolean).join("\n")
+    : "";
+  const primarySurveyFull = (["airway", "breathing", "circulation", "disability", "exposure"] as const).map((k) => {
+    const pa = p?.primaryAssessment || {};
+    const txt = str(pa?.[k]).trim();
+    const status = str(pa?.[`${k}Status`]).trim();
+    const nested = pa?.survey?.[k] && typeof pa.survey[k] === "object"
+      ? Object.entries(pa.survey[k]).map(([kk, vv]) => (vv === null || vv === undefined || vv === "" ? "" : `${kk} ${typeof vv === "object" ? JSON.stringify(vv) : String(vv)}`)).filter(Boolean).join(", ")
+      : "";
+    const body = [status && `status ${status}`, txt, nested && `(${nested})`].filter(Boolean).join("; ");
+    return body ? `${k.toUpperCase()}: ${body}` : "";
+  }).filter(Boolean).join("\n");
+
   const notes = str(p?.rawNotes) || str(p?.chronologicalNotes) ||
     (Array.isArray(p?.notes) ? p.notes.map((n: any) => str(n?.content)).filter(Boolean).join("\n") : "");
 
@@ -94,7 +123,9 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
     complaints: scrub(p?.complaints || p?.presentingComplaint || p?.patient?.presentingComplaint || card?.presentingComplaint),
     history: scrub(p?.history || p?.pmh || p?.sampleHistory?.pastHistory || card?.pmh),
     allergies: scrub(p?.allergies || p?.sampleHistory?.allergies),
-    medications: scrub(p?.medications || p?.sampleHistory?.medications),
+    medications: scrub(medsList(p?.medications) || medsList(p?.sampleHistory?.medications)),
+    investigationResults: scrub(investigationResults),
+    investigationsOrdered: scrub(investigationsOrdered),
     diagnosis: scrub(p?.provisionalPrimaryDiagnosis || p?.diagnosis || card?.diagnosis),
     vitals: scrub(vitals || card?.vitalsNow),
     investigations: scrub(investigations),
@@ -114,9 +145,7 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
     // 15 Dec 2026: each stays under its own label. SAMPLE "E" is never HOPI and never the presenting complaint.
     hopi: scrub(str(p?.sampleHistory?.hpi) || str(p?.historyOfPresentIllness)),
     sampleEvents: scrub(str(p?.sampleHistory?.events)),
-    primarySurvey: scrub((["airway", "breathing", "circulation", "disability", "exposure"] as const)
-      .map((k) => { const v = p?.primaryAssessment?.[k]; return typeof v === "string" && v.trim() ? `${k.toUpperCase()}: ${v.trim()}` : ""; })
-      .filter(Boolean).join("\n")),
+    primarySurvey: scrub(primarySurveyFull),
     consultantReview: scrub(str(p?.consultantReview?.reviewText)),
     progressNotes: scrub(str(p?.progressNotes)),
     treatmentNotes: scrub(str(p?.treatmentNotes)),
