@@ -136,13 +136,17 @@ export class FakeDoc {
 }
 
 class FakeQuery {
-  constructor(protected db: FakeFirestore, public path: string, protected filters: [string, string, any][] = [], protected lim = 0) {}
-  where(field: string, op: string, value: any) { return new FakeQuery(this.db, this.path, [...this.filters, [field, op, value]], this.lim); }
-  limit(n: number) { return new FakeQuery(this.db, this.path, this.filters, n); }
-  orderBy() { return this; }
+  constructor(protected db: FakeFirestore, public path: string, protected filters: [string, string, any][] = [], protected lim = 0,
+    protected byName = false, protected afterPath = "") {}
+  where(field: string, op: string, value: any) { return new FakeQuery(this.db, this.path, [...this.filters, [field, op, value]], this.lim, this.byName, this.afterPath); }
+  limit(n: number) { return new FakeQuery(this.db, this.path, this.filters, n, this.byName, this.afterPath); }
+  /** orderBy("__name__") sorts by document id (needed for paging); any other orderBy is ignored. */
+  orderBy(field?: any) { return String(field) === "__name__" ? new FakeQuery(this.db, this.path, this.filters, this.lim, true, this.afterPath) : this; }
+  /** startAfter(snapshot) — page after that document (document-id order). */
+  startAfter(snap: any) { return new FakeQuery(this.db, this.path, this.filters, this.lim, true, String(snap?.path || "")); }
   matches(): FakeSnap[] {
     const depth = this.path.split("/").length + 1;
-    let out = [...this.db.store.entries()]
+    let entries = [...this.db.store.entries()]
       .filter(([p]) => p.startsWith(this.path + "/") && p.split("/").length === depth)
       .filter(([, s]) => this.filters.every(([f, op, v]) => {
         const x = s.data[f];
@@ -150,8 +154,10 @@ class FakeQuery {
         if (op === "in") return Array.isArray(v) && v.includes(x);
         if (op === "array-contains") return Array.isArray(x) && x.includes(v);
         throw new Error(`fake query op not supported: ${op}`);
-      }))
-      .map(([p, s]) => new FakeSnap(this.db, p, clone(s.data)));
+      }));
+    if (this.byName) entries = entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    if (this.afterPath) entries = entries.filter(([p]) => p > this.afterPath);
+    let out = entries.map(([p, s]) => new FakeSnap(this.db, p, clone(s.data)));
     if (this.lim) out = out.slice(0, this.lim);
     return out;
   }

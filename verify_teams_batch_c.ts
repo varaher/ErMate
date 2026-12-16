@@ -75,7 +75,7 @@ function fakeDb(data: { teams: any[]; users: Record<string, any>; members: any[]
   ok(/teamId: resolvedHospitalId/.test(hod), "HOD approval keeps teamId and hospitalId the same");
   for (const ep of ['router.get("/role-requests"', 'router.post("/role-requests/create"', 'router.post("/role-requests/cancel"', 'router.post("/role-requests/decide"']) ok(routes.includes(ep), `endpoint ${ep}`);
   const decide = routes.slice(routes.indexOf('router.post("/role-requests/decide"'), routes.indexOf('router.post("/remove-member"'));
-  ok(/isTeamAdmin\(caller\)/.test(decide) && /This request is not in your team/.test(decide), "only admins of that team decide");
+  ok(/(isTeamAdmin|hasTeamAdminAuthority)\(caller\)/.test(decide) && /This request is not in your team/.test(decide), "only admins of that team decide"); // A01: approved-admin check
   ok(/You cannot decide your own request/.test(decide), "nobody approves their own request");
   ok(/no longer an active member of the team/.test(decide), "approval re-checks the doctor is still in the team");
 

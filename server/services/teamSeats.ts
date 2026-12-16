@@ -80,6 +80,8 @@ export function uncoveredDays(ownEnd: number, cycleStart: number, cycleEnd: numb
 /** Same rule as isTeamAdmin() in server/routes/team.routes.ts. */
 function isAdminMember(m: any): boolean {
   if (!m || !isActive(m.status)) return false;
+  // TEAM-A01 (16 Dec 2026): paying for the team is an admin action — the membership must be approved.
+  if (m.membershipVerified !== true) return false;
   if (m.isTeamAdmin === true || m.teamRole === "admin" || m.isAdmin === true) return true;
   return m.membershipVerified === true && HOD.has(String(m.role || "").trim().toLowerCase());
 }

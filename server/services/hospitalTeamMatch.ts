@@ -173,14 +173,34 @@ export async function liveSameNameTeams(db: any, nameKey: string, excludeTeamId?
   return out;
 }
 
-/** True when any old, name-only record (cases without workspaceType, old handover lists) carries one of these names. Fails CLOSED. */
+/** Page size and safety cap for the full legacy scan. Past the cap the answer is "yes" (fail closed). */
+export const LEGACY_SCAN_PAGE = 500;
+export const LEGACY_SCAN_MAX_PER_NAME = 100000;
+
+/**
+ * True when any old, name-only record (a case without workspaceType, or any record in the old handover
+ * collections) carries one of these hospital names. TEAM-A07 (16 Dec 2026, corrected): the WHOLE result set
+ * is scanned page by page — a name with many modern (team-id) cases can no longer hide an old one behind a
+ * fixed limit. Every name is checked (no cap on names). Fails CLOSED: an error, or a result set larger than
+ * the safety cap, counts as "records exist".
+ */
 export async function legacyNameRecordsExist(db: any, names: string[]): Promise<boolean> {
-  const list = [...new Set(names.map((n) => String(n || "").trim()).filter(Boolean))].slice(0, 20);
+  const list = [...new Set(names.map((n) => String(n || "").trim()).filter(Boolean))];
   for (const name of list) {
     for (const col of LEGACY_NAME_COLLECTIONS) {
       try {
-        const snap = await db.collection(col).where("hospital", "==", name).limit(25).get();
-        if (snap.docs.some((d: any) => col !== "cases" || !(d.data() || {}).workspaceType)) return true;
+        let last: any = null;
+        let scanned = 0;
+        for (;;) {
+          let q: any = db.collection(col).where("hospital", "==", name).orderBy("__name__");
+          if (last) q = q.startAfter(last);
+          const snap = await q.limit(LEGACY_SCAN_PAGE).get();
+          if (snap.docs.some((d: any) => col !== "cases" || !(d.data() || {}).workspaceType)) return true;
+          scanned += snap.docs.length;
+          if (snap.docs.length < LEGACY_SCAN_PAGE) break;
+          if (scanned >= LEGACY_SCAN_MAX_PER_NAME) return true;
+          last = snap.docs[snap.docs.length - 1];
+        }
       } catch {
         return true; // could not check → treat as present (privacy first)
       }

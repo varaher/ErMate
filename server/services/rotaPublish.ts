@@ -216,7 +216,12 @@ export const ROTA_MAX_WRITES = 450;
 export type RotaResult = { status: number; body: any };
 export interface RotaDeps { isTeamAdmin: (m: any) => boolean; isActiveStatus: (s: unknown) => boolean; now?: () => string }
 const activeVerified = (deps: RotaDeps, m: any) => !!m && deps.isActiveStatus(m.status) && m.membershipVerified === true;
-const teamOf = (m: any) => String(m?.teamId || m?.hospitalId || "").trim();
+// TEAM-A19 (16 Dec 2026): teamId and hospitalId that disagree give NO team (refused), never one of the two.
+const teamOf = (m: any) => {
+  const tid = String(m?.teamId || "").trim();
+  const hid = String(m?.hospitalId || "").trim();
+  return tid && hid && tid !== hid ? "" : (tid || hid);
+};
 
 async function prepareRota(db: any, read: (q: any) => Promise<any>, uid: string, caller: any, body: any, deps: RotaDeps): Promise<
   | { ok: false; res: RotaResult }

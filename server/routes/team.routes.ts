@@ -251,7 +251,8 @@ async function readActiveTeamCasesInTx(tx: any, teamId: string, legacyHospitalNa
   // rules accept: hospitalName / hospital / legacyHospitalNames), not just the team's hospital name.
   const names = [...new Set((Array.isArray(legacyHospitalNames) ? legacyHospitalNames : [legacyHospitalNames])
     .map((n) => String(n || "").trim()).filter(Boolean))];
-  for (const name of names.slice(0, 20)) {
+  // TEAM-A21 (16 Dec 2026): every alias is checked — no cap, so no name is ever skipped silently.
+  for (const name of names) {
     const legacy = await notDischarged(db.collection("cases").where("hospital", "==", name));
     for (const d of legacy.docs) {
       const x = d.data() || {};
@@ -264,8 +265,12 @@ async function readActiveTeamCasesInTx(tx: any, teamId: string, legacyHospitalNa
 /** TEAM-A21: the hospital NAMES a team's active members can open old (name-only) cases by. Read in the transaction. */
 async function teamLegacyHospitalNamesInTx(tx: any, teamId: string, extra: unknown[] = []): Promise<string[]> {
   const names = new Set<string>(extra.map((n) => String(n || "").trim()).filter(Boolean));
-  const snap = await tx.get(db.collection("team_members").where("hospitalId", "==", teamId));
-  for (const d of snap.docs) {
+  const byHospital = await tx.get(db.collection("team_members").where("hospitalId", "==", teamId));
+  const byTeam = await tx.get(db.collection("team_members").where("teamId", "==", teamId));
+  const seen = new Set<string>();
+  for (const d of [...byHospital.docs, ...byTeam.docs]) {
+    if (seen.has(d.id)) continue;
+    seen.add(d.id);
     const m = d.data() || {};
     if (!isActiveStatus(m.status) || m.membershipVerified !== true || memberTeamId(m) !== teamId) continue;
     for (const n of [m.hospitalName, m.hospital, ...(Array.isArray(m.legacyHospitalNames) ? m.legacyHospitalNames : [])]) {
@@ -389,7 +394,7 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can create invites." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
+      if (!hasTeamAdminAuthority(caller) || caller.membershipVerified !== true) {
         return res.status(403).json({ error: "Only Team Admins can create invites." });
       }
       callerHospitalId = memberTeamId(caller); // canonical team id (teamId, else hospitalId)
@@ -549,7 +554,7 @@ router.post("/revoke-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can revoke invites." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller) || caller.membershipVerified !== true || memberTeamId(caller) !== String(invite.teamId || invite.hospitalId || "")) {
+      if (!hasTeamAdminAuthority(caller) || caller.membershipVerified !== true || memberTeamId(caller) !== String(invite.teamId || invite.hospitalId || "")) {
         return res.status(403).json({ error: "You are not authorized to revoke invites for this team." });
       }
     }
@@ -620,7 +625,7 @@ router.post("/regenerate-invite", async (req: AuthRequest, res) => {
         return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
       }
       const caller = callerSnap.data!;
-      if (!isTeamAdmin(caller) || caller.membershipVerified !== true) {
+      if (!hasTeamAdminAuthority(caller) || caller.membershipVerified !== true) {
         return res.status(403).json({ error: "Only Team Admins can regenerate invites." });
       }
       callerHospitalId = memberTeamId(caller);
@@ -864,7 +869,7 @@ async function handleAcceptInvite(req: AuthRequest, res: any) {
       if (creatorStatus !== "active" && creatorStatus !== "active (joined)") {
         return res.status(400).json({ error: "Invite creator is not active." });
       }
-      if (!isTeamAdmin(creator)) {
+      if (!hasTeamAdminAuthority(creator)) {
         return res.status(400).json({ error: "Invite creator does not have Team Admin role." });
       }
       const creatorTeamId = memberTeamId(creator); // TEAM-A19
@@ -1551,7 +1556,7 @@ router.post("/approve-member", async (req: AuthRequest, res) => {
         const caller =
           callerSnap.data()!;
 
-        if (!isTeamAdmin(caller)) {
+        if (!hasTeamAdminAuthority(caller)) {
           throw new Error(
             "Only Team Admins can approve members."
           );
@@ -1841,7 +1846,7 @@ router.post("/update-role", async (req: AuthRequest, res) => {
 
         caller = callerSnap.data()!;
 
-        if (!isTeamAdmin(caller)) {
+        if (!hasTeamAdminAuthority(caller)) {
           throw new Error(
             "Only Team Admins can change roles."
           );
@@ -2071,7 +2076,7 @@ if (
         return res.status(403).json({ error: "Only Team Admins can decline members." });
       }
       const caller = callerSnap.data()!;
-      if (!isTeamAdmin(caller)) {
+      if (!hasTeamAdminAuthority(caller)) {
         return res.status(403).json({ error: "Only Team Admins can decline members." });
       }
       const callerTeamId = memberTeamId(caller); // TEAM-A19: conflicting ids → "" → refused
@@ -2204,6 +2209,11 @@ const memberTeamId = (m: any) => {
   return tid || hid;
 };
 
+// TEAM-A01 (16 Dec 2026): Team Admin AUTHORITY, used for every admin-authorised action — not just an admin
+// flag: the membership must be active AND approved (membershipVerified) AND point to one clear team (A19).
+// isTeamAdmin() alone is kept only for reading flags (counts, flag clean-up, labels).
+const hasTeamAdminAuthority = (m: any) => !!m && isTeamAdmin(m) && m.membershipVerified === true && memberTeamId(m) !== "";
+
 // GET /role-requests → { mine, toReview, canReview }
 router.get("/role-requests", async (req: AuthRequest, res) => {
   try {
@@ -2215,7 +2225,7 @@ router.get("/role-requests", async (req: AuthRequest, res) => {
       .filter(r => r.status === "pending")
       .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))[0] || null;
 
-    const canReview = !!me && isTeamAdmin(me);
+    const canReview = !!me && hasTeamAdminAuthority(me) // TEAM-A01/A19: approved admin with one clear team;
     let toReview: any[] = [];
     if (canReview) {
       const teamId = memberTeamId(me);
@@ -2254,6 +2264,12 @@ router.post("/role-requests/create", async (req: AuthRequest, res) => {
     if (String(me.role || "").trim().toLowerCase() === requestedRole) {
       return res.status(400).json({ error: "That is already your role." });
     }
+    // TEAM-A19 (16 Dec 2026): a request must belong to ONE clear, approved team. A record with no team id, or
+    // with teamId and hospitalId pointing to different teams, is refused (it would reach the wrong admins).
+    const myTeamId = memberTeamId(me);
+    if (!myTeamId || me.membershipVerified !== true) {
+      return res.status(409).json({ code: "TEAM_ID_CONFLICT", error: "Your team record needs fixing before you can request a role change. Please contact ErMate support." });
+    }
 
     // One pending request per doctor: an older pending one is replaced.
     const oldSnap = await db.collection("roleChangeRequests").where("requestedBy", "==", uid).get();
@@ -2271,7 +2287,7 @@ router.post("/role-requests/create", async (req: AuthRequest, res) => {
       requestedRole: requestedRoleRaw,
       reason,
       status: "pending",
-      teamId: memberTeamId(me),
+      teamId: myTeamId,
       hospital: me.hospitalName || me.hospital || "",
       createdAt: now,
       updatedAt: now,
@@ -2322,6 +2338,8 @@ router.post("/role-requests/decide", async (req: AuthRequest, res) => {
       const r = reqSnap.data() as any;
       if (r.status !== "pending") throw new Error("This request is no longer pending.");
       if (r.requestedBy === callerUid) throw new Error("You cannot decide your own request.");
+      // TEAM-A19: a request with no team id can never be matched to a team ("" === "" must not pass).
+      if (!String(r.teamId || "").trim()) throw new Error("This request has no team. Ask the doctor to send it again.");
 
       const targetRef = db.collection("team_members").doc(String(r.requestedBy));
       const targetSnap = await tx.get(targetRef);
@@ -2330,7 +2348,7 @@ router.post("/role-requests/decide", async (req: AuthRequest, res) => {
       if (!isAdmin) {
         const callerSnap = await tx.get(callerRef);
         const caller = callerSnap.exists ? callerSnap.data()! : null;
-        if (!caller || !isTeamAdmin(caller)) throw new Error("Only Team Admins can decide role requests.");
+        if (!caller || !hasTeamAdminAuthority(caller)) throw new Error("Only Team Admins can decide role requests.");
         if (memberTeamId(caller) !== String(r.teamId || "")) throw new Error("This request is not in your team.");
       }
 
@@ -2475,7 +2493,7 @@ router.post("/remove-member", async (req: AuthRequest, res) => {
         const caller =
           callerSnap.data()!;
 
-        if (!isTeamAdmin(caller)) {
+        if (!hasTeamAdminAuthority(caller)) {
           throw new Error(
             "Only Team Admins can remove members."
           );
@@ -3002,7 +3020,7 @@ if (
       };
     }
 
-    const callerIsAdmin = isTeamAdmin(member) || isPlatformAdminReq(req);
+    const callerIsAdmin = hasTeamAdminAuthority(member) || isPlatformAdminReq(req);
 
     // Fetch team members
     // TEAM-12 (2 Dec 2026): only the canonical team id. The old fallback to the hospital NAME on a
@@ -3215,54 +3233,52 @@ router.post("/update-team", async (req: AuthRequest, res) => {
       return { updates, previousCapacity, unchanged: false };
     });
 
-    // TEAM-A22 (15 Dec 2026, made revision-safe 16 Dec 2026): member copies are built from the team record AS
-    // IT IS NOW (read after the transaction) and carry its settingsRevision. Each member is then updated in
-    // its own small transaction that re-reads the team: if a newer save has landed (revision moved on) this
-    // older sync stops — the newer save writes the copies — and a member who moved to another team is
-    // skipped. Saving again ("Nothing changed") repairs copies that failed last time.
+    // TEAM-A22 (15 Dec 2026; corrected 16 Dec 2026): each member is updated in its OWN transaction that reads
+    // the authoritative settings — teams/{id} (name, department, hospital, settingsRevision) and
+    // hospital_shifts/{id} (bed capacity) — together with the member record, and builds the copy from that
+    // read. A newer save landing mid-sync makes the transaction retry with the newer values, so a copy can
+    // never be older than the settings at the moment it is written, and name + capacity always come from the
+    // same moment. Each copy records the revision it was built from. A member who moved is skipped.
+    // Saving again ("Nothing changed") repairs copies that failed last time.
     const updates = result.updates;
     let membersUpdated = 0;
     let mirrorsComplete = true;
-    let superseded = false;
+    const superseded = false; // kept in the reply for older app versions; copies are always the newest now
     try {
-      const [teamNow, shiftNow] = await Promise.all([teamRef.get(), shiftRef.get()]);
-      const t = teamNow.exists ? teamNow.data() || {} : {};
-      const sh = shiftNow.exists ? shiftNow.data() || {} : {};
-      const rev = Number(t.settingsRevision) || 0;
-      const memberPatch: any = {};
-      if (t.teamName) memberPatch.teamName = String(t.teamName);
-      if (t.department) memberPatch.department = String(t.department);
-      if (t.hospitalName) { memberPatch.hospitalName = String(t.hospitalName); memberPatch.hospital = String(t.hospitalName); }
-      const userPatch: any = { ...memberPatch };
-      const capNow = Number(sh.erPhysicalBedCapacity);
-      if (Number.isInteger(capNow) && capNow > 0) userPatch.erPhysicalBedCapacity = capNow;
-
-      if (Object.keys(userPatch).length > 0) {
-        const [byHospital, byTeam] = await Promise.all([
-          db.collection("team_members").where("hospitalId", "==", teamId).get(),
-          db.collection("team_members").where("teamId", "==", teamId).get()
-        ]);
-        const seen = new Set<string>();
-        const ids = [...byHospital.docs, ...byTeam.docs].map((d: any) => d.id).filter((id: string) => (seen.has(id) ? false : (seen.add(id), true)));
-        for (const memberUid of ids) {
-          const outcome = await db.runTransaction(async (tx) => {
-            const ts = await tx.get(teamRef);
-            const ms = await tx.get(db.collection("team_members").doc(memberUid));
-            if ((Number(ts.data()?.settingsRevision) || 0) !== rev) return "superseded";
-            const m = ms.exists ? ms.data() || {} : null;
-            // Only records that still belong to THIS team (a member may have moved since the query).
-            if (!m || memberTeamId(m) !== teamId) return "skipped";
-            const now = nowIso();
-            if (Object.keys(memberPatch).length > 0) tx.set(ms.ref, { ...memberPatch, teamSettingsRevision: rev, updatedAt: now }, { merge: true });
-            if (isActiveStatus(m.status)) {
-              tx.set(db.collection("users").doc(memberUid), { ...userPatch, updatedAt: now }, { merge: true });
-              return "updated";
-            }
-            return "member_only";
-          });
-          if (outcome === "superseded") { superseded = true; break; }
-          if (outcome === "updated") membersUpdated++;
-        }
+      const [byHospital, byTeam] = await Promise.all([
+        db.collection("team_members").where("hospitalId", "==", teamId).get(),
+        db.collection("team_members").where("teamId", "==", teamId).get()
+      ]);
+      const seen = new Set<string>();
+      const ids = [...byHospital.docs, ...byTeam.docs].map((d: any) => d.id).filter((id: string) => (seen.has(id) ? false : (seen.add(id), true)));
+      for (const memberUid of ids) {
+        const outcome = await db.runTransaction(async (tx) => {
+          const ts = await tx.get(teamRef);
+          const ss = await tx.get(shiftRef);
+          const ms = await tx.get(db.collection("team_members").doc(memberUid));
+          const m = ms.exists ? ms.data() || {} : null;
+          // Only records that still belong to THIS team (a member may have moved since the query).
+          if (!m || memberTeamId(m) !== teamId || !ts.exists) return "skipped";
+          const t = ts.data() || {};
+          const sh = ss.exists ? ss.data() || {} : {};
+          const rev = Number(t.settingsRevision) || 0;
+          const memberPatch: any = {};
+          if (t.teamName) memberPatch.teamName = String(t.teamName);
+          if (t.department) memberPatch.department = String(t.department);
+          if (t.hospitalName) { memberPatch.hospitalName = String(t.hospitalName); memberPatch.hospital = String(t.hospitalName); }
+          const userPatch: any = { ...memberPatch };
+          const capNow = Number(sh.erPhysicalBedCapacity);
+          if (Number.isInteger(capNow) && capNow > 0) userPatch.erPhysicalBedCapacity = capNow;
+          if (Object.keys(userPatch).length === 0) return "skipped";
+          const now = nowIso();
+          tx.set(ms.ref, { ...memberPatch, teamSettingsRevision: rev, updatedAt: now }, { merge: true });
+          if (isActiveStatus(m.status)) {
+            tx.set(db.collection("users").doc(memberUid), { ...userPatch, teamSettingsRevision: rev, updatedAt: now }, { merge: true });
+            return "updated";
+          }
+          return "member_only";
+        });
+        if (outcome === "updated") membersUpdated++;
       }
     } catch (mirrorErr: any) {
       mirrorsComplete = false;
@@ -3370,7 +3386,7 @@ router.post("/set-team-admin", async (req: AuthRequest, res) => {
       if (!isAdmin) {
         const callerSnap = await tx.get(callerRef);
         const caller = callerSnap.exists ? callerSnap.data()! : null;
-        if (!caller || !isTeamAdmin(caller)) {
+        if (!caller || !hasTeamAdminAuthority(caller)) {
           throw new Error("Only Team Admins can appoint admins.");
         }
         if (!teamId || memberTeamId(caller) !== teamId) {
@@ -3460,7 +3476,7 @@ router.post("/set-rota-manager", async (req: AuthRequest, res) => {
       if (!isAdmin) {
         const callerSnap = await tx.get(callerRef);
         const caller = callerSnap.exists ? callerSnap.data()! : null;
-        if (!caller || !isTeamAdmin(caller) || caller.membershipVerified !== true) {
+        if (!caller || !hasTeamAdminAuthority(caller) || caller.membershipVerified !== true) {
           throw new Error("Only Team Admins can assign Rota Manager permissions.");
         }
         if (!teamId || memberTeamId(caller) !== teamId) {
@@ -3563,6 +3579,9 @@ router.post("/verify-team", async (req: AuthRequest, res) => {
 });
 
 // ── POST /create-team (WhatsApp-Style Team Creation) ────────────────────────
+const LEGACY_RECORDS_REVIEW_MESSAGE = (name: string) =>
+  `Another hospital named "${name}" already uses ErMate Teams, and older records saved under this hospital name still need to be moved to the right team. To keep patient records private, please contact ErMate support to create your team.`;
+
 const handleCreateTeam = async (req: AuthRequest, res: any) => {
   try {
     const uid = req.user!.uid;
@@ -3634,10 +3653,7 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
     {
       const sameName = await liveSameNameTeams(db, myHospital.nameKey);
       if (sameName.length > 0 && await legacyNameRecordsExist(db, [rawHospitalName, ...sameName.map((t) => t.hospitalName)])) {
-        return res.status(409).json({
-          code: "LEGACY_RECORDS_REVIEW",
-          error: `Another hospital named "${rawHospitalName}" already uses ErMate Teams, and older records saved under this hospital name still need to be moved to the right team. To keep patient records private, please contact ErMate support to create your team.`,
-        });
+        return res.status(409).json({ code: "LEGACY_RECORDS_REVIEW", error: LEGACY_RECORDS_REVIEW_MESSAGE(rawHospitalName) });
       }
     }
 
@@ -3657,9 +3673,19 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
 
     await db.runTransaction(async (tx) => {
       const deadTeamIds = new Set<string>();
+      // TEAM-A07 (16 Dec 2026): the privacy check is repeated HERE, on the same reservation doc this create
+      // writes. Two doctors of same-name hospitals creating at the same moment both write it, so the second
+      // transaction is retried and then sees the first team: it is refused while name-only records exist.
+      const sameNameLive: string[] = [];
       for (const lockRef of lockRefs) {
         const lockSnap = await tx.get(lockRef);
         if (!lockSnap.exists) continue;
+        const allEntries = lockSnap.data()?.teams && typeof lockSnap.data().teams === "object" ? lockSnap.data().teams : {};
+        for (const [otherId, e] of Object.entries<any>(allEntries)) {
+          if (otherId === uniqueTeamId || String(e?.nameKey || "") !== String(myHospital.nameKey || "")) continue;
+          const h = await tx.get(db.collection("team_members").where("hospitalId", "==", otherId));
+          if (h.docs.some((d: any) => isActiveStatus(d.data()?.status))) sameNameLive.push(String(e?.hospitalName || rawHospitalName));
+        }
         for (const entry of conflictingLockEntries(myHospital, lockSnap.data())) {
           const holders = await tx.get(db.collection("team_members").where("hospitalId", "==", entry.teamId));
           const live = holders.docs.some((d: any) => isActiveStatus(d.data()?.status));
@@ -3670,6 +3696,11 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
           err.teamId = entry.teamId;
           throw err;
         }
+      }
+      if (sameNameLive.length > 0 && await legacyNameRecordsExist(db, [rawHospitalName, ...sameNameLive])) {
+        const err: any = new Error(LEGACY_RECORDS_REVIEW_MESSAGE(rawHospitalName));
+        err.code = "LEGACY_RECORDS_REVIEW";
+        throw err;
       }
 
       const existingSnap = await tx.get(memberRef);
@@ -3799,6 +3830,9 @@ const handleCreateTeam = async (req: AuthRequest, res: any) => {
       verificationStatus: "unverified"
     });
   } catch (error: any) {
+    if (error?.code === "LEGACY_RECORDS_REVIEW") {
+      return res.status(409).json({ code: "LEGACY_RECORDS_REVIEW", error: error.message });
+    }
     if (error?.code === "HOSPITAL_TEAM_EXISTS") {
       return res.status(409).json({
         code: "HOSPITAL_TEAM_EXISTS",
@@ -3939,7 +3973,7 @@ router.get("/rota/duties", async (req: AuthRequest, res) => {
       .filter((d) => Date.parse(String(d.endIso)) > startMs && Date.parse(String(d.startIso)) < endMs) // overlaps the range (overnight / month edges included)
       .sort((a, b) => Date.parse(String(a.startIso)) - Date.parse(String(b.startIso)))
       .map((d) => ({ id: String(d.id), doctorEmail: String(d.doctorEmail || ""), doctorUid: String(d.doctorUid || ""), shiftType: String(d.shiftType || "Shift"), startIso: String(d.startIso), endIso: String(d.endIso) }));
-    return res.json({ duties, teamId, canEdit: isTeamAdmin(me) || me?.isRotaManager === true || me?.rotaManager === true });
+    return res.json({ duties, teamId, canEdit: canOverrideDuty(me) });
   } catch (error: any) {
     console.error("Error loading team duties:", error);
     return res.status(500).json({ error: "Could not load the rota." });
@@ -3957,7 +3991,7 @@ const calLinkId = (teamId: string, assignmentId: string, owner: string) => creat
 async function rotaEditor(uid: string) {
   const snap = await db.collection("team_members").doc(uid).get();
   const me = snap.exists ? snap.data() || {} : null;
-  const ok = !!me && isActiveStatus(me.status) && me.membershipVerified === true && (isTeamAdmin(me) || me.isRotaManager === true || me.rotaManager === true);
+  const ok = !!me && isActiveStatus(me.status) && me.membershipVerified === true && canOverrideDuty(me);
   return ok ? memberTeamId(me) : "";
 }
 
@@ -4134,7 +4168,9 @@ async function dutyBoardCaller(uid: string) {
   const teamId = me && isActiveStatus(me.status) && me.membershipVerified === true ? memberTeamId(me) : "";
   return { me, teamId };
 }
-const canOverrideDuty = (m: any) => isTeamAdmin(m) || m?.isRotaManager === true || m?.rotaManager === true;
+// TEAM-A01 (16 Dec 2026): admin / HOD / Rota Manager power needs an active, APPROVED membership in one clear team.
+const canOverrideDuty = (m: any) => !!m && isActiveStatus(m.status) && m.membershipVerified === true && memberTeamId(m) !== ""
+  && (isTeamAdmin(m) || m?.isRotaManager === true || m?.rotaManager === true);
 const overrideDocId = (teamId: string, uid: string) => `${teamId}__${uid}`.replace(/\//g, "_");
 
 router.get("/duty-board", async (req: AuthRequest, res) => {

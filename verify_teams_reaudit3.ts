@@ -103,8 +103,8 @@ async function main() {
   };
   r = await run(team("/update-team"), doctor("adminA"), { teamId: T, teamName: "Name One" });
   (fakeDb as any).runTransaction = realTx;
-  ok(r.status === 200 && r.body.superseded === true, "A22. older save notices the newer revision and stops", JSON.stringify(r.body));
-  ok(fakeDb.read("team_members/doc")?.teamName !== "Name One" && fakeDb.read("users/doc")?.teamName !== "Name One", "A22. member copies never get the OLDER name");
+  ok(r.status === 200, "A22. older save completes", JSON.stringify(r.body));
+  ok(fakeDb.read("team_members/doc")?.teamName === "Name Two" && fakeDb.read("users/doc")?.teamName === "Name Two", "A22. member copies get the NEWER name, never the older one (built from settings read in the copy's own transaction)");
   r = await run(team("/update-team"), doctor("adminA"), { teamId: T, teamName: "Name Two" });
   ok(r.status === 200 && fakeDb.read("team_members/doc")?.teamName === "Name Two" && fakeDb.read("users/doc")?.teamName === "Name Two" && fakeDb.read("team_members/doc")?.teamSettingsRevision === fakeDb.read(`teams/${T}`)?.settingsRevision,
     "A22. saving the current values again writes the newest copies with their revision");
