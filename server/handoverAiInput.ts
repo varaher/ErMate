@@ -111,7 +111,20 @@ export function toSafeHandoverAiInput(p: any): Record<string, string> {
     plannedDisposition: scrub([str(p?.dispositionDetails?.dispositionType), str(p?.dispositionAndPlan?.destinationUnit)].filter(Boolean).join(" ")),
     managementPlan: scrub(str(p?.dispositionAndPlan?.managementPlan)),
     secondaryAssessment: scrub(str(p?.secondaryAssessment)),
+    // 15 Dec 2026: each stays under its own label. SAMPLE "E" is never HOPI and never the presenting complaint.
+    hopi: scrub(str(p?.sampleHistory?.hpi) || str(p?.historyOfPresentIllness)),
+    sampleEvents: scrub(str(p?.sampleHistory?.events)),
+    primarySurvey: scrub((["airway", "breathing", "circulation", "disability", "exposure"] as const)
+      .map((k) => { const v = p?.primaryAssessment?.[k]; return typeof v === "string" && v.trim() ? `${k.toUpperCase()}: ${v.trim()}` : ""; })
+      .filter(Boolean).join("\n")),
+    consultantReview: scrub(str(p?.consultantReview?.reviewText)),
+    progressNotes: scrub(str(p?.progressNotes)),
     treatmentNotes: scrub(str(p?.treatmentNotes)),
+    // 16 Dec 2026: structured secondary survey, lines/devices, condition at shift and addendum, each under its own name.
+    secondarySurvey: scrub(Object.keys(p?.secondarySurvey || {}).map((k) => { const v = str((p.secondarySurvey as any)[k]); return v ? `${k}: ${v}` : ""; }).filter(Boolean).join("\n")),
+    devices: scrub(Object.keys(p?.adjuncts || {}).map((k) => { const v = str((p.adjuncts as any)[k]); return v ? `${k}: ${v}` : ""; }).filter(Boolean).join("\n")),
+    conditionAtShift: scrub(str(p?.conditionAtShift)),
+    addendumNotes: scrub(str(p?.addendumNotes)),
     outsideHospitalTreatment: scrub(joinLines(card?.outsideHospitalTreatment)),
     rawNotes: scrub(notes),
   };

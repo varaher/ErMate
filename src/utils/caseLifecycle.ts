@@ -14,8 +14,8 @@
  *    but remain retrievable and viewable in Case Log / history.
  */
 
-import type { ClinicalCase } from "../types.ts";
-import { getCasePendingStatus } from "./caseHelper.ts";
+import { ClinicalCase } from "../types";
+import { getCasePendingStatus } from "./caseHelper";
 
 export const INCOMPLETE_CASE_ARCHIVE_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
 
@@ -178,15 +178,31 @@ export function isBoardingForHandover(c: ClinicalCase): boolean {
   return status === "Active" || status === "Triage";
 }
 
-/** Final handover list rule: eligible, or boarding, or added by hand — minus anything the doctor removed or that has since left. */
+/**
+ * Explicit end-of-stay: archived, a terminal status or a terminal disposition. Checked FIRST, so neither a manual
+ * "Include" nor boarding can bring such a patient back.
+ */
+export function hasLeftTheEr(c: ClinicalCase): boolean {
+  if (!c) return true;
+  if (c.archivedAt || (c as any).isArchived) return true;
+  const status = String(c.status || "").trim().toLowerCase();
+  if (["discharged", "transferred", "completed", "archived", "deceased", "death", "lama", "absconded", "departed"].includes(status)) return true;
+  const disp = String(c.dispositionDetails?.dispositionType || "").trim().toLowerCase();
+  return ["discharge", "lama", "absconded", "death"].includes(disp);
+}
+
+/**
+ * Final handover list rule. Order matters: (1) a patient who has left the ER is never listed, forced or not;
+ * (2) the doctor's own removal; (3) normally eligible / boarding (admission or referral decided, still Active);
+ * (4) manual inclusion only when there is a known reason the patient may still be here.
+ */
 export function isOnHandoverList(c: ClinicalCase, forcedIds: string[], removedIds: string[], now = new Date()): boolean {
   if (!c || !c.id) return false;
+  if (hasLeftTheEr(c)) return false;
   if (removedIds.includes(c.id)) return false;
   if (isCaseHandoverEligible(c, now) || isBoardingForHandover(c)) return true;
   if (!forcedIds.includes(c.id)) return false;
-  // A patient added by hand who has since left (discharged, LAMA, death, archived) drops off again.
-  const why = handoverLeftOutReason(c, now);
-  return !why || why.mayStillBeHere;
+  return handoverLeftOutReason(c, now)?.mayStillBeHere === true;
 }
 
 export function isRecentForHandoverReview(c: ClinicalCase, now = new Date(), hours = 36): boolean {

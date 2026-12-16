@@ -52,7 +52,13 @@ const src = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
 t("handover list uses the shared rule (eligible / boarding / doctor-added, minus removed)", () => assert.ok(/isOnHandoverList\(c, forcedHandoverIds, removedHandoverIds\)/.test(src) && src.includes('data-testid="handover-boarding"')));
 t("amber list with Include button is rendered", () => assert.ok(src.includes('data-testid="handover-left-out"') && /Include\s*<\/button>/.test(src)));
 t("Include only adds to the list (no clinical data changed)", () => assert.ok(/setForcedHandoverIds\(\(prev\) => \(prev\.includes\(c\.id\)/.test(src)));
-t("Word sheet writes one paragraph per line", () => assert.ok(src.includes("One <p> per line")));
-t("bed-only: Word sheet hides a 'Not documented' / 'Bed N' name", () => assert.ok(src.includes("!isBedOnlyName(row.name)")));
+import { buildHandoverWordBody } from "./src/utils/handoverPrintHtml.ts";
+const wordHtml = buildHandoverWordBody([[{ id: "a", bed: "Bed 7", name: "Bed 7", ageGender: "45M", complaints: "Chest pain\nHOPI: 2 h", assessment: "ASSESSMENT\nline one\nline two" }]], "H", { date: "d", from: "f", to: "t", time: "x" });
+t("Word sheet writes one paragraph per line", () => { assert.ok(/<p[^>]*>Chest pain<\/p><p[^>]*>HOPI: 2 h<\/p>/.test(wordHtml)); assert.ok(/<p[^>]*>line one<\/p><p[^>]*>line two<\/p>/.test(wordHtml)); });
+t("bed-only: Word sheet hides a 'Not documented' / 'Bed N' name", () => {
+  const h = buildHandoverWordBody([[{ bed: "Bed 7", name: "Bed 7" }, { bed: "Bed 8", name: "Unidentified patient" }]], "H", { date: "d", from: "f", to: "t", time: "x" });
+  assert.equal((h.match(/Bed 7/g) || []).length, 2 /* patient cell + band label, never a second "name" line */);
+  assert.ok(!/Unidentified patient/.test(h));
+});
 
 process.exit(fails ? 1 : 0);

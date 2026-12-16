@@ -4,7 +4,7 @@ import fs from "node:fs";
 import {
   investigationLine, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows, estimateRowHeight, isPlaceholderResult, isSupportedByEvidence, buildEvidenceText, buildQuickPasteDone,
 } from "./src/utils/handoverModel.ts";
-import { applyRefinedRows, mergeRefinedField, hasDocumentedResult } from "./src/utils/handoverAssessment.ts";
+import { applyRefinedRows, mergeRefinedField, hasDocumentedResult, collectRefinementSuggestions, acceptSuggestion } from "./src/utils/handoverAssessment.ts";
 import { toSafeHandoverAiInput } from "./server/handoverAiInput.ts";
 
 let pass = 0;
@@ -92,16 +92,24 @@ t("allergy is read; nothing is invented when fields are empty", () => {
   const e = readCasePlan({ id: "x" } as any);
   assert.deepEqual([e.done, e.toBeDone, e.differentials, e.allergy], [[], [], [], ""]);
 });
-t("investigationsOrdered is routed by documented status and reconciled with results; unknown stays unknown", () => {
+t("investigations are routed per INSTANCE by documented status; nothing is reconciled by test name", () => {
   const p = readCasePlan({
     ...baseCase,
-    investigations: [{ id: "1", testName: "ECG", result: "NSR" }],
-    investigationsOrdered: [{ name: "CT brain" }, { name: "Echo", status: "ordered" }, { name: "ECG" }, { name: "VBG", status: "reviewed" }, { name: "Troponin", status: "resulted" }],
+    investigations: [{ id: "1", testName: "Troponin", result: "Negative", resultTime: "08:00" }, { id: "2", testName: "ECG", status: "performed", result: "" }],
+    investigationsOrdered: [{ name: "CT brain" }, { name: "Echo", status: "ordered", orderedAt: "11:00" }, { name: "Troponin", status: "ordered", orderedAt: "11:00" }, { name: "VBG", status: "reviewed" }, { name: "USG abdomen", status: "resulted" }],
   });
-  const todo = p.toBeDone.join("\n");
-  assert.match(todo, /CT brain — listed, result not documented/); assert.match(todo, /Echo — ordered/);
-  assert.ok(!/ECG|VBG|Troponin/.test(todo), "completed / reviewed investigation under To Be Done");
-  for (const n of ["ECG", "VBG", "Troponin"]) assert.ok(p.doneInvestigationNames.includes(n), n);
+  const todo = p.toBeDone.join("\n"), done = p.done.join("\n"), unk = p.listedUnknown.join("\n");
+  assert.match(todo, /Echo — ordered \[11:00\]/);
+  assert.match(todo, /Troponin — ordered \[11:00\]/, "an earlier troponin RESULT removed the later troponin ORDER");
+  assert.ok(p.doneInvestigationNames.includes("Troponin"));
+  assert.match(unk, /CT brain — investigation status not documented/); assert.ok(!/CT brain/.test(todo + done));
+  assert.match(done, /ECG — performed, result not documented/); assert.ok(!p.doneInvestigationNames.includes("ECG"), "performed treated as resulted");
+  assert.match(done, /VBG — reviewed, findings not documented/); assert.match(done, /USG abdomen — resulted, value not documented/);
+  assert.ok(!/VBG|USG/.test(todo));
+});
+t("an explicitly documented pending investigation survives an earlier result with the same name", () => {
+  const p = readCasePlan({ ...baseCase, investigations: [{ id: "1", testName: "CBC", result: "Hb 12.9" }], dispositionAndPlan: { pendingInvestigations: ["CBC"] } });
+  assert.ok(p.toBeDone.some((x) => /Pending investigations \(as documented\): CBC/.test(x)));
 });
 t("consultant review is never truncated", () => {
   const long = "Advise " + Array.from({ length: 60 }, (_, i) => `step${i}`).join(", ") + ". Review in 4 hours.";
@@ -111,51 +119,49 @@ t("consultant review is never truncated", () => {
 
 // ── AI merge: add, never replace ──────────────────────────────────────────
 const EV = (o: any) => buildEvidenceText(o);
-t("AI cannot replace documented text", () => {
+t("FAIL CLOSED: mergeRefinedField never changes a field — documented, empty or 'Not documented'", () => {
   assert.equal(mergeRefinedField("assessment", "Sepsis, lactate 4.1", "Possible infection", "x"), "Sepsis, lactate 4.1");
-  assert.equal(mergeRefinedField("complaints", "Chest pain x 2h", "Chest discomfort", "x"), "Chest pain x 2h");
+  assert.equal(mergeRefinedField("complaints", "No chest pain", "Chest pain", "chest pain"), "No chest pain");
+  assert.equal(mergeRefinedField("planDone", "", "Aspirin given", "aspirin not given"), "");
+  assert.equal(mergeRefinedField("vitals", "BP 120/80", "BP 80/120", "bp 120/80"), "BP 120/80");
+  assert.equal(mergeRefinedField("history", "Not documented", "T2DM", "t2dm"), "Not documented");
 });
-t("AI fills an empty / 'Not documented' field ONLY with text traceable to the record", () => {
-  const ev = EV({ history: "T2DM, hypertension" });
-  assert.equal(mergeRefinedField("history", "", "T2DM", ev), "T2DM");
-  assert.equal(mergeRefinedField("history", "Not documented", "T2DM", ev), "T2DM");
-  assert.equal(mergeRefinedField("history", "", "Coronary artery disease with stent", ev), "", "invented history accepted");
-  assert.equal(mergeRefinedField("history", "", "T2DM", undefined), "", "no evidence must add nothing");
+t("applyRefinedRows returns the rows unchanged and still counts unknown / duplicate ids", () => {
+  const rows: any[] = [{ id: "a", bed: "8", name: "Bed 8", assessment: "NSTEMI", planDone: "✓ Aspirin 300 mg" }];
+  const r = applyRefinedRows(rows, [{ id: "a", bed: "99", name: "Someone", assessment: "ACS", planDone: "✓ Heparin" }, { id: "zz", assessment: "x" }, { id: "a", assessment: "dup" }]);
+  assert.deepEqual(r.rows, rows); assert.equal(r.ignored, 3);
 });
-t("EVIDENCE GATE: AI-added Heparin is rejected when the record has no Heparin; accepted when documented as given", () => {
-  const local = "✓ Aspirin 300 mg";
-  const noSrc = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg", route: "PO" }] });
-  assert.equal(mergeRefinedField("planDone", local, "✓ Aspirin 300 mg\n✓ Heparin 5000 U IV", noSrc), local);
-  const withSrc = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg" }, { drugName: "Heparin", dose: "5000 U", route: "IV", status: "given" }] });
-  assert.ok(mergeRefinedField("planDone", local, "✓ Heparin 5000 U IV", withSrc).includes("Heparin"));
+t("suggestions: list fields get the MISSING lines, text fields only when empty; identity is never suggested", () => {
+  const rows: any[] = [{ id: "a", bed: "8", complaints: "Chest pain", history: "", assessment: "NSTEMI", planDone: "✓ Aspirin 300 mg", planToBeDone: "" }];
+  const ai = [{ id: "a", bed: "14", name: "X", complaints: "Dyspnoea", history: "T2DM", assessment: "ACS", planDone: "✓ Aspirin 300 mg\n✓ Heparin 5000 U", planToBeDone: "□ Echo" }];
+  const s = collectRefinementSuggestions(rows, ai, { a: EV({ history: "t2dm" }) });
+  const by = (f: string) => s.filter((x) => x.field === f).map((x) => x.text);
+  assert.deepEqual(by("complaints"), []);           // local text exists → AI cannot replace it, no suggestion
+  assert.deepEqual(by("assessment"), []);
+  assert.deepEqual(by("history"), ["T2DM"]);        // empty local → suggestion only
+  assert.deepEqual(by("planDone"), ["✓ Heparin 5000 U"]);
+  assert.deepEqual(by("planToBeDone"), ["□ Echo"]);
+  assert.ok(!s.some((x) => ["bed", "name", "doctor", "erNo", "vitals"].includes(x.field)));
 });
-t("EVIDENCE GATE: an ORDERED drug can never be promoted to a ✓ given line", () => {
-  const ev = EV({ treatments: [{ drugName: "Heparin", dose: "5000 U", route: "IV", status: "ordered" }, { drugName: "Aspirin", dose: "300 mg" }], done: ["Ordered: Heparin 5000 U IV"] });
-  assert.equal(isSupportedByEvidence("✓ Heparin 5000 U IV", ev), false);
-  assert.equal(mergeRefinedField("planDone", "✓ Aspirin 300 mg", "✓ Heparin 5000 U IV", ev), "✓ Aspirin 300 mg");
+t("EVIDENCE HINT: verbatim only; negation, order-vs-given, ratios, units and borrowed doses are NOT 'found'", () => {
+  const found = (line: string, rec: any) => isSupportedByEvidence(line, EV(rec));
+  assert.equal(found("chest pain", { c: "No chest pain" }), false);            // negated in the record
+  assert.equal(found("No chest pain", { c: "No chest pain" }), true);
+  assert.equal(found("aspirin given", { c: "aspirin not given" }), false);
+  assert.equal(found("noradrenaline started", { c: "noradrenaline not started" }), false);
+  assert.equal(found("BP 80/120", { v: "BP 120/80" }), false);
+  assert.equal(found("BP 120/80", { v: "BP 120/80" }), true);
+  assert.equal(found("Aspirin 300 mg", { t: "Aspirin 300 mg/day" }), false);  // unit / frequency differs
+  assert.equal(found("Heparin 300 mg", { t: [{ drugName: "Aspirin", dose: "300 mg" }] }), false); // dose borrowed from another drug
+  assert.equal(found("Creatinine 2.1", { i: [{ testName: "Urea", result: "2.1" }] }), false);     // value borrowed from another test
+  assert.equal(found("Heparin 5000 U IV", { treatments: [{ drugName: "Heparin", dose: "5000 U", status: "ordered" }], done: ["Ordered: Heparin 5000 U IV"] }), false); // order only
+  assert.equal(found("Heparin", undefined as any), false);
 });
-t("EVIDENCE GATE: a wrong number is rejected even when the drug exists", () => {
-  const ev = EV({ treatments: [{ drugName: "Aspirin", dose: "300 mg" }] });
-  assert.equal(isSupportedByEvidence("✓ Aspirin 600 mg", ev), false);
-  assert.equal(isSupportedByEvidence("✓ Aspirin 300 mg", ev), true);
-});
-t("AI may reformat documented lines and add missing documented ones; never duplicates", () => {
-  const ev = EV({ investigations: [{ testName: "ECG", result: "NSR" }], treatments: [{ drugName: "IV cannula" }] });
-  const out = mergeRefinedField("planDone", "✓ Foley catheter\n✓ ECG done", "✓ ECG done\n✓ IV cannula", ev);
-  assert.ok(out.includes("Foley catheter") && out.includes("IV cannula"));
-  assert.equal((out.match(/ECG done/g) || []).length, 1);
-});
-t("applyRefinedRows: keeps source tokens, keeps identity, ignores unknown ids, gates by id", () => {
-  const rows: any[] = [{ id: "a", bed: "8", name: "Bed 8", assessment: "NSTEMI, trop 0.9", planDone: "✓ Aspirin 300 mg", complaints: "" }];
-  const ai = [{ id: "a", bed: "99", name: "Someone", assessment: "ACS", planDone: "✓ Heparin", complaints: "Chest pain" }, { id: "zz", assessment: "x" }];
-  const ev = { a: EV({ presentingComplaint: "Chest pain", treatments: [{ drugName: "Aspirin", dose: "300 mg" }] }) };
-  const r = applyRefinedRows(rows, ai, ev);
-  assert.equal(r.ignored, 1);
-  const o = r.rows[0] as any;
-  assert.equal(o.bed, "8"); assert.equal(o.name, "Bed 8");
-  assert.ok(o.assessment.includes("NSTEMI") && o.assessment.includes("0.9"));
-  assert.ok(o.planDone.includes("Aspirin 300 mg") && !o.planDone.includes("Heparin"), "unsupported Heparin added");
-  assert.equal(o.complaints, "Chest pain");
+t("accepting a suggestion appends one line to the chosen field and nothing else", () => {
+  const rows: any[] = [{ id: "a", bed: "8", planDone: "✓ Aspirin 300 mg", history: "" }];
+  const [s] = collectRefinementSuggestions(rows, [{ id: "a", planDone: "✓ Aspirin 300 mg\n✓ IV cannula" }]);
+  const next = acceptSuggestion(rows, s) as any[];
+  assert.equal(next[0].planDone, "✓ Aspirin 300 mg\n✓ IV cannula"); assert.equal(next[0].bed, "8"); assert.equal(rows[0].planDone, "✓ Aspirin 300 mg");
 });
 
 // ── the exact original defects (behavioural) ──────────────────────────────
@@ -174,7 +180,7 @@ t("Registry and Quick Paste give the same Done / To Be Done facts for the same c
   const reg = readCasePlan(c);
   const qp = buildQuickPasteDone({ cardDone: [], investigationNames: reg.doneInvestigationNames });
   assert.ok(qp.done.join(" ").includes("ECG") && reg.doneInvestigationNames.includes("ECG"));
-  assert.ok(reg.toBeDone.some((x) => /CT brain/.test(x)) && !reg.toBeDone.some((x) => /ECG/.test(x)));
+  assert.ok(reg.listedUnknown.some((x) => /CT brain/.test(x)) && !reg.toBeDone.some((x) => /CT brain|ECG/.test(x)));
 });
 t("serial results: identical value at different times is kept; ABG vs VBG kept; structured echo of the same line dropped", () => {
   const same = mergeFindingLines(["[08:00] VBG pH 7.31", "[12:00] VBG pH 7.31", "[16:00] VBG pH 7.31"]);
@@ -182,6 +188,17 @@ t("serial results: identical value at different times is kept; ABG vs VBG kept; 
   assert.equal(mergeFindingLines(["ABG pH 7.31", "VBG pH 7.31"]).length, 2);
   assert.equal(mergeFindingLines(["[08:00] VBG pH 7.31 pCO2 48", "pH: 7.31", "pCO2: 48"]).length, 1);
   assert.equal(mergeFindingLines(["[08:00] VBG pH 7.31", "VBG pH 7.31 [12:00]"]).length, 2);
+});
+t("de-dup keeps: different dates, specimens, units, signs, ratios and added interpretation", () => {
+  assert.equal(mergeFindingLines(["13/12/2026 08:00 VBG pH 7.31", "14/12/2026 08:00 VBG pH 7.31"]).length, 2);
+  assert.equal(mergeFindingLines(["Glucose 100 mg/dL", "Glucose 100 mmol/L"]).length, 2);
+  assert.equal(mergeFindingLines(["VBG pH 7.31", "VBG pH 7.31 with metabolic acidosis"]).length, 2);
+  assert.equal(mergeFindingLines(["Base excess -5", "Base excess +5"]).length, 2);
+  assert.equal(mergeFindingLines(["BP 120/80", "BP 80/120"]).length, 2);
+  assert.equal(mergeFindingLines(["VBG: pH 7.31", "VBG: pH 7.31"]).length, 1);
+});
+t("de-dup still removes a pure structured echo of a narrative line", () => {
+  assert.equal(mergeFindingLines(["VBG pH 7.31 pCO2 48 HCO3 19", "pH: 7.31", "pCO2: 48"]).length, 1);
 });
 
 // ── AI input whitelist ────────────────────────────────────────────────────

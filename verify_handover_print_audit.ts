@@ -134,7 +134,7 @@ t("HOV-10 AI rows apply only by exact id; same bed ≠ same patient; identity ne
   assert.deepEqual([out[1].bed, out[1].name, out[1].ageGender, out[1].complaints], ["Bed 11A", "Bed 11A", "58M", "Chest pain"]);
   const dup = applyRefinedRows(rows, [{ id: "p1", complaints: "a" }, { id: "p1", complaints: "b" }]);
   assert.equal(dup.ignored, 2, "duplicated id is rejected");
-  assert.match(src("src/components/HandoverView.tsx"), /applyRefinedRows\(prevRows, json\.rows, evidence\)/);
+  assert.match(src("src/components/HandoverView.tsx"), /applyRefinedRows\(editableRows, json\.rows, evidence\)/);
 });
 t("HOV-01 a failed AI summary is marked FAILED / UNVERIFIED DRAFT, not a normal handover", () => {
   const server = src("server/handover.ts");

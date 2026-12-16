@@ -132,6 +132,23 @@ export function splitSentences(text: string): string[] {
 }
 
 /** Who was told what. Never "Family history". null when no counselling is documented. */
+/**
+ * Every documented bystander / family update, oldest first, each with its documented time when the note has one
+ * (extractBystanderUpdate returns only the latest line and drops the time).
+ */
+export function extractBystanderUpdates(notes: Array<{ timestamp?: string; content?: string }> | null | undefined): string {
+  const out: string[] = [];
+  for (const n of notes || []) {
+    const upd = extractBystanderUpdate(n?.content);
+    if (!upd) continue;
+    let tm = "";
+    if (n?.timestamp) { const d = new Date(n.timestamp); if (!isNaN(d.getTime())) tm = `[${d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false })}] `; }
+    const line = `${tm}${upd}`;
+    if (!out.includes(line)) out.push(line);
+  }
+  return out.join("\n");
+}
+
 export function extractBystanderUpdate(text: string | null | undefined): string | null {
   const lines = String(text || "").split(/\n+|\s*•\s*/).map((l) => l.trim()).filter(Boolean);
   for (const l of [...lines].reverse()) {                    // latest update wins
@@ -310,62 +327,79 @@ export function isDurationHistory(f: string): boolean {
 /**
  * HOV-10: AI-refined rows are applied ONLY to the row with the exact same id. Never by bed number (a bed is not a
  * patient). Rows with a missing, unknown or duplicated id are ignored. Identity (id, name, bed, age/sex) never
- * comes from the AI, and an empty AI field never blanks what is already there. Since 14 Dec 2026 the AI also never
- * replaces or removes ErMate's own text: it only adds lines that are missing (see mergeRefinedField).
+ * comes from the AI. Since 15 Dec 2026 applyRefinedRows returns the rows UNCHANGED; AI additions are SUGGESTIONS only.
  */
-const REFINABLE_FIELDS = ["complaints", "history", "assessment", "planDone", "planToBeDone", "bystander", "vitals", "alerts", "doctor", "erNo", "stayDuration"] as const;
-// 14 Dec 2026 (clinical-integrity audit): the AI may ADD, it may never REPLACE or REMOVE documented text.
-//  - list fields: AI lines that are not already there are appended;
-//  - text fields: the AI value is used only when ErMate's own text is empty or "Not documented".
-const LIST_REFINABLE = new Set<string>(["planDone", "planToBeDone", "alerts"]);
+/**
+ * Clinical safety policy (15 Dec 2026): AI refinement NEVER changes the handover on its own.
+ * ErMate's own text is authoritative — including when a field is empty. Whatever the AI would add is returned as
+ * SUGGESTIONS for the clinician to review and accept one by one (see collectRefinementSuggestions). The old
+ * "75% word overlap" gate is gone: word overlap cannot establish that a clinical fact is true.
+ */
+export function mergeRefinedField(_field: string, local: unknown, _ai: string, _evidence?: string): string {
+  return String(local ?? "");
+}
+
+export interface RefinementSuggestion {
+  id: string;            // stable key: rowId|field|index
+  rowId: string;
+  field: string;
+  text: string;          // one line the AI proposes to add
+  foundInRecord: boolean; // verbatim in the patient record? (hint only)
+}
+/** Fields the AI may SUGGEST additions for. Identity (bed, name, age) and doctor / ER no / stay are never suggested. */
+const SUGGESTABLE = ["complaints", "history", "assessment", "planDone", "planToBeDone", "bystander", "alerts"] as const;
+const LIST_FIELDS = new Set<string>(["planDone", "planToBeDone", "alerts"]);
 const refNorm = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, " ").trim();
 const isEmptyText = (s: unknown) => { const x = String(s ?? "").trim(); return !x || /^(?:not\s+(?:yet\s+)?documented|under evaluation|n\/?a|nil|-+)$/i.test(x); };
-// Fields where AI additions are clinical facts and must be traceable to the patient's own record.
-const GATED = new Set<string>(["complaints", "history", "assessment", "planDone", "planToBeDone", "bystander", "alerts"]);
 /**
- * AI additions need evidence (15 Dec 2026): a line is kept only when it can be traced to the patient's record
- * (see isSupportedByEvidence), so the AI cannot add a treatment, finding or task that was never documented, and
- * cannot promote an order to a given medication. `evidence === undefined` means "no source" → nothing is added.
+ * What the AI proposes beyond the local row: for list fields the lines that are missing; for text fields the lines
+ * only when ErMate's own field is empty / "Not documented". Nothing here is applied.
  */
-export function mergeRefinedField(field: string, local: unknown, ai: string, evidence?: string): string {
-  const cur = String(local ?? "");
-  const supported = (lines: string[]) => (GATED.has(field) ? lines.filter((l) => isSupportedByEvidence(l, evidence)) : lines);
-  if (isEmptyText(cur)) {
-    if (!GATED.has(field)) return ai;
-    const keep = supported(ai.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.trim()));
-    return keep.length ? keep.join("\n") : cur;
+export function collectRefinementSuggestions(existing: Array<{ id: string }>, aiRows: any[], evidenceById: Record<string, string> = {}): RefinementSuggestion[] {
+  const out: RefinementSuggestion[] = [];
+  const known = new Map(existing.map((e) => [String(e.id).trim(), e as any]));
+  const counts = new Map<string, number>();
+  for (const r of aiRows || []) { const id = String(r?.id ?? "").trim(); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
+  for (const ai of aiRows || []) {
+    const id = String(ai?.id ?? "").trim();
+    const row = known.get(id);
+    if (!row || (counts.get(id) || 0) > 1) continue;
+    for (const f of SUGGESTABLE) {
+      const v = ai[f];
+      if (typeof v !== "string" || !v.trim()) continue;
+      const cur = String(row[f] ?? "");
+      if (!LIST_FIELDS.has(f) && !isEmptyText(cur)) continue;
+      const have = refNorm(cur);
+      const lines = v.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+        .filter((l) => { const k = refNorm(l.replace(/^[✓□⚠\-•*\s]+/, "")); return k.length > 0 && !have.includes(k); });
+      lines.forEach((text, idx) => out.push({ id: `${id}|${f}|${idx}`, rowId: id, field: f, text, foundInRecord: isSupportedByEvidence(text, evidenceById[id]) }));
+    }
   }
-  if (!LIST_REFINABLE.has(field)) return cur;
-  const have = refNorm(cur);
-  const extra = supported(ai.split(/\r?\n/).map((l) => l.trim()).filter((l) => {
-    const k = refNorm(l.replace(/^[✓□⚠\-•*\s]+/, ""));
-    return k.length > 0 && !have.includes(k);
-  }));
-  return extra.length ? cur.replace(/\s+$/, "") + "\n" + extra.join("\n") : cur;
+  return out;
 }
-export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows: any[], evidenceById: Record<string, string> = {}): { rows: T[]; ignored: number } {
+/** Applies ONE accepted suggestion: appended to the field (or fills an empty one). Never replaces anything. */
+export function acceptSuggestion<T extends { id: string }>(rows: T[], s: RefinementSuggestion): T[] {
+  return rows.map((r: any) => {
+    if (String(r.id).trim() !== s.rowId) return r;
+    const cur = String(r[s.field] ?? "");
+    const next = isEmptyText(cur) ? s.text : `${cur.replace(/\s+$/, "")}\n${s.text}`;
+    return { ...r, [s.field]: next };
+  });
+}
+
+export function applyRefinedRows<T extends { id: string }>(existing: T[], aiRows: any[], _evidenceById: Record<string, string> = {}): { rows: T[]; ignored: number } {
+  // The local rows are returned UNCHANGED (fail closed). `ignored` counts AI rows with a missing / unknown / duplicated id.
   const counts = new Map<string, number>();
   for (const r of aiRows || []) { const id = String(r?.id ?? "").trim(); if (id) counts.set(id, (counts.get(id) || 0) + 1); }
   const known = new Set(existing.map((e) => String(e.id).trim()));
   let ignored = 0;
-  const byId = new Map<string, any>();
   for (const r of aiRows || []) {
     const id = String(r?.id ?? "").trim();
-    if (!id || !known.has(id) || (counts.get(id) || 0) > 1) { ignored++; continue; }
-    byId.set(id, r);
+    if (!id || !known.has(id) || (counts.get(id) || 0) > 1) ignored++;
   }
-  const rows = existing.map((row) => {
-    const ai = byId.get(String(row.id).trim());
-    if (!ai) return row;
-    const next: any = { ...row };
-    for (const f of REFINABLE_FIELDS) {
-      const v = ai[f];
-      if (typeof v === "string" && v.trim()) next[f] = mergeRefinedField(f, (row as any)[f], v, evidenceById[String(row.id).trim()]);
-    }
-    return next as T;
-  });
-  return { rows, ignored };
+  return { rows: existing, ignored };
 }
+
 /** "Done: … | To Do: …" only when something is in it; "" otherwise (never an empty "Done: | To Do:" line). */
 export function doneToDoText(done: unknown, toDo: unknown): string {
   const clean = (v: unknown) => (Array.isArray(v) ? v : []).map((x) => String(x ?? "").trim()).filter(Boolean);

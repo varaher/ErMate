@@ -3,8 +3,10 @@ import { ProLockedCard } from "./AccessBanner";
 import { useAccess, requestProUpgrade, hasRecentHandover } from "../lib/entitlements";
 import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
-import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone } from "../utils/handoverModel";
-import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
+import type { RefinementSuggestion } from "../utils/handoverAssessment";
+import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone } from "../utils/handoverModel";
+import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
+import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
 import { formatAge } from "../utils/ageLabel";
@@ -451,9 +453,9 @@ function getHandoverSheetRef() {
  */
 // 14 Dec 2026: printed sheets are packed by estimated height, not "two rows per page".
 const handoverRowCells = (r: HandoverTableRow): string[] => [
-  [r.bed, r.name, r.ageGender, r.erNo, r.doctor, r.stayDuration].filter(Boolean).join("\n"),
+  [r.bed, r.name, r.ageGender, r.erNo, r.doctor, r.stayDuration, r.vitals].filter(Boolean).join("\n"),
   r.complaints || "", r.history || "", r.assessment || "", r.planDone || "", r.planToBeDone || "",
-  [r.bystander, r.vitals, r.alerts].filter(Boolean).join("\n"),
+  r.bystander || "",
 ];
 export default function HandoverView(props: HandoverViewProps) {
   const { isPro } = useAccess();
@@ -492,6 +494,9 @@ function HandoverViewInner({
   const [forcedHandoverIds, setForcedHandoverIds] = useState<string[]>([]);
   // Patients the doctor removed from the sheet (e.g. admitted patient who has now left the ER).
   const [removedHandoverIds, setRemovedHandoverIds] = useState<string[]>([]);
+  // AI suggestions waiting for the clinician (never applied automatically).
+  const [aiSuggestions, setAiSuggestions] = useState<RefinementSuggestion[]>([]);
+  const removedLoadedRef = useRef(false);
   const handoverCases = useMemo(() => cases.filter((c) => isOnHandoverList(c, forcedHandoverIds, removedHandoverIds)), [cases, forcedHandoverIds, removedHandoverIds]);
   // Admission / referral decided, still in the ER: on the sheet by default, with a Remove button.
   const boardingCases = useMemo(() => handoverCases.filter((c) => isBoardingForHandover(c) && !isCaseHandoverEligible(c)), [handoverCases]);
@@ -1160,6 +1165,14 @@ function HandoverViewInner({
     });
   }, [profile?.name, hospitalName]);
 
+  // Persist "removed from handover" (per doctor, Firestore) so a patient who has left does not come back after a refresh.
+  // Written only after the saved sheet has been read once, so an empty initial state can never wipe the saved list.
+  useEffect(() => {
+    if (!removedLoadedRef.current) return;
+    setDoc(getHandoverSheetRef(), { removedHandoverIds: removedHandoverIds.slice(-200) }, { merge: true })
+      .catch(err => console.warn("Could not save removed-from-handover list:", err));
+  }, [removedHandoverIds]);
+
   // Restore saved handover state on mount
   useEffect(() => {
     const activeDocRef = getHandoverSheetRef();
@@ -1169,9 +1182,15 @@ function HandoverViewInner({
       activeDocRef,
       (snapshot) => {
         hasReceivedFirstSnapshot = true;
+        removedLoadedRef.current = true;
         if (snapshot.exists()) {
           const data = snapshot.data();
           if (data) {
+            // Patients this doctor removed from the handover (left the ER) — kept across refreshes and devices.
+            if (Array.isArray(data.removedHandoverIds)) {
+              const incoming = data.removedHandoverIds.filter((x: unknown) => typeof x === "string") as string[];
+              setRemovedHandoverIds(prev => (prev.length === incoming.length && prev.every((x, i) => x === incoming[i]) ? prev : incoming));
+            }
             // Support legacy array format for seamless migration
             if (Array.isArray(data.rows)) {
               setEditableRows(data.rows);
@@ -1644,11 +1663,6 @@ function extractLatestVitalsWithTime(
       
       // 14 Dec 2026 (HOV-01/05): structured fields the handover used to ignore.
       const casePlan = readCasePlan(c);
-      (c.investigations || []).forEach(inv => {
-        const st = readInvStatus((inv as any).status);
-        const hasVal = investigationLine({ testName: inv.testName, result: inv.result })?.kind === "result";
-        if (!hasVal && (st === "performed" || st === "resulted" || st === "reviewed") && inv.testName) doneParts.push(`✓ ${inv.testName} — ${st === "performed" ? "performed, result not documented" : st === "reviewed" ? "result reviewed, value not documented" : "resulted, value not documented"}`);
-      });
       casePlan.done.forEach(x => doneParts.push(`✓ ${x}`));
       // Names from the structured case that the text scan did not already list.
       {
@@ -1678,6 +1692,30 @@ function extractLatestVitalsWithTime(
         const dd = `Differentials: ${casePlan.differentials.join("; ")}`;
         finalAssessment = finalAssessment ? `${finalAssessment}\n\n${dd}` : dd;
       }
+      // 15–16 Dec 2026: fields that were stored but never reached the sheet — each under its OWN heading, as documented.
+      // Order: provisional diagnosis / vitals first, then INITIAL ASSESSMENT (condition, A–E by name, secondary survey),
+      // then lines/devices, investigation findings, progress notes, addendum.
+      {
+        const ia = readInitialAssessment(c);
+        const initial = [
+          ia.condition ? `Condition at handover: ${ia.condition}` : "",
+          ...ia.primarySurvey,
+          String((c as any).secondaryAssessment || "").trim() ? `Secondary assessment: ${String((c as any).secondaryAssessment).trim()}` : "",
+          ...ia.secondary.map((x) => `Secondary survey — ${x}`),
+        ].filter(Boolean);
+        const initialBlock = initial.length ? `INITIAL ASSESSMENT\n${initial.join("\n")}` : "";
+        const devicesBlock = ia.devices.length ? `LINES / DEVICES / O2\n${ia.devices.join("\n")}` : "";
+        const tailBlocks = [
+          devicesBlock,
+          String((c as any).progressNotes || "").trim() ? `PROGRESS NOTES / REASSESSMENT\n${String((c as any).progressNotes).trim()}` : "",
+          String((c as any).addendumNotes || "").trim() ? `ADDENDUM\n${String((c as any).addendumNotes).trim()}` : "",
+        ].filter(Boolean);
+        // Insert the initial assessment BEFORE the investigation findings when the text has them; otherwise after.
+        const at = finalAssessment.search(/\n?INVESTIGATION FINDINGS/);
+        if (initialBlock && at > 0) finalAssessment = `${finalAssessment.slice(0, at).trimEnd()}\n\n${initialBlock}\n\n${finalAssessment.slice(at).trimStart()}`;
+        else if (initialBlock) finalAssessment = [finalAssessment, initialBlock].filter(Boolean).join("\n\n");
+        if (tailBlocks.length) finalAssessment = [finalAssessment, ...tailBlocks].filter(Boolean).join("\n\n");
+      }
 
       const vitalsText = extractLatestVitalsWithTime(
         c.vitals,
@@ -1685,7 +1723,9 @@ function extractLatestVitalsWithTime(
         `${c.vitals.bp ? `BP ${c.vitals.bp}` : ''} ${c.vitals.hr ? `HR ${c.vitals.hr}` : ''} ${c.vitals.spo2 ? `SpO2 ${c.vitals.spo2}` : ''}\n${c.notes?.map(n => n.content).join("\n") || ''}`
       );
 
-      const historyText = [c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "", casePlan.allergy ? `Allergy: ${casePlan.allergy}` : ""].filter(Boolean).join("\n");
+      // SAMPLE "E" (events leading to presentation) is its own line — never merged into, or replaced by, the HOPI.
+      const sampleEvents = String(c.sampleHistory?.events || "").trim();
+      const historyText = [c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "", sampleEvents ? `Events (SAMPLE E): ${sampleEvents}` : "", casePlan.allergy ? `Allergy: ${casePlan.allergy}` : ""].filter(Boolean).join("\n");
 
       const chronoNotes = c.notes && c.notes.length > 0
         ? [...c.notes].reverse().map(n => `${n.timestamp || 'Initial'} ${n.authorRole ? `Dr. ${n.authorName || 'Lead'}` : ''} · ${n.content}`).join("\n\n")
@@ -1710,7 +1750,7 @@ function extractLatestVitalsWithTime(
       // Extract Bystander Counselling info if recorded
       // Who was told what — never "Family history" / LMP (4 Dec 2026).
       const registryAllNotes = c.notes?.map(n => n.content).join("\n") || "";
-      const bystanderNote = extractBystanderUpdate(registryAllNotes) || "";
+      const bystanderNote = extractBystanderUpdates(c.notes) || extractBystanderUpdate(registryAllNotes) || "";
 
       // Extract Alert Flags
       const alertList: string[] = [...invAlerts];
@@ -1769,7 +1809,12 @@ function extractLatestVitalsWithTime(
         treatingPhysician: doctorText,
         admittingConsultant: consultantText,
         stayDuration: stayDurationText,
-        complaints: (c.patient.presentingComplaint && c.patient.presentingComplaint.trim()) ? c.patient.presentingComplaint.trim() : "Not documented",
+        complaints: (() => {
+          const cc = (c.patient.presentingComplaint && c.patient.presentingComplaint.trim()) ? c.patient.presentingComplaint.trim() : "";
+          const hopi = String((c.sampleHistory as any)?.hpi || (c as any).historyOfPresentIllness || "").trim();
+          if (!cc && !hopi) return "Not documented";
+          return [cc, hopi ? `HOPI: ${hopi}` : ""].filter(Boolean).join("\n");
+        })(),
         chronologicalNotes: chronoNotes,
         history: historyText,
         assessment: finalAssessment,
@@ -1957,19 +2002,13 @@ function extractLatestVitalsWithTime(
       });
       const json = await res.json();
       if (json.success && json.rows && Array.isArray(json.rows) && json.rows.length > 0) {
-        setEditableRows(prevRows => {
-          // HOV-10: exact patient id only — never by bed number; identity never from AI; empty AI fields ignored.
-          // 15 Dec 2026: AI additions are accepted only when traceable to the patient's own record (orders excluded).
-          const evidence: Record<string, string> = {};
-          items.forEach((it: any) => { if (it?.id) evidence[String(it.id).trim()] = `${buildEvidenceText(it)} ${buildEvidenceText(prevRows.find((r: any) => String(r.id).trim() === String(it.id).trim()) ? { ...(prevRows.find((r: any) => String(r.id).trim() === String(it.id).trim()) as any), planToBeDone: undefined } : {})}`; });
-          const { rows: newRows, ignored } = applyRefinedRows(prevRows, json.rows, evidence);
-          if (ignored) console.warn(`[Handover] ${ignored} AI row(s) ignored: missing, unknown or duplicated patient id.`);
-
-          const sorted = sortRowsByBedNumber(newRows);
-          saveRefinedHandoverSheet(sorted, handoverMeta);
-          return sorted;
-        });
-        setActionSuccessMsg("ErMate successfully refined the handover sheet!");
+        // 15 Dec 2026 — FAIL CLOSED: the AI never changes the sheet. It only SUGGESTS; the clinician accepts line by line.
+        const evidence: Record<string, string> = {};
+        items.forEach((it: any) => { if (it?.id) evidence[String(it.id).trim()] = buildEvidenceText(it); });
+        const { ignored } = applyRefinedRows(editableRows, json.rows, evidence);
+        if (ignored) console.warn(`[Handover] ${ignored} AI row(s) ignored: missing, unknown or duplicated patient id.`);
+        setAiSuggestions(collectRefinementSuggestions(editableRows, json.rows, evidence));
+        setActionSuccessMsg("ErMate checked the sheet — review its suggestions below. Nothing was changed.");
         setTimeout(() => setActionSuccessMsg(null), 3000);
       } else {
         console.warn("ErMate returned empty or invalid rows array.");
@@ -2106,6 +2145,7 @@ function extractLatestVitalsWithTime(
                   <div style="font-weight: bold; font-family: monospace; font-size: 8.5pt; color: #111827;">${row.bed}</div>
                   ${!isBedOnlyName(row.name) ? `<div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>` : ""}
                   <div style="font-family: monospace; font-size: 8pt; color: #4b5563; margin-top: 2px;">${row.ageGender}</div>
+                    ${row.vitals && !/not documented/i.test(String(row.vitals)) ? `<div style="font-family: monospace; font-size: 7.5pt; color: #374151; margin-top: 4px;">${String(row.vitals).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/\n/g, "<br/>")}</div>` : ""}
                 </td>
                 <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.complaints)}</td>
                 <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.history)}</td>
@@ -2863,121 +2903,12 @@ function extractLatestVitalsWithTime(
       return chunks;
     };
 
-    const pageChunks = paginateRows(sortRowsByBedNumber(editableRows), handoverRowCells);
+    // 16 Dec 2026: two rows per patient, A4 landscape (see utils/handoverPrintHtml.ts).
+    const pageChunks = paginateHybrid(sortRowsByBedNumber(editableRows));
     const totalPages = Math.max(1, pageChunks.length);
 
     const handleDownloadDoc = () => {
-      // One <p> per line: Word ignores white-space and often drops <br/>, which glued headings and bullets together.
-      const formatWordCell = (text: string) => {
-        if (!text) return "";
-        return String(text).replace(/\r/g, "").split("\n").map((line) => {
-          const safe = line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-          if (!safe.trim()) return '<p style="margin:0;font-size:4pt;">&nbsp;</p>';
-          const inner = /⚠/.test(safe) ? `<span style="color: #dc2626; font-weight: bold;">${safe}</span>` : safe;
-          return `<p style="margin:0 0 2pt 0;">${inner}</p>`;
-        }).join("");
-      };
-      let htmlBody = "";
-
-      
-      pageChunks.forEach((chunk, pageIdx) => {
-        htmlBody += `
-          <div style="page-break-after: always; margin-bottom: 40px; font-family: Arial, sans-serif;">
-            <!-- Header Table -->
-            <table style="width: 100%; border-collapse: collapse; border: none; margin-bottom: 12px;">
-              <tr style="border: none;">
-                <td style="border: none; padding: 0; width: 65%; text-align: left; vertical-align: middle;">
-                  <span style="font-family: Arial, sans-serif; font-size: 11.5pt; font-weight: bold; color: #111827;">${hospitalName.toUpperCase()} | EMERGENCY DEPARTMENT</span>
-                  <div style="font-family: Arial, sans-serif; font-size: 8pt; color: #6b7280; font-weight: bold; text-transform: uppercase; letter-spacing: 1px; margin-top: 4px;">DOCTORS' HANDOVER SHEET &mdash; SHEET ${pageIdx + 1} OF ${totalPages}</div>
-                </td>
-                <td style="border: none; padding: 0; width: 35%; text-align: right; vertical-align: middle; font-family: Arial, sans-serif; font-size: 8.5pt; color: #374151; line-height: 1.4;">
-                  <strong>DATE:</strong> ${handoverMeta.date} &nbsp;|&nbsp;
-                  <strong>FROM:</strong> ${handoverMeta.from} &nbsp;|&nbsp;
-                  <strong>TO:</strong> ${handoverMeta.to} <br/>
-                  <strong>SHIFT TIME:</strong> ${handoverMeta.time}
-                </td>
-              </tr>
-            </table>
-            
-            <!-- Table -->
-            <table style="width: 100%; border-collapse: collapse; border: 1.5px solid #000000; font-family: Arial, sans-serif; font-size: 8.5pt; table-layout: fixed;">
-              <thead>
-                <tr style="background-color: #f3f4f6;">
-                  <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 15%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Patient Label</th>
-                  <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 15%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Presenting complaints</th>
-                  <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 13%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Past medical history</th>
-                  <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 20%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Provisional diagnosis / Initial Assessment Note</th>
-                  <th colspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 27%; text-align: center; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Management plan</th>
-                  <th rowspan="2" style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 10%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Bystander update / given time</th>
-                </tr>
-                <tr style="background-color: #f3f4f6;">
-                  <th style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 13%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">Done (ECG, VBG, Echo, Investigations)</th>
-                  <th style="border: 1px solid #000000; padding: 8px; font-weight: bold; width: 14%; text-align: left; background-color: #f3f4f6; font-size: 8.5pt; color: #000000;">To Be Done / Pending</th>
-                </tr>
-              </thead>
-              <tbody>
-        `;
-        
-        chunk.forEach((row) => {
-          htmlBody += `
-                <tr>
-                  <td style="border: 1px solid #000000; padding: 8px; background-color: #fafafa; vertical-align: top;">
-                    <div style="font-weight: bold; font-family: monospace; font-size: 8.5pt; color: #111827;">${row.bed}</div>
-                    ${row.name && !isBedOnlyName(row.name) ? `<div style="font-weight: bold; color: #4f46e5; font-size: 9pt; margin-top: 4px;">${row.name}</div>` : ""}
-                    <div style="font-family: monospace; font-size: 8pt; color: #4b5563; margin-top: 2px;">${row.ageGender}</div>
-                  </td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.complaints)}</td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.history)}</td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.assessment)}</td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.planDone)}</td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.planToBeDone)}</td>
-                  <td style="border: 1px solid #000000; padding: 8px; vertical-align: top; font-size: 8.5pt; white-space: pre-wrap; color: #1f2937; line-height: 1.6;">${formatWordCell(row.bystander)}</td>
-                </tr>
-          `;
-        });
-        
-        htmlBody += `
-              </tbody>
-            </table>
-            
-            <!-- Footer -->
-            <div style="font-family: Arial, sans-serif; font-size: 7.5pt; color: #6b7280; text-align: center; margin-top: 10px;">
-              CONFIDENTIAL CLINICAL HANDOVER TRANSITION DOCUMENT • Verify all medication doses, pending reports and current patient status at bedside before assuming care.
-            </div>
-          </div>
-        `;
-      });
-
-      const fullHtml = `
-        <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
-        <head>
-          <meta charset="utf-8">
-          <title>Doctors Handover Sheet</title>
-          <!--[if gte mso 9]>
-          <xml>
-            <w:WordDocument>
-              <w:View>Print</w:View>
-              <w:Zoom>90</w:Zoom>
-              <w:DoNotOptimizeForBrowser/>
-            </w:WordDocument>
-          </xml>
-          <![endif]-->
-          <style>
-            @page {
-              size: A4 portrait;
-              margin: 10mm 12mm;
-            }
-            body {
-              font-family: Arial, sans-serif;
-            }
-          </style>
-        </head>
-        <body>
-          ${htmlBody}
-        </body>
-        </html>
-      `;
-
+      const fullHtml = buildHandoverWordDocument(pageChunks, hospitalName, handoverMeta);
       const blob = new Blob(['\ufeff' + fullHtml], { type: "application/msword;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -4058,6 +3989,32 @@ ${r.alerts ? `━━━━━━━━━━━━━━━━━━━━━━
                           
                           <p className="text-slate-600 dark:text-slate-400 truncate"><span className="font-semibold text-slate-700 dark:text-slate-300">Complaint:</span> {c.patient.presentingComplaint}</p>
                           <p className="text-[10px] text-slate-400 font-mono">UHID: {c.patient.uhid} | ER Vitals: HR {c.vitals.hr || "N/A"} bpm, BP {c.vitals.bp || "N/A"} mmHg, SpO2 {c.vitals.spo2 || "N/A"}%</p>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {aiSuggestions.length > 0 && (
+                <div className="mt-4 rounded-xl border border-violet-300 bg-violet-50 dark:bg-violet-950/30 dark:border-violet-800 p-3 space-y-2" data-testid="handover-ai-suggestions">
+                  <p className="text-xs font-bold text-violet-900 dark:text-violet-200">
+                    ErMate suggestions to review ({aiSuggestions.length}) — nothing is added until you tap Add. Check each line against the patient.
+                  </p>
+                  {aiSuggestions.map((s) => {
+                    const row = editableRows.find(r => String(r.id).trim() === s.rowId);
+                    return (
+                      <div key={s.id} className="flex items-start justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-violet-200 dark:border-violet-900 px-2.5 py-2">
+                        <div className="min-w-0">
+                          <p className="text-[10px] font-bold text-slate-500">{row?.bed ? `Bed ${String(row.bed).replace(/^bed\s*/i, "")}` : "Bed ?"} · {s.field === "planDone" ? "Done" : s.field === "planToBeDone" ? "To be done" : s.field}</p>
+                          <p className="text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words">{s.text}</p>
+                          <p className={`text-[10px] font-bold ${s.foundInRecord ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>
+                            {s.foundInRecord ? "Found word-for-word in the record" : "NOT found in the record — verify before adding"}
+                          </p>
+                        </div>
+                        <div className="shrink-0 flex flex-col gap-1">
+                          <button type="button" onClick={() => { setEditableRows(prev => { const next = acceptSuggestion(prev, s); saveRefinedHandoverSheet(next, handoverMeta); return next; }); setAiSuggestions(prev => prev.filter(x => x.id !== s.id)); }} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold min-h-[36px]">Add</button>
+                          <button type="button" onClick={() => setAiSuggestions(prev => prev.filter(x => x.id !== s.id))} className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold min-h-[36px]">Dismiss</button>
                         </div>
                       </div>
                     );
