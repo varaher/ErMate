@@ -1153,6 +1153,31 @@ function AppointAdmin({ team, onDone }: { team: any; onDone: (m: string, ok: boo
   );
 }
 
+// TEAM-A13 option A (16 Dec 2026): give a team its district so it stops blocking same-name hospitals elsewhere.
+function SetTeamDistrict({ team, onDone }: { team: any; onDone: (text: string, ok: boolean) => void }) {
+  const [district, setDistrict] = useState<string>(team.suggestedDistrict || "");
+  const [busy, setBusy] = useState(false);
+  const run = async () => {
+    const d = district.trim();
+    if (!d || busy) return;
+    if (!window.confirm(`Set the district of ${team.teamName || team.teamId} (${team.hospitalName || "hospital"}) to "${d}"? Check it is right: a hospital with the same name in another district will then be able to create its own team.`)) return;
+    setBusy(true);
+    try {
+      const r: any = await api("/team-location", { body: { teamId: team.teamId, district: d } });
+      onDone(r?.unchanged ? `${team.teamName || team.teamId} already had that district.` : `${team.teamName || team.teamId} is now in ${d}.`, true);
+    } catch (e: any) { onDone(e?.message || "Could not save the district.", false); }
+    finally { setBusy(false); }
+  };
+  return (
+    <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+      <span style={{ fontSize: 12, minWidth: 90 }}>{team.teamName || team.teamId}</span>
+      <input className="adm-input" aria-label={`District for ${team.teamName || team.teamId}`} placeholder="District" value={district} maxLength={80} onChange={(e) => setDistrict(e.target.value)} style={{ width: 130 }} />
+      <button className="adm-btn" disabled={!district.trim() || busy} onClick={run}>{busy ? "Saving…" : "Save district"}</button>
+      {team.suggestedDistrict && <span style={{ color: "var(--adm-muted)", fontSize: 11 }}>from creator's profile</span>}
+    </div>
+  );
+}
+
 export function TeamHealthPage() {
   const { data, error, loading, reload } = useLoad<any>("/team-health");
   const [msg, setMsg] = useState<{ text: string; ok: boolean } | null>(null);
@@ -1232,8 +1257,9 @@ export function TeamHealthPage() {
             [...person.slice(0, 2), ["Status saved", r => r.rawStatus]])}
           {list("Team ids disagree", "hospitalId and teamId point to different teams. These records are never counted as an admin. Fix by hand.", data.conflictingTeamIds || [],
             [...person.slice(0, 1), ["hospitalId", r => r.hospitalId], ["teamId", r => r.teamIdField]])}
-          {list("Hospital matched by name only", "These teams have no district or directory id, so every hospital with this name anywhere is told it 'already has a team'. Add the district to the team.", data.nameOnlyHospitalMatches || [],
-            [["Name", r => r.nameKey], ["Teams", r => r.teams.map((t: any) => `${t.teamName || t.teamId} (${t.activeMembers}${t.district ? ", " + t.district : ""})`).join(" · ")], ["No location", r => r.missingLocation]])}
+          {list("Hospital matched by name only", "These teams have no district or directory id, so every hospital with this name anywhere is told it 'already has a team'. Add the district to each team — a hospital of the same name in another district can then create its own team. Same hospital, same district stays blocked.", data.nameOnlyHospitalMatches || [],
+            [["Name", r => r.nameKey], ["Teams", r => r.teams.map((t: any) => `${t.teamName || t.teamId} (${t.activeMembers}${t.district ? ", " + t.district : ""})`).join(" · ")], ["No location", r => r.missingLocation],
+             ["Fix", r => <div style={{ display: "grid", gap: 6 }}>{r.teams.filter((t: any) => !t.district && !t.directoryId).map((t: any) => <SetTeamDistrict key={t.teamId} team={t} onDone={done} />)}</div>]])}
           <Card title={`Old records shared by hospital name (${(data.legacySummary?.names) ?? 0} names)`} style={{ marginBottom: 14 }}>
             <p style={{ color: "var(--adm-muted)", fontSize: 12, margin: "0 0 8px" }}>
               Old cases and handovers saved before team ids are shared by hospital NAME. "Ambiguous" means doctors from more than one team match that name and could see each other's old records.

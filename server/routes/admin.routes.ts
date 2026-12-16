@@ -20,6 +20,7 @@ import { hospitalSlug } from "../services/creditMeter.ts";
 import { hodApprovalWarnings, resolveHodHospital } from "../services/hodClaimChecks.ts";
 import { istDay, usageKey } from "../services/aiUsage.ts";
 import teamRouter from "./team.routes.ts";
+import { hospitalKey, hospitalLockDocIds } from "../services/hospitalTeamMatch.ts";
 import { buildActivity, unreadCount } from "../services/adminActivity.ts";
 import { usdToInrRate } from "../services/aiPrices.ts";
 
@@ -1077,7 +1078,11 @@ router.get("/team-health", async (_req, res) => {
         const nk = t.hospitalNameKey || nameKeyOf(t.hospitalName || list[0]?.hospitalName || "");
         if (!nk) continue;
         if (!byName.has(nk)) byName.set(nk, []);
-        byName.get(nk)!.push({ teamId, teamName: t.teamName || "", hospitalName: t.hospitalName || "", district: t.district || "", directoryId: t.hospitalDirectoryId || "", activeMembers: list.length });
+        // A13 (option A, 16 Dec 2026): suggest the creator's profile district when it is for this hospital.
+        const creator = users.get(String(t.createdByUid || "")) || {};
+        const creatorHosp = nameKeyOf(creator.workplaceName || creator.hospitalLabel || creator.hospitalName || creator.hospital || "");
+        const suggestedDistrict = !t.district && creatorHosp && creatorHosp === nk ? String(creator.district || "") : "";
+        byName.get(nk)!.push({ teamId, teamName: t.teamName || "", hospitalName: t.hospitalName || "", district: t.district || "", directoryId: t.hospitalDirectoryId || "", suggestedDistrict, activeMembers: list.length });
       }
       // A team with neither a directory id nor a district is matched by name alone, so it blocks EVERY
       // hospital of that name (in any district) from creating its own team.
@@ -1227,6 +1232,49 @@ router.get("/team-health", async (_req, res) => {
     });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "Could not build the team health report." });
+  }
+});
+
+// TEAM-A13 option A (Neeraj, 16 Dec 2026): keep "one team per hospital", but let the platform admin give
+// a team its district. A team with no district matches its hospital NAME in every district, so other
+// hospitals of that name are wrongly told they "already have a team". This sets teams/{id}.district and
+// the team's entry in its hospital_team_locks reservation doc, in one transaction, and writes an audit row.
+// Nothing else changes: no members, no cases, no payments.
+router.post("/team-location", async (req: AuthRequest, res) => {
+  try {
+    const teamId = str(req.body?.teamId).trim();
+    const district = str(req.body?.district).replace(/\s+/g, " ").trim();
+    if (!teamId) return res.status(400).json({ error: "Team is required." });
+    if (!district || district.length > 80 || !/[a-z]/i.test(district)) return res.status(400).json({ error: "Enter the district (letters, up to 80 characters)." });
+    const teamRef = db.collection("teams").doc(teamId);
+    const result = await db.runTransaction(async (tx: any) => {
+      const snap = await tx.get(teamRef);
+      if (!snap.exists) { const e: any = new Error("Team not found."); e.status = 404; throw e; }
+      const t = snap.data() || {};
+      const nameKey = String(t.hospitalNameKey || "") || hospitalKey(t.hospitalName);
+      if (!nameKey) { const e: any = new Error("This team has no hospital name."); e.status = 409; throw e; }
+      const directoryId = t.hospitalDirectoryId ? String(t.hospitalDirectoryId) : "";
+      const lockRefs = hospitalLockDocIds({ nameKey, directoryId: directoryId || undefined }).map((k) => db.collection("hospital_team_locks").doc(k));
+      for (const r of lockRefs) await tx.get(r); // reads before writes
+      const previous = t.district ? String(t.district) : "";
+      if (previous === district) return { unchanged: true, previous };
+      const now = new Date().toISOString();
+      tx.update(teamRef, { district, hospitalNameKey: nameKey, updatedAt: now });
+      for (const r of lockRefs) {
+        tx.set(r, { teams: { [teamId]: { teamId, nameKey, district, directoryId, hospitalName: str(t.hospitalName) } }, updatedAt: now }, { merge: true });
+      }
+      tx.set(db.collection("teamAuditLog").doc(), {
+        action: "set_team_district", actorUid: req.user!.uid, actorEmail: req.user!.email || null, actorRole: "platform_admin",
+        teamId, hospitalName: t.hospitalName || null, from: previous || null, to: district, timestamp: now,
+      });
+      tx.set(db.collection("adminAuditLog").doc(), {
+        at: now, action: "team_district_set", actorUid: req.user!.uid, actorEmail: req.user!.email || null, teamId, from: previous || null, to: district,
+      });
+      return { unchanged: false, previous };
+    });
+    res.json({ ok: true, teamId, district, ...result });
+  } catch (e: any) {
+    res.status(e?.status || 500).json({ error: e?.status ? e.message : "Could not save the district.", detail: errDetail(e) });
   }
 });
 
