@@ -354,13 +354,25 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
   (c.procedureNotes || []).forEach((p: any) => {
     const n = clean(p?.procedureName);
     if (!n) return;
+    // The actual ProcedureNote contract stores these fields in metadata;
+    // keep legacy flat aliases for imported notes. Never invent a time/operator.
+    const meta = p?.metadata || {};
+    const fields = p?.data?.fields || {};
+    const site = clean(p?.site || p?.anatomicalSite) || [clean(fields.side), clean(fields.site)].filter(Boolean).join(" ");
+    const date = clean(meta.date || p?.date);
+    const time = clean(meta.time || p?.performedAt || p?.time || p?.timestamp);
+    const performer = clean(meta.performedBy || p?.performedBy || p?.performer || p?.operator);
+    const complications = clean(meta.complications || p?.complications);
+    const complicationDetails = clean(meta.complicationDetails || p?.complicationDetails);
     const details = [
-      clean(p?.site || p?.anatomicalSite) && `site: ${clean(p?.site || p?.anatomicalSite)}`,
-      clean(p?.performedAt || p?.time || p?.timestamp) && `time: ${clean(p?.performedAt || p?.time || p?.timestamp)}`,
-      clean(p?.performedBy || p?.operator) && `by: ${clean(p?.performedBy || p?.operator)}`,
+      site && `site: ${site}`,
+      date && `date: ${date}`,
+      time && `time: ${time}`,
+      performer && `by: ${performer}`,
       clean(p?.outcome || p?.findings || p?.result) && `outcome: ${clean(p?.outcome || p?.findings || p?.result)}`,
-      clean(p?.complications) && `complications: ${clean(p?.complications)}`,
-      clean(p?.followUp || p?.postProcedurePlan) && `follow-up: ${clean(p?.followUp || p?.postProcedurePlan)}`,
+      complications && `complications: ${complications.replace(/_/g, " ")}`,
+      complicationDetails && `complication details: ${complicationDetails}`,
+      clean(p?.followUp || p?.postProcedurePlan || fields.plan) && `follow-up: ${clean(p?.followUp || p?.postProcedurePlan || fields.plan)}`,
     ].filter(Boolean);
     done.push(details.length ? `Procedure: ${n} (${details.join("; ")})` : `Procedure: ${n}`);
   });
@@ -371,7 +383,8 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
     const dose = clean(i?.dose);
     const dilution = clean(i?.dilution);
     const rate = clean(i?.rate);
-    const status = clean(i?.status).toLowerCase();
+    const documentedStatus = clean(i?.status);
+    const status = documentedStatus.toLowerCase();
     const startTime = clean(i?.startTime || i?.startedAt);
     const stopTime = clean(i?.stopTime || i?.stoppedAt);
     const tx = [
@@ -388,7 +401,7 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
     } else if (/^(?:stopped|held|discontinued|paused|cancelled|canceled)$/.test(status)) {
       listedUnknown.push(`Infusion (${status}): ${tx}`);
     } else {
-      listedUnknown.push(`Infusion listed: ${tx}`);
+      listedUnknown.push(documentedStatus ? `Infusion listed (status: ${documentedStatus}): ${tx}` : `Infusion listed: ${tx}`);
     }
   });
   // 16 Dec 2026: medication lists and treatment notes carry no "given" flag: listed, never Done (Rule 8).
@@ -1434,4 +1447,4 @@ export function formatHandoverPlainText(
   });
 
   return [header, ...blocks].join("\n\n----------------------------------------\n\n");
-}
+}

@@ -472,7 +472,7 @@ export function mergeRemoteSnapshot(
   local: HandoverSnapshotState,
   remote: HandoverSnapshotState
 ): { winner: "local" | "remote"; snapshot: HandoverSnapshotState; conflict: boolean } {
-  if (remote.sourceType !== local.sourceType) {
+  if (remote.sourceType !== local.sourceType || remote.ownerUid !== local.ownerUid || remote.workspaceScope !== local.workspaceScope) {
     return { winner: "local", snapshot: local, conflict: false };
   }
   const remoteNewer =
@@ -553,6 +553,9 @@ export function hydrateSnapshotFromFirestoreDoc(
   // Preferred v2 per-source snapshot format
   const perSource = data.snapshots?.[sourceType];
   if (perSource && typeof perSource === "object") {
+    // A versioned snapshot is never re-owned when switching identity or workspace.
+    if (perSource.ownerUid !== ownerUid || perSource.workspaceScope !== workspaceScope ||
+        (perSource.sourceType && perSource.sourceType !== sourceType)) return null;
     const rawRows: HandoverTableRow[] = Array.isArray(perSource.rows)
       ? perSource.rows
       : perSource.rows && Array.isArray(perSource.rowOrder)
@@ -651,12 +654,14 @@ export const HANDOVER_SCOPED_KEY_PREFIXES = [
   "ermate_refined_handover_rows_v2",
   "ermate_refined_handover_meta_v2",
   "ermate_quick_paste_list",
+  "ermate_direct_discharge_list",
+  "ermate_scribe_chat_messages",
 ] as const;
 
 const sanitizeScopeToken = (raw: string | null | undefined): string => {
   const s = clean(raw);
   if (!s) return "";
-  return encodeURIComponent(s.toLowerCase());
+  return encodeURIComponent(s);
 };
 
 /**
@@ -676,7 +681,7 @@ export function buildScopedHandoverStorageKey(
 }
 
 interface ScopedCacheEnvelope<T> {
-  v: 1;
+  v: 2;
   ownerUid: string;
   workspaceScope: string;
   savedAt: number;
@@ -697,11 +702,11 @@ export function writeScopedHandoverCache<T>(
   if (!storage) return false;
   const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
   if (!scopedKey) return false;
-  const uid = clean(ownerUid).toLowerCase();
-  const ws = clean(workspaceScope).toLowerCase();
+  const uid = clean(ownerUid);
+  const ws = clean(workspaceScope);
   try {
     const env: ScopedCacheEnvelope<T> = {
-      v: 1,
+      v: 2,
       ownerUid: uid,
       workspaceScope: ws,
       savedAt: Date.now(),
@@ -727,20 +732,40 @@ export function readScopedHandoverCache<T>(
   if (!storage) return null;
   const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
   if (!scopedKey) return null;
-  const uid = clean(ownerUid).toLowerCase();
-  const ws = clean(workspaceScope).toLowerCase();
+  const uid = clean(ownerUid);
+  const ws = clean(workspaceScope);
   try {
     const raw = storage.getItem(scopedKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ScopedCacheEnvelope<T>> | null;
-    if (!parsed || typeof parsed !== "object" || parsed.v !== 1) return null;
-    if (clean(parsed.ownerUid).toLowerCase() !== uid) return null;
-    if (clean(parsed.workspaceScope).toLowerCase() !== ws) return null;
+    if (!parsed || typeof parsed !== "object" || parsed.v !== 2) return null;
+    if (clean(parsed.ownerUid) !== uid) return null;
+    if (clean(parsed.workspaceScope) !== ws) return null;
     if (!("payload" in parsed)) return null;
+    if (baseKey.startsWith("ermate_handover_snapshot_v3_") && parsed.payload && typeof parsed.payload === "object") {
+      const snapshot = parsed.payload as Partial<HandoverSnapshotState>;
+      if (snapshot.ownerUid !== undefined && snapshot.ownerUid !== uid) return null;
+      if (snapshot.workspaceScope !== undefined && snapshot.workspaceScope !== ws) return null;
+    }
     return parsed.payload as T;
   } catch {
     return null;
   }
+}
+
+/** Scrub unsafe legacy keys on every mount, without deleting any scoped draft. */
+export function clearLegacyUnscopedHandoverCache(storage: Storage | null | undefined): void {
+  if (!storage) return;
+  try {
+    const unscoped: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key && HANDOVER_SCOPED_KEY_PREFIXES.some(p => key === p || key.startsWith(p)) && !key.includes("::u=")) unscoped.push(key);
+    }
+    // Historical versions also used these generic key names.
+    for (const key of ["ermate_refined_handover_rows", "ermate_refined_handover_meta", "ermate_uncleared_shift_warning"]) unscoped.push(key);
+    unscoped.forEach(k => { try { storage.removeItem(k); } catch { /* storage unavailable */ } });
+  } catch { /* storage unavailable */ }
 }
 
 /**
@@ -768,7 +793,7 @@ export function clearScopedHandoverCache(
       } else if (!k.includes("::u=")) {
         // Also remove any lingering legacy unscoped handover key so it can never leak
         toRemove.push(k);
-      } else if ((!uidTok || k.includes(uidTok)) && (!wsTok || k.includes(wsTok))) {
+      } else if ((!uidTok || k.split("::w=")[0].endsWith(uidTok)) && (!wsTok || k.endsWith(wsTok))) {
         toRemove.push(k);
       }
     }
@@ -796,3 +821,4 @@ export function clearExportedQuickPastePatients<T extends { id: string }>(
   if (exportedSet.size === 0) return list;
   return list.filter((p) => !exportedSet.has(String(p?.id || "").trim()));
 }
+

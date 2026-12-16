@@ -25,8 +25,11 @@ import {
   readScopedHandoverCache,
   writeScopedHandoverCache,
   clearScopedHandoverCache,
+  clearLegacyUnscopedHandoverCache,
   clearExportedQuickPastePatients,
 } from "../utils/handoverSnapshot";
+import { assertReviewedForLog, buildVersionedHandoverRecord, canAcknowledgeHandover, isVersionedHandoverLog, newHandoverLogId, reviewedHandoverDigest, type VersionedHandoverRecord } from "../utils/handoverLog";
+import { getHandoverServerIso, persistHandoverAcknowledgment, persistVersionedHandover, resolveHandoverRecipient } from "../utils/handoverLogPersistence";
 import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
@@ -434,9 +437,42 @@ const handoverRowCells = (r: HandoverTableRow): string[] => [
 const paginateLegacyTableRows = (rows: HandoverTableRow[]) => paginateRows(rows, handoverRowCells);
 export default function HandoverView(props: HandoverViewProps) {
   const { isPro } = useAccess();
+  const [session, setSession] = useState(() => auth.currentUser);
+  const [verifiedScope, setVerifiedScope] = useState<{ uid: string; workspace: string } | null>(null);
+  useEffect(() => {
+    clearLegacyUnscopedHandoverCache(localStorage);
+    return onAuthStateChanged(auth, user => {
+      if (!user) clearScopedHandoverCache(localStorage);
+      setSession(user);
+    });
+  }, []);
+  useEffect(() => {
+    setVerifiedScope(null);
+    const uid = session?.uid;
+    if (!uid) return;
+    return onSnapshot(doc(db, "team_members", uid), { includeMetadataChanges: true }, snap => {
+      if (snap.metadata.fromCache || auth.currentUser?.uid !== uid) return;
+      const member = snap.data();
+      const active = member?.membershipVerified === true && ["active", "Active (Joined)"].includes(member.status);
+      const hospital = String(member?.hospitalId || member?.hospital || "").trim();
+      if (active && (!hospital || (member?.hospitalId && member?.teamId && member.hospitalId !== member.teamId))) {
+        setVerifiedScope(null);
+        return;
+      }
+      setVerifiedScope({ uid, workspace: active ? hospital : "individual" });
+    }, () => setVerifiedScope(null));
+  }, [session?.uid]);
   const recent = hasRecentHandover((props.handovers || []).map((h) => h?.timestamp));
   if (!isPro && !recent) return <ProLockedCard feature="handover" onUpgrade={() => requestProUpgrade("handover")} />;
-  return <HandoverViewInner {...props} />;
+  // Remount on exact account/workspace changes: old PHI state cannot be written
+  // into a new account's cache by a persistence effect before a reset effect runs.
+  const uid = session?.uid || "";
+  const workspace = verifiedScope?.uid === uid ? verifiedScope.workspace : "";
+  if (!uid || !workspace || auth.currentUser?.uid !== uid ||
+      (session?.email && props.profile.email?.trim().toLowerCase() !== session.email.trim().toLowerCase())) {
+    return <p className="p-4 text-sm text-slate-500">Waiting for the authenticated Handover session.</p>;
+  }
+  return <HandoverViewInner key={JSON.stringify([uid, workspace])} {...props} resolvedWorkspaceScope={workspace} />;
 }
 
 function HandoverViewInner({ 
@@ -449,8 +485,9 @@ function HandoverViewInner({
   activeSubTab: propActiveSubTab,
   setActiveSubTab: propSetActiveSubTab,
   quickPasteList: propQuickPasteList,
-  setQuickPasteList: propSetQuickPasteList
-}: HandoverViewProps) {
+  setQuickPasteList: propSetQuickPasteList,
+  resolvedWorkspaceScope
+}: HandoverViewProps & { resolvedWorkspaceScope: string }) {
   // "My Writing Style": copied handover text only. Approved abbreviations at most; no restructuring,
   // and the handover content itself is never changed. Default style = unchanged text.
   const wstyle = useWritingStyle();
@@ -513,8 +550,8 @@ function HandoverViewInner({
   }, [handoverCases]);
 
   // B.3: Authoritative user + workspace scope for fail-closed localStorage isolation (empty when signed out — never "local")
-  const ownerUid = (auth.currentUser?.uid || profile?.email || "").trim();
-  const workspaceScope = String((profile as any)?.hospitalId || profile?.hospital || "individual").trim() || "individual";
+  const ownerUid = (auth.currentUser?.uid || "").trim();
+  const workspaceScope = resolvedWorkspaceScope;
 
   // Quick Paste lists state (synced with Firestore if provided via props, else fail-closed user+workspace scoped local state)
   const [localQuickPasteList, setLocalQuickPasteList] = useState<QuickPastePatient[]>(() => {
@@ -575,9 +612,9 @@ function HandoverViewInner({
 
   // Sync quickPasteList strictly to user+workspace scoped localStorage (never unscoped — B.3)
   useEffect(() => {
-    if (!ownerUid || !workspaceScope) return;
+    if (!ownerUid || !workspaceScope || propQuickPasteList !== undefined) return;
     writeScopedHandoverCache(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope, quickPasteList);
-  }, [quickPasteList, ownerUid, workspaceScope]);
+  }, [quickPasteList, ownerUid, workspaceScope, propQuickPasteList]);
 
   // Post-Print Handover Completion State
   const [showPostPrintCleanPrompt, setShowPostPrintCleanPrompt] = useState(false);
@@ -598,12 +635,8 @@ function HandoverViewInner({
 
   // ── Direct EMR Discharge Summary States & Logic ──
   const [directDischargeList, setDirectDischargeList] = useState<DirectDischargeSummaryItem[]>(() => {
-    try {
-      const saved = localStorage.getItem("ermate_direct_discharge_list");
-      return saved ? JSON.parse(saved) : [];
-    } catch {
-      return [];
-    }
+    const saved = readScopedHandoverCache<DirectDischargeSummaryItem[]>(localStorage, "ermate_direct_discharge_list", ownerUid, workspaceScope);
+    return Array.isArray(saved) ? saved : [];
   });
 
   const [directInputText, setDirectInputText] = useState<string>("");
@@ -611,14 +644,11 @@ function HandoverViewInner({
   const [dischargeError, setDischargeError] = useState<string>("");
   const [selectedDischargeModal, setSelectedDischargeModal] = useState<DirectDischargeSummaryItem | null>(null);
 
-  // Sync directDischargeList to localStorage
+  // Persist only within the mounted, authenticated account/workspace.
   useEffect(() => {
-    try {
-      localStorage.setItem("ermate_direct_discharge_list", JSON.stringify(directDischargeList));
-    } catch (e) {
-      console.error("Failed to save directDischargeList to localStorage:", e);
-    }
-  }, [directDischargeList]);
+    if (auth.currentUser?.uid !== ownerUid) return;
+    writeScopedHandoverCache(localStorage, "ermate_direct_discharge_list", ownerUid, workspaceScope, directDischargeList);
+  }, [directDischargeList, ownerUid, workspaceScope]);
 
   const handleGenerateDirectDischarge = async (textToProcess?: string) => {
     const raw = (textToProcess !== undefined ? textToProcess : directInputText).trim();
@@ -674,15 +704,7 @@ function HandoverViewInner({
 
   const handleDeleteDirectDischarge = (id: string) => {
     if (confirm("Are you sure you want to delete this discharge summary?")) {
-      setDirectDischargeList((prev) => {
-        const updated = prev.filter((item) => item.id !== id);
-        try {
-          localStorage.setItem("ermate_direct_discharge_list", JSON.stringify(updated));
-        } catch (e) {
-          console.error("Error updating directDischargeList in localStorage:", e);
-        }
-        return updated;
-      });
+      setDirectDischargeList(prev => prev.filter(item => item.id !== id));
       if (selectedDischargeModal?.id === id) {
         setSelectedDischargeModal(null);
       }
@@ -692,7 +714,7 @@ function HandoverViewInner({
   const handleClearAllDirectDischarge = () => {
     if (confirm("Clear all generated direct discharge summaries?")) {
       setDirectDischargeList([]);
-      localStorage.removeItem("ermate_direct_discharge_list");
+      if (auth.currentUser?.uid === ownerUid) writeScopedHandoverCache(localStorage, "ermate_direct_discharge_list", ownerUid, workspaceScope, []);
     }
   };
 
@@ -960,14 +982,8 @@ function HandoverViewInner({
 
   // Medical Scribe Chat States
   const [chatMessages, setChatMessages] = useState<ScribeChatMessage[]>(() => {
-    const saved = localStorage.getItem("ermate_scribe_chat_messages");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error("Error parsing saved scribe chat messages:", e);
-      }
-    }
+    const saved = readScopedHandoverCache<ScribeChatMessage[]>(localStorage, "ermate_scribe_chat_messages", ownerUid, workspaceScope);
+    if (Array.isArray(saved)) return saved;
     return [
       {
         id: "system-1",
@@ -978,16 +994,19 @@ function HandoverViewInner({
     ];
   });
 
-  // Sync chat messages to localStorage
+  // Sync chat messages to the authenticated scoped cache.
   useEffect(() => {
-    localStorage.setItem("ermate_scribe_chat_messages", JSON.stringify(chatMessages));
-  }, [chatMessages]);
+    if (auth.currentUser?.uid !== ownerUid) return;
+    writeScopedHandoverCache(localStorage, "ermate_scribe_chat_messages", ownerUid, workspaceScope, chatMessages);
+  }, [chatMessages, ownerUid, workspaceScope]);
 
   const [scribeDraftToast, setScribeDraftToast] = useState(false);
 
   const handleSaveScribeDraft = () => {
     try {
-      localStorage.setItem("ermate_scribe_chat_messages", JSON.stringify(chatMessages));
+      if (auth.currentUser?.uid !== ownerUid || !writeScopedHandoverCache(localStorage, "ermate_scribe_chat_messages", ownerUid, workspaceScope, chatMessages)) {
+        throw new Error("Unable to save the scoped draft.");
+      }
       setScribeDraftToast(true);
       setTimeout(() => setScribeDraftToast(false), 3000);
     } catch (err) {
@@ -1010,6 +1029,12 @@ function HandoverViewInner({
   const [showPrintReport, setShowPrintReport] = useState(false);
   const [printType, setPrintType] = useState<"registry" | "quickpaste">("registry");
   const [handoverLoggedSuccess, setHandoverLoggedSuccess] = useState(false);
+  const [handoverRecipientEmail, setHandoverRecipientEmail] = useState("");
+  const [handoverLogError, setHandoverLogError] = useState<string | null>(null);
+  const [handoverLogBusy, setHandoverLogBusy] = useState(false);
+  const logBusyRef = useRef(false);
+  const mountedForLogRef = useRef(false);
+  useEffect(() => { mountedForLogRef.current = true; return () => { mountedForLogRef.current = false; }; }, []);
 
   const [handoverMeta, setHandoverMeta] = useState<{ date: string; from: string; to: string; time: string; isHistoricalDate?: boolean }>({
     date: new Date().toLocaleDateString('en-GB'),
@@ -1031,41 +1056,6 @@ function HandoverViewInner({
   }));
   const snapshotsRef = useRef(snapshotsBySource);
   snapshotsRef.current = snapshotsBySource;
-
-  // Clear all handover localStorage caches on logout or account/workspace switch (B.3 — fail closed)
-  const prevScopeKeyRef = useRef<string>(`${ownerUid}::${workspaceScope}`);
-  useEffect(() => {
-    const nextScopeKey = `${ownerUid}::${workspaceScope}`;
-    if (prevScopeKeyRef.current !== nextScopeKey) {
-      const [prevUid, prevWs] = prevScopeKeyRef.current.split("::");
-      if (!ownerUid) {
-        clearScopedHandoverCache(localStorage);
-      } else if (prevUid && prevUid !== ownerUid) {
-        clearScopedHandoverCache(localStorage, prevUid, prevWs);
-      }
-      prevScopeKeyRef.current = nextScopeKey;
-      const freshEmpty: Record<HandoverSourceType, HandoverSnapshotState> = {
-        registry: createEmptyHandoverSnapshot({ sourceType: "registry", ownerUid, workspaceScope }),
-        quickpaste: createEmptyHandoverSnapshot({ sourceType: "quickpaste", ownerUid, workspaceScope }),
-      };
-      setSnapshotsBySource(freshEmpty);
-      snapshotsRef.current = freshEmpty;
-      setEditableRows([]);
-      if (propQuickPasteList === undefined) {
-        const scopedQp = readScopedHandoverCache<QuickPastePatient[]>(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope);
-        setLocalQuickPasteList(Array.isArray(scopedQp) ? scopedQp : []);
-      }
-    }
-  }, [ownerUid, workspaceScope, propQuickPasteList]);
-
-  useEffect(() => {
-    const unsubAuth = onAuthStateChanged(auth, (user) => {
-      if (!user) {
-        clearScopedHandoverCache(localStorage);
-      }
-    });
-    return () => unsubAuth();
-  }, []);
 
   // Monotonic sequence & snapshot provenance guards for async AI refinement (prevents stale closures & late responses)
   const refineReqSeqRef = useRef(0);
@@ -1091,6 +1081,10 @@ function HandoverViewInner({
 
   // Persist a source's versioned snapshot to user+workspace scoped localStorage + Firestore (allows intentionally empty reviewed sheets!)
   const persistSourceSnapshot = useCallback((nextSnap: HandoverSnapshotState, metaOverride?: typeof handoverMeta) => {
+    if (!ownerUid || auth.currentUser?.uid !== ownerUid || nextSnap.ownerUid !== ownerUid || nextSnap.workspaceScope !== workspaceScope) {
+      setAutoSaveStatus("error");
+      return;
+    }
     const metaToSave = metaOverride || nextSnap.shiftMeta || handoverMeta;
     setAutoSaveStatus("saving");
     writeScopedHandoverCache(localStorage, `ermate_handover_snapshot_v3_${nextSnap.sourceType}`, ownerUid, workspaceScope, { ...nextSnap, shiftMeta: metaToSave });
@@ -1294,7 +1288,7 @@ function HandoverViewInner({
       (error) => {
         console.warn("[HandoverView] onSnapshot failed, falling back to scoped localStorage cache:", error);
         // B.3: Fail closed — read ONLY user+workspace scoped cache; never adopt another account's or unscoped keys.
-        if (!ownerUid || !workspaceScope) return;
+        if (!ownerUid || !workspaceScope || auth.currentUser?.uid !== ownerUid || error.code === "permission-denied" || error.code === "unauthenticated") return;
         const savedMeta = readScopedHandoverCache<typeof handoverMeta>(localStorage, "ermate_refined_handover_meta_v2", ownerUid, workspaceScope);
         for (const src of ["registry", "quickpaste"] as const) {
           const parsedSnap = readScopedHandoverCache<HandoverSnapshotState>(localStorage, `ermate_handover_snapshot_v3_${src}`, ownerUid, workspaceScope);
@@ -1710,6 +1704,66 @@ function extractLatestVitalsWithTime(
     return getActiveExportRows(reconciledSnapshots.quickpaste, reconciledSnapshots.qpFresh, reconciledSnapshots.qpEligibleIds);
   };
 
+  const currentRegistryForLog = useRef(reconciledSnapshots.registry);
+  currentRegistryForLog.current = reconciledSnapshots.registry;
+  const assertLogSession = () => {
+    if (!mountedForLogRef.current || auth.currentUser?.uid !== ownerUid) throw new Error("Your Handover session changed.");
+  };
+  const handleLogReviewedHandover = async () => {
+    if (logBusyRef.current) return;
+    logBusyRef.current = true;
+    setHandoverLogBusy(true);
+    setHandoverLogError(null);
+    setHandoverLoggedSuccess(false);
+    try {
+      assertLogSession();
+      const snapshot = currentRegistryForLog.current;
+      const rows = getResolvedHandoverRows("registry");
+      assertReviewedForLog(snapshot, rows, ownerUid);
+      const { hospital, recipient } = await resolveHandoverRecipient(ownerUid, handoverRecipientEmail);
+      if (hospital !== workspaceScope || snapshot.workspaceScope !== workspaceScope) throw new Error("The handover belongs to a different workspace.");
+      const digest = await reviewedHandoverDigest(snapshot, rows);
+      const timestamp = await getHandoverServerIso(ownerUid);
+      assertLogSession();
+      const latest = currentRegistryForLog.current;
+      assertReviewedForLog(latest, rows, ownerUid);
+      if (latest.snapshotId !== snapshot.snapshotId || latest.version !== snapshot.version || JSON.stringify(latest.shiftMeta) !== JSON.stringify(snapshot.shiftMeta)) throw new Error("The reviewed sheet changed. Review it and retry.");
+      const user = auth.currentUser!;
+      const sender = { uid: user.uid, name: profile.name.startsWith("Dr.") ? profile.name : "Dr. " + profile.name, email: user.email || "" };
+      const patientsText = rows.map(r => `${r.bed}${!isBedOnlyName(r.name) ? ` ${r.name}` : ""} (${r.triage ? String(r.triage).split(" ")[0] : "Active"} - ${r.diagnosis && !/^not documented$/i.test(r.diagnosis) ? r.diagnosis : r.complaints})`).join(", ");
+      const record = buildVersionedHandoverRecord({ id: newHandoverLogId(), serverIso: timestamp, sender, recipient, hospital, snapshot, rows, digest, patientsText });
+      // The parent Firestore listener receives the saved record. Do not use the
+      // generic optimistic array setter or show success before persistence.
+      await persistVersionedHandover(record);
+      assertLogSession();
+      setHandoverLoggedSuccess(true);
+      setHandoverRecipientEmail("");
+    } catch (err: any) {
+      if (mountedForLogRef.current) setHandoverLogError(err?.message || "Handover could not be confirmed. Review the tracker before retrying.");
+    } finally {
+      logBusyRef.current = false;
+      if (mountedForLogRef.current) setHandoverLogBusy(false);
+    }
+  };
+  const handleAcknowledgeHandover = async (record: VersionedHandoverRecord) => {
+    if (logBusyRef.current) return;
+    logBusyRef.current = true;
+    setHandoverLogBusy(true);
+    setHandoverLogError(null);
+    try {
+      assertLogSession();
+      if (!canAcknowledgeHandover(record, ownerUid)) throw new Error("Only the designated receiving clinician can acknowledge this version.");
+      const user = auth.currentUser!;
+      await persistHandoverAcknowledgment(record, { uid: user.uid, name: profile.name.startsWith("Dr.") ? profile.name : "Dr. " + profile.name, email: user.email || "" });
+      assertLogSession();
+    } catch (err: any) {
+      if (mountedForLogRef.current) setHandoverLogError(err?.message || "Acknowledgment could not be confirmed.");
+    } finally {
+      logBusyRef.current = false;
+      if (mountedForLogRef.current) setHandoverLogBusy(false);
+    }
+  };
+
   const refineSheetWithErMate = async (items: any[], explicitSnapshot?: HandoverSnapshotState) => {
     const reqSeq = ++refineReqSeqRef.current;
     const targetSnap = explicitSnapshot || snapshotsRef.current[activeSheetSource];
@@ -2076,7 +2130,7 @@ function extractLatestVitalsWithTime(
 
         if (setHandovers) {
           const newHandoverRecord: HandoverRecord = {
-            id: "H-" + Math.floor(1000 + Math.random() * 9000),
+            id: newHandoverLogId(),
             senderName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
             senderEmail: profile?.email || "",
             timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
@@ -2168,7 +2222,7 @@ function extractLatestVitalsWithTime(
 
       if (setHandovers) {
         const fallbackHandoverRecord: HandoverRecord = {
-          id: "H-" + Math.floor(1000 + Math.random() * 9000),
+          id: newHandoverLogId(),
           senderName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
           senderEmail: profile?.email || "",
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
@@ -2285,7 +2339,7 @@ function extractLatestVitalsWithTime(
 
       if (setHandovers) {
         const manualHandoverRecord: HandoverRecord = {
-          id: "H-" + Math.floor(1000 + Math.random() * 9000),
+          id: newHandoverLogId(),
           senderName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
           senderEmail: profile?.email || "",
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
@@ -3863,30 +3917,22 @@ function extractLatestVitalsWithTime(
                   Download MS Word (.doc)
                 </button>
 
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Receiving clinician (registered team email)
+                  <input type="email" value={handoverRecipientEmail} onChange={e => setHandoverRecipientEmail(e.target.value)}
+                    placeholder="doctor@hospital.example" autoComplete="off"
+                    className="mt-1 w-full rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent p-2 text-xs" />
+                </label>
                 <button
-                  disabled={selectedRegistryIds.length === 0}
-                  onClick={() => {
-                    const reviewedRows = getResolvedHandoverRows("registry");
-                    const patientsSummary = reviewedRows
-                      .map((r) => `${r.bed}${!isBedOnlyName(r.name) ? ` ${r.name}` : ""} (${r.triage ? String(r.triage).split(" ")[0] : "Active"} - ${r.diagnosis && !/^not documented$/i.test(r.diagnosis) ? r.diagnosis : r.complaints})`)
-                      .join(", ");
-                    const record: HandoverRecord = {
-                      id: "H-" + Math.floor(1000 + Math.random() * 9000),
-                      senderName: "Dr. " + profile.name,
-                      senderEmail: profile.email,
-                      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
-                      caseCount: reviewedRows.length,
-                      patientsText: patientsSummary || "No active patients in reviewed handover snapshot"
-                    };
-                    setHandovers(prev => [record, ...prev]);
-                    setHandoverLoggedSuccess(true);
-                    setTimeout(() => setHandoverLoggedSuccess(false), 5000);
-                  }}
-                  className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
+                  type="button"
+                  disabled={handoverLogBusy || !handoverRecipientEmail.trim() || !reconciledSnapshots.registry.initialized || !getResolvedHandoverRows("registry").length}
+                  onClick={handleLogReviewedHandover}
+                  className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
                 >
                   <CheckCircle className="w-4 h-4" />
-                  Log Handover to Registry
+                  {handoverLogBusy ? "Saving Handover…" : "Log Reviewed Handover to Registry"}
                 </button>
+                {!reconciledSnapshots.registry.initialized && <p className="text-[11px] text-slate-500">Generate and review the sheet before logging a clinical handover.</p>}
 
                 <button
                   disabled={selectedRegistryIds.length === 0}
@@ -3935,6 +3981,7 @@ function extractLatestVitalsWithTime(
               </div>
             </div>
 
+            {handoverLogError && <p role="alert" className="text-xs text-red-700 dark:text-red-300">{handoverLogError}</p>}
             {/* Handover Log Success Alert */}
             {handoverLoggedSuccess && (
               <div className="bg-emerald-500 text-white p-3.5 rounded-xl font-bold text-xs flex items-center justify-between shadow-md">
@@ -3968,7 +4015,9 @@ function extractLatestVitalsWithTime(
               ) : (
                 <div className="space-y-3 max-h-[300px] overflow-y-auto pr-1">
                   {handovers.map((hand, idx) => {
-                    const isAckBySomeone = !!hand.acknowledgedBy;
+                    const versioned = isVersionedHandoverLog(hand);
+                    const isAckBySomeone = versioned ? hand.acknowledgmentState === "acknowledged" && !!hand.acknowledgedUid && !!hand.acknowledgedTime : !!hand.acknowledgedBy;
+                    const canAck = versioned && canAcknowledgeHandover(hand, ownerUid);
                     return (
                       <div key={`${hand.id}-${idx}`} className="p-3 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-850 rounded-xl space-y-2">
                         <div className="flex items-center justify-between gap-2">
@@ -3978,37 +4027,35 @@ function extractLatestVitalsWithTime(
                           {isAckBySomeone ? (
                             <span className="text-[9px] bg-emerald-50 text-emerald-700 dark:bg-emerald-950/20 dark:text-emerald-400 px-1.5 py-0.5 rounded-full border border-emerald-200/30 font-extrabold flex items-center gap-0.5">
                               <Check className="w-3 h-3 text-emerald-500" />
-                              ACKNOWLEDGED
+                              {versioned ? "ACKNOWLEDGED" : "LEGACY ACK / UNBOUND"}
                             </span>
                           ) : (
                             <span className="text-[9px] bg-amber-50 text-amber-700 dark:bg-amber-950/20 dark:text-amber-400 px-1.5 py-0.5 rounded-full border border-amber-200/30 font-extrabold animate-pulse">
-                              AWAITING ACK
+                              {versioned ? "AWAITING ACK" : "LEGACY / UNBOUND"}
                             </span>
                           )}
                         </div>
 
                         <div className="text-[11px] text-slate-600 dark:text-slate-400">
                           <p><span className="font-bold">From:</span> {hand.senderName}</p>
+                          {versioned && <>
+                            <p><span className="font-bold">To:</span> {hand.receivingClinicianName} ({hand.receivingClinicianEmail})</p>
+                            <p className="break-all">Snapshot {hand.snapshotId} · v{hand.snapshotVersion}</p>
+                          </>}
                           <p className="line-clamp-2 italic text-slate-500 mt-1">"{hand.patientsText}"</p>
                         </div>
 
                         <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
                           <span>{hand.timestamp}</span>
                           {isAckBySomeone ? (
-                            <span className="text-emerald-500">By: {hand.acknowledgedBy}</span>
+                            <span className="text-emerald-500">By: {hand.acknowledgedBy} {hand.acknowledgedTime}</span>
                           ) : (
-                            <button
-                              onClick={() => {
-                                setHandovers(prev => prev.map(h => h.id === hand.id ? {
-                                  ...h,
-                                  acknowledgedBy: "Dr. " + profile.name,
-                                  acknowledgedTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today"
-                                } : h));
-                              }}
-                              className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline text-[10px]"
+                            canAck ? <button type="button" disabled={handoverLogBusy}
+                              onClick={() => { if (isVersionedHandoverLog(hand)) void handleAcknowledgeHandover(hand); }}
+                              className="text-indigo-600 dark:text-indigo-400 font-bold hover:underline text-[10px] disabled:opacity-50"
                             >
-                              Sign Off & Acknowledge Receipt
-                            </button>
+                              Acknowledge this snapshot version
+                            </button> : <span>{versioned ? "Waiting for designated receiver" : "No version-bound receipt"}</span>
                           )}
                         </div>
                       </div>
@@ -4332,7 +4379,7 @@ function extractLatestVitalsWithTime(
 
                                       if (setHandovers) {
                                         const restoredRecord: HandoverRecord = {
-                                          id: "H-" + Math.floor(1000 + Math.random() * 9000),
+                                          id: newHandoverLogId(),
                                           senderName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
                                           senderEmail: profile?.email || "",
                                           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
