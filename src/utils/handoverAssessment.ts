@@ -58,24 +58,30 @@ export function repeatsText(fragment: string, reference: string): boolean {
   return false;
 }
 
+const UNAVAILABLE_RESULT_RE = /\b(?:result\s+unavailable|results?\s+not\s+(?:available|ready|back|yet)|unavailable|no\s+report(?:\s+yet)?|report\s+(?:not\s+(?:available|ready|yet)|unavailable|pending|awaited)|not\s+(?:performed|done|obtained|recorded|available|yet\s+(?:done|performed|reported))|sample\s+rejected|cancelled|canceled|declined|refused)\b/i;
+
 /** A line that carries a documented value or a stated qualitative result. */
 export function hasDocumentedResult(line: string): boolean {
   // 14 Dec 2026: a line the model built as "Name — <status>" (listed / ordered / sent) is never a result.
-  if (/\s—\s(?:result not documented|ordered|sent|sample collected|performed, result not documented|pending \(as documented\)|listed, result not documented)\b/i.test(line)) return false;
+  if (/\s—\s(?:result not documented|ordered|sent|sample collected|performed, result not documented|pending \(as documented\)|listed, result not documented|resulted|result reviewed)\b/i.test(line)) return false;
   if (isPlanInstruction(line)) return false;                      // "GRBS Q8H", "to do routine bloods"
+  if (UNAVAILABLE_RESULT_RE.test(line)) return false;             // "ECG: result unavailable", "CXR: no report yet", "ECG: not performed"
   if (isNarrativeFragment(line) || isDurationHistory(line) || isAssessmentFragment(line)) return false;
-  // 16 Dec 2026 (HOV-R03): a time or date is WHEN, never a result. "CT brain at 14:00" has no documented result.
+  // 16 Dec 2026 (HOV-R03): a time, date, or scan/series/attempt ordinal is NEVER a measured result.
+  // "CT brain scan 2 at 14:00" has no documented result.
   const valuePart = line
     .replace(/^\s*\[[^\]]*\]\s*/, "")
     .replace(/\b(?:at|@|by|on|since|from|till|until)?\s*\b(?:(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]\.?m\.?)?|(?:[01]?\d|2[0-3])\.[0-5]\d\s*(?:[ap]\.?m\.?|hrs?|hours))(?:\s*(?:hrs?|hours))?(?![\d])/gi, " ")
     .replace(/\b(?:on\s+)?\d{1,2}[\/-]\d{1,2}(?:[\/-]\d{2,4})?\b/g, " ")
+    .replace(/\b(?:scan|series|view|film|repeat|attempt|set|sample|vial|tube|lead|day|hr|hour|hrs|hours|min|mins|minute|minutes|week|weeks|month|months|year|years)\s*#?\s*\d+\b/gi, " ")
+    .replace(/#\s*\d+\b/g, " ")
     .replace(/\s+/g, " ").trim();
-  // A number counts only as a measured value: "GRBS 105", "Hb: 9.8", "pH 7.31", "Trop I 0.04" — not "2 days".
-  if (/\b[A-Za-z][A-Za-z0-9 /().-]{0,30}?\s*[:=\-]?\s*[<>]?\d+(?:\.\d+)?\s*(?:mg\/dl|g\/dl|mmol\/l|meq\/l|%|ng\/ml|u\/l|iu\/l|mm\s?hg|\/cumm|lakhs?|k\/ul|sec|s)?\b/i.test(valuePart) && /\d/.test(valuePart)) return true;
+  // A number counts only as a measured value: "GRBS 105", "Hb: 9.8", "pH 7.31", "Trop I 0.04" — not "2 days" or "scan 2".
+  if (/\b[A-Za-z][A-Za-z0-9 /().-]{0,30}?\s*[:=\-]?\s*[<>≤≥]?\s*\d+(?:\.\d+)?\s*(?:mg\/dl|g\/dl|mmol\/l|meq\/l|%|ng\/ml|pg\/ml|u\/l|iu\/l|mm\s?hg|\/cumm|lakhs?|k\/ul|sec|s)?\b/i.test(valuePart) && /\d/.test(valuePart)) return true;
   if (/\b(?:normal|abnormal|positive|negative|elevated|raised|low|high|clear|detected|reactive|non-reactive|no\s+(?:acute|bleed|fracture|pneumothorax|effusion|pe|dvt|free\s+fluid|consolidation|cardiomegaly|ischemia|mass|infarct|hemorrhage|haemorrhage|abnormality|evidence\s+of|obstruction|perforation|collection)|shows?|showed|reported|impression|suspected|adequate|congested|collapsing|dilated|reduced|preserved|good|poor|absent|present|rwma|consolidation|cardiomegaly)\b/i.test(line)) return true;
   // "Bedside Echo: Adequate LV function, IVC congested" — a named test followed by findings after a colon.
   const m = /^[A-Za-z][A-Za-z0-9 /&().-]{1,40}:\s*(.+)$/.exec(valuePart);
-  return !!(m && m[1].trim().length >= 3 && !/^(?:at|@|by|on)?\s*$/i.test(m[1].trim()) && !/^(?:pending|awaited|sent|ordered|to\s+do|planned?|advised|scheduled|due|slot)\b/i.test(m[1].trim()));
+  return !!(m && m[1].trim().length >= 3 && !/^(?:at|@|by|on)?\s*$/i.test(m[1].trim()) && !/^(?:pending|awaited|awaiting|sent|ordered|to\s+do|planned?|advised|scheduled|due|slot|unavailable|result\s+unavailable|no\s+report|not\s+(?:performed|done|available|documented|yet)|cancelled|canceled|nil|none|n\/?a|-+)\b/i.test(m[1].trim()));
 }
 
 // ── Handover text rules (4 Dec 2026, printed-handover audit) ──────────────────
@@ -797,12 +803,25 @@ export function splitLegacyAssessment(assessment: string | null | undefined): {
 
 /** "BP 130/90 · RR 24 · GCS 15 (E4V5M6)" → tiles. A value with "?" is a value to verify. */
 export function vitalTiles(vitals: string | null | undefined): { label: string; value: string; verify: boolean }[] {
-  // 16 Dec 2026 (HOV-R23): a placeholder is NOT a vital — "Not documented" gives no tile, so readiness cannot count it.
-  const PLACEHOLDER = /^(?:not\s+(?:yet\s+)?documented|vitals\s+not\s+documented|n\/?a|nil|none|-+|unknown)\.?$/i;
-  return String(vitals || "").split(/\s*·\s*|\n/).map((p) => p.trim()).filter((p) => p && !PLACEHOLDER.test(p)).map((p) => {
-    const m = /^([A-Za-z₂O2]+(?:\s*\(RA\))?)\s+(.+)$/.exec(p);
-    return m ? { label: m[1], value: m[2], verify: /\?/.test(m[2]) } : { label: "", value: p, verify: /\?/.test(p) };
-  });
+  // 16 Dec 2026 (HOV-R16 / HOV-R23): placeholders ("Not documented", "BP N/A", "HR not documented") and time-only tokens ("@ 14:00") are NEVER vital tiles.
+  const PLACEHOLDER = /^(?:not\s+(?:yet\s+)?documented|vitals?\s+not\s+documented|n\/?a|nil|none|-+|—+|unknown|unspecified|\?+)\.?$/i;
+  const TIME_ONLY = /^(?:(?:@|at|time)\s*:?\s*)?\[?(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]\.?M\.?)?\]?$/i;
+  const out: { label: string; value: string; verify: boolean }[] = [];
+  for (const rawSeg of String(vitals || "").split(/\s*·\s*|\n/)) {
+    const p = rawSeg.trim();
+    if (!p || PLACEHOLDER.test(p) || TIME_ONLY.test(p)) continue;
+    const m = /^([A-Za-z₂O2]+(?:\s*\(RA\))?)\s*[:=]?\s*(.+)$/.exec(p);
+    if (m) {
+      const label = m[1].trim();
+      const val = m[2].trim();
+      if (!val || PLACEHOLDER.test(val) || TIME_ONLY.test(val)) continue;
+      out.push({ label, value: val, verify: /\?/.test(val) });
+    } else {
+      if (PLACEHOLDER.test(p) || TIME_ONLY.test(p)) continue;
+      out.push({ label: "", value: p, verify: /\?/.test(p) });
+    }
+  }
+  return out;
 }
 
 /** A dictated vital that failed the plausibility check is still SHOWN, as dictated with "?" (never dropped, never fixed). */

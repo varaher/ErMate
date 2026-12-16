@@ -2826,10 +2826,13 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         const erNoRaw = cleanStr(p.erNo);
         const erNoStr = erNoRaw && !/^(?:n\/?a|nil|-+)$/i.test(erNoRaw) ? erNoRaw : "";
 
-        const headerTitle = `${idx + 1}. [${bedStr}]${nameStr ? `  ${nameStr}` : ""} (${ageSexStr})`;
+        const weightStr = cleanStr(p.weight);
+        const triageStr = cleanStr(p.triage);
+        const headerTitle = `${idx + 1}. [${bedStr}]${nameStr ? `  ${nameStr}` : ""} (${ageSexStr})${weightStr ? ` · ${weightStr}` : ""}${triageStr ? ` · ${triageStr}` : ""}`;
 
         const treatingDoctor = cleanStr(p.treatingPhysician || p.doctor) || "Not documented";
         const admittingConsultant = cleanStr(p.admittingConsultant) || "Not documented";
+        const reviewingConsultant = cleanStr(p.reviewingConsultant);
         const vitalsBase = cleanStr(p.vitals) || "Not documented";
         const o2Deliv = cleanStr(p.o2Delivery);
         const vitalsWithO2 = o2Deliv && !vitalsBase.toLowerCase().includes(o2Deliv.toLowerCase()) && !/not documented/i.test(vitalsBase)
@@ -2840,8 +2843,10 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         const subheaderStr = [
           erNoStr ? `ER No: ${erNoStr}` : "",
           `Treating Dr: ${treatingDoctor}`,
-          `Consultant: ${admittingConsultant}`,
-          `Vitals: ${vitalsWithO2}`,
+          `Admitting Cons: ${admittingConsultant}`,
+          isPresent(reviewingConsultant) ? `Reviewing Cons: ${reviewingConsultant}` : "",
+          `Latest Vitals: ${vitalsWithO2}`,
+          isPresent(p.earlierVitals) ? `Earlier: ${cleanStr(p.earlierVitals)}` : "",
         ].filter(Boolean).join("  |  ");
 
         const complaintsText = cleanStr(p.complaints || p.situation || p.presentingComplaint) || "Not documented";

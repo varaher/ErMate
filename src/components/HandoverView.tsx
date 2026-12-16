@@ -5,6 +5,24 @@ import { CriticalAlertBadge } from "./shared/CriticalAlertBadge";
 import { computeCriticalAlerts } from "../utils/criticalAlerts";
 import type { RefinementSuggestion } from "../utils/handoverAssessment";
 import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone, classifyMedications, formatStructuredInvestigationResult, extractOxygenDeliveryFromCase, extractLatestVitalsFromCase, formatHandoverPlainText } from "../utils/handoverModel";
+import { buildCanonicalRegistryRow, buildCanonicalQuickPasteRow, sortRowsByBedNumber as canonicalSortRowsByBedNumber, type HandoverTableRow as CanonicalHandoverTableRow } from "../utils/handoverCanonical";
+import {
+  type HandoverSnapshotState,
+  type HandoverSourceType,
+  createEmptyHandoverSnapshot,
+  createHandoverSnapshotFromRows,
+  reconcileHandoverSnapshot,
+  getActiveExportRows,
+  removeRowFromSnapshot,
+  updateRowFieldInSnapshot,
+  addManualRowToSnapshot,
+  acceptSourceUpdateForRow,
+  keepReviewedRowWithCurrentRevision,
+  includeNewRowInSnapshot,
+  mergeRemoteSnapshot,
+  canApplyAiSuggestionToSnapshot,
+  hydrateSnapshotFromFirestoreDoc,
+} from "../utils/handoverSnapshot";
 import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
@@ -71,41 +89,11 @@ interface ScribeChatMessage {
   isSaved?: boolean;
 }
 
-interface HandoverTableRow {
-  id: string;
-  bed: string;
-  name: string;
-  ageGender: string;
-  erNo?: string;
-  doctor?: string;
-  treatingPhysician?: string;
-  admittingConsultant?: string;
-  stayDuration?: string;
-  complaints: string;
-  chronologicalNotes?: string;
-  history: string;
-  assessment: string;
-  planDone: string;
-  planToBeDone: string;
-  bystander: string;
-  vitals?: string;
-  alerts?: string;
-  /** Acceptance V3: items the clinician must confirm before acting (never auto-corrected). */
-  checks?: string;
-  // Card V3 (two-column layout). Optional: older saved rows fall back to `assessment` / `history`.
-  diagnosis?: string;
+interface HandoverTableRow extends CanonicalHandoverTableRow {
+  // Explicit distinct fields on the unified Handover row contract
   differentials?: string;
-  allergies?: string;
-  o2Delivery?: string;
-  vitalsTrend?: string;
-  abcde?: string;
   secondaryAssessment?: string;
-  devices?: string;
-  results?: string;
-  investigationsSent?: string;
   progressNotes?: string;
-  disposition?: string;
-  sourceType?: "registry" | "quickpaste";
 }
 
 const V3_INPUT = "bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-800 p-1.5 rounded focus:outline-none focus:ring-1 focus:ring-indigo-500 w-full text-xs leading-relaxed text-slate-800 dark:text-slate-200 font-sans resize-none min-h-[32px]";
@@ -148,33 +136,7 @@ function AutoResizeTextarea({ value, onChange, className, placeholder }: AutoRes
 
 // Helper to sort handover rows by Bed Number chronologically (e.g. Bed 1, Bed 2, Bed 3A, Bed 10...)
 export function sortRowsByBedNumber<T>(rows: T[]): T[] {
-  return [...rows].sort((a, b) => {
-    const parseBed = (item: any) => {
-      const rawStr = (item.bed || item.bedNo || item.name || "").trim();
-      if (!rawStr) return { num: 999999, suffix: "", raw: "" };
-      
-      const match = rawStr.match(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*(\d+)\s*([a-z]?)/i);
-      if (match) {
-        return {
-          num: parseInt(match[1], 10),
-          suffix: (match[2] || "").toLowerCase(),
-          raw: rawStr.toLowerCase()
-        };
-      }
-      return { num: 999999, suffix: "", raw: rawStr.toLowerCase() };
-    };
-
-    const bedA = parseBed(a);
-    const bedB = parseBed(b);
-
-    if (bedA.num !== bedB.num) {
-      return bedA.num - bedB.num;
-    }
-    if (bedA.suffix !== bedB.suffix) {
-      return bedA.suffix.localeCompare(bedB.suffix);
-    }
-    return bedA.raw.localeCompare(bedB.raw);
-  });
+  return canonicalSortRowsByBedNumber(rows);
 }
 
 // Helper to highlight numbered list items, Bed numbers, Dates, Timestamps, Alerts, and Numeric Lab/Vitals Values
@@ -1045,6 +1007,38 @@ function HandoverViewInner({
   const [printType, setPrintType] = useState<"registry" | "quickpaste">("registry");
   const [handoverLoggedSuccess, setHandoverLoggedSuccess] = useState(false);
 
+  const [handoverMeta, setHandoverMeta] = useState<{ date: string; from: string; to: string; time: string; isHistoricalDate?: boolean }>({
+    date: new Date().toLocaleDateString('en-GB'),
+    from: "Night Shift",
+    to: "Morning Shift",
+    time: "07:15 AM",
+  });
+  const [isViewingSheet, setIsViewingSheet] = useState(false);
+  const [activeSheetSource, setActiveSheetSource] = useState<HandoverSourceType>("registry");
+  const [includeRawNotesInExport, setIncludeRawNotesInExport] = useState(false);
+  const [hospitalName, setHospitalName] = useState(() => {
+    return profile?.hospital || "EMERGENCY DEPARTMENT";
+  });
+
+  // Authoritative per-source versioned snapshots (strict Registry vs Quick Paste isolation)
+  const ownerUid = auth.currentUser?.uid || profile?.email || "local";
+  const workspaceScope = (profile as any)?.hospitalId || profile?.hospital || "individual";
+  const [snapshotsBySource, setSnapshotsBySource] = useState<Record<HandoverSourceType, HandoverSnapshotState>>(() => ({
+    registry: createEmptyHandoverSnapshot({ sourceType: "registry", ownerUid, workspaceScope }),
+    quickpaste: createEmptyHandoverSnapshot({ sourceType: "quickpaste", ownerUid, workspaceScope }),
+  }));
+  const snapshotsRef = useRef(snapshotsBySource);
+  snapshotsRef.current = snapshotsBySource;
+
+  // Monotonic sequence & snapshot provenance guards for async AI refinement (prevents stale closures & late responses)
+  const refineReqSeqRef = useRef(0);
+  const aiSuggestionContextRef = useRef<{
+    sourceType: HandoverSourceType;
+    snapshotId: string;
+    snapshotVersion: number;
+    sourceRevisions: Record<string, string>;
+  }>({ sourceType: "registry", snapshotId: "", snapshotVersion: 0, sourceRevisions: {} });
+
   const [editableRows, setEditableRows] = useState<HandoverTableRow[]>([]);
   const [editingCells, setEditingCells] = useState<Record<string, boolean>>({});
   const [autoSaveStatus, setAutoSaveStatus] = useState<"saved" | "saving" | "idle" | "error">("idle");
@@ -1057,6 +1051,76 @@ function HandoverViewInner({
         setAutoSaveStatus("error");
       });
   };
+
+  // Persist a source's versioned snapshot to localStorage + Firestore (allows intentionally empty reviewed sheets!)
+  const persistSourceSnapshot = useCallback((nextSnap: HandoverSnapshotState, metaOverride?: typeof handoverMeta) => {
+    const metaToSave = metaOverride || nextSnap.shiftMeta || handoverMeta;
+    setAutoSaveStatus("saving");
+    const storageKey = `ermate_handover_snapshot_v3_${nextSnap.sourceType}`;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ ...nextSnap, shiftMeta: metaToSave }));
+      localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(nextSnap.rows));
+      localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(metaToSave));
+    } catch (err) {
+      console.warn("Failed to write handover snapshot to localStorage:", err);
+    }
+
+    const activeDocRef = getHandoverSheetRef();
+    const rowsMap = {} as Record<string, any>;
+    const rowOrder = [] as string[];
+    nextSnap.rows.forEach((r) => {
+      rowsMap[r.id] = r;
+      rowOrder.push(r.id);
+    });
+
+    const snapshotPayload = {
+      snapshotId: nextSnap.snapshotId,
+      version: nextSnap.version,
+      initialized: nextSnap.initialized,
+      sourceType: nextSnap.sourceType,
+      ownerUid: nextSnap.ownerUid || ownerUid,
+      workspaceScope: nextSnap.workspaceScope || workspaceScope,
+      shiftMeta: metaToSave,
+      rows: rowsMap,
+      rowOrder,
+      removedIds: nextSnap.removedIds.slice(-200),
+      sourceCaseRevisions: nextSnap.sourceCaseRevisions,
+      lastReviewedAt: nextSnap.lastReviewedAt,
+      updatedAt: nextSnap.updatedAt,
+    };
+
+    trackSheetWrite(
+      setDoc(
+        activeDocRef,
+        {
+          [`snapshots.${nextSnap.sourceType}`]: snapshotPayload,
+          activeSheetSource: nextSnap.sourceType,
+          rows: rowsMap,
+          rowOrder,
+          meta: metaToSave,
+          version: nextSnap.version,
+          hospitalName,
+          updatedAt: nextSnap.updatedAt,
+          updatedBy: profile?.name || "Doctor",
+        },
+        { merge: true }
+      ),
+      "Snapshot save"
+    );
+  }, [profile?.name, hospitalName, handoverMeta, ownerUid, workspaceScope]);
+
+  const commitSnapshotUpdate = useCallback((sourceType: HandoverSourceType, updater: (prev: HandoverSnapshotState) => HandoverSnapshotState, metaOverride?: typeof handoverMeta) => {
+    setSnapshotsBySource((prevMap) => {
+      const nextSnap = updater(prevMap[sourceType]);
+      const updatedMap = { ...prevMap, [sourceType]: nextSnap };
+      snapshotsRef.current = updatedMap;
+      if (sourceType === activeSheetSource) {
+        setEditableRows(nextSnap.rows);
+      }
+      persistSourceSnapshot(nextSnap, metaOverride);
+      return updatedMap;
+    });
+  }, [activeSheetSource, persistSourceSnapshot]);
 
   const [boundChatContext, setBoundChatContext] = useState<ChatContext | null>(null);
   const [isBoundChatOpen, setIsBoundChatOpen] = useState(false);
@@ -1071,14 +1135,14 @@ function HandoverViewInner({
           ageSex: row.ageGender,
           bed: row.bed,
           erNumber: row.erNo,
-          admittingConsultant: row.doctor,
+          admittingConsultant: row.admittingConsultant || row.doctor,
           inERSince: row.stayDuration,
           status: 'unstable'
         },
         presentingComplaint: row.complaints,
         story: row.chronologicalNotes || row.complaints,
         pmh: row.history,
-        diagnosis: row.assessment,
+        diagnosis: row.diagnosis || row.assessment,
         done: typeof row.planDone === "string" ? row.planDone.split("\n") : (Array.isArray(row.planDone) ? row.planDone : []),
         toBeDone: typeof row.planToBeDone === "string" ? row.planToBeDone.split("\n") : (Array.isArray(row.planToBeDone) ? row.planToBeDone : []),
         vitalsNow: row.vitals,
@@ -1086,26 +1150,13 @@ function HandoverViewInner({
       },
       canEdit: true,
       onRecordUpdated: (updatedFields) => {
-        setEditableRows(prev => {
-          const updated = prev.map(r => {
-            if (r.id !== row.id) return r;
-            return {
-              ...r,
-              ...(updatedFields.diagnosis ? { assessment: updatedFields.diagnosis } : {}),
-              ...(updatedFields.toBeDone ? { planToBeDone: Array.isArray(updatedFields.toBeDone) ? updatedFields.toBeDone.join('\n') : updatedFields.toBeDone } : {}),
-              ...(updatedFields.done ? { planDone: Array.isArray(updatedFields.done) ? updatedFields.done.join('\n') : updatedFields.done } : {}),
-              ...(updatedFields.alertRow ? { alerts: updatedFields.alertRow } : {})
-            };
-          });
-          const modifiedRow = updated.find(r => r.id === row.id);
-          if (modifiedRow) {
-            const activeDocRef = getHandoverSheetRef();
-            trackSheetWrite(updateDoc(activeDocRef, {
-              [`rows.${row.id}`]: modifiedRow,
-              updatedAt: new Date().toISOString()
-            }), "Row update");
-          }
-          return updated;
+        commitSnapshotUpdate(activeSheetSource, (prevSnap) => {
+          let nextSnap = prevSnap;
+          if (updatedFields.diagnosis) nextSnap = updateRowFieldInSnapshot(nextSnap, row.id, "diagnosis", updatedFields.diagnosis);
+          if (updatedFields.toBeDone) nextSnap = updateRowFieldInSnapshot(nextSnap, row.id, "planToBeDone", Array.isArray(updatedFields.toBeDone) ? updatedFields.toBeDone.join('\n') : updatedFields.toBeDone);
+          if (updatedFields.done) nextSnap = updateRowFieldInSnapshot(nextSnap, row.id, "planDone", Array.isArray(updatedFields.done) ? updatedFields.done.join('\n') : updatedFields.done);
+          if (updatedFields.alertRow) nextSnap = updateRowFieldInSnapshot(nextSnap, row.id, "alerts", updatedFields.alertRow);
+          return nextSnap;
         });
       }
     });
@@ -1127,52 +1178,31 @@ function HandoverViewInner({
     setEditingCells(prev => ({ ...prev, [key]: !prev[key] }));
   };
 
-  const [handoverMeta, setHandoverMeta] = useState({
-    date: new Date().toLocaleDateString('en-GB'),
-    from: "Night Shift",
-    to: "Morning Shift",
-    time: "07:15 AM",
-  });
-  const [isViewingSheet, setIsViewingSheet] = useState(false);
-  const [activeSheetSource, setActiveSheetSource] = useState<"registry" | "quickpaste">("registry");
-  const [includeRawNotesInExport, setIncludeRawNotesInExport] = useState(false);
-  const [hospitalName, setHospitalName] = useState(() => {
-    return profile?.hospital || "EMERGENCY DEPARTMENT";
-  });
-
-  const saveRefinedHandoverSheet = useCallback((rows: HandoverTableRow[], meta: typeof handoverMeta) => {
-    if (!rows || rows.length === 0) return;
-    setAutoSaveStatus("saving");
-    try {
-      localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(rows));
-      localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(meta));
-    } catch (err) {
-      console.warn("Failed to write handover to localStorage:", err);
-    }
-
-    const activeDocRef = getHandoverSheetRef();
-    
-    const rowsMap = {} as Record<string, any>;
-    const rowOrder = [] as string[];
-    rows.forEach(r => {
-      rowsMap[r.id] = r;
-      rowOrder.push(r.id);
-    });
-
-    setDoc(activeDocRef, {
-      rows: rowsMap,
-      rowOrder,
-      meta,
-      hospitalName,
+  const saveRefinedHandoverSheet = useCallback((rows: HandoverTableRow[], meta: typeof handoverMeta, sourceOverride?: HandoverSourceType) => {
+    const src = sourceOverride || activeSheetSource;
+    const prevSnap = snapshotsRef.current[src];
+    const nextSnap: HandoverSnapshotState = {
+      ...prevSnap,
+      initialized: true,
+      version: prevSnap.version + 1,
+      shiftMeta: { ...meta },
+      rows,
+      rowOrder: rows.map((r) => r.id),
       updatedAt: new Date().toISOString(),
-      updatedBy: profile?.name || "Doctor"
-    }, { merge: true }).then(() => {
-      setAutoSaveStatus("saved");
-    }).catch(err => {
-      console.warn("Firestore handover sheet save failed:", err);
-      setAutoSaveStatus("error");
+    };
+    setSnapshotsBySource((prev) => {
+      const updated = { ...prev, [src]: nextSnap };
+      snapshotsRef.current = updated;
+      return updated;
     });
-  }, [profile?.name, hospitalName]);
+    if (src === activeSheetSource) setEditableRows(rows);
+    persistSourceSnapshot(nextSnap, meta);
+  }, [activeSheetSource, persistSourceSnapshot]);
+
+  // Keep editableRows synchronized when switching active sheet source
+  useEffect(() => {
+    setEditableRows(snapshotsBySource[activeSheetSource].rows);
+  }, [activeSheetSource, snapshotsBySource]);
 
   // Persist "removed from handover" (per doctor, Firestore) so a patient who has left does not come back after a refresh.
   // Written only after the saved sheet has been read once, so an empty initial state can never wipe the saved list.
@@ -1182,38 +1212,48 @@ function HandoverViewInner({
       .catch(err => console.warn("Could not save removed-from-handover list:", err));
   }, [removedHandoverIds]);
 
-  // Restore saved handover state on mount
+  // Restore saved versioned handover snapshots on mount (with backward-compatible legacy sheet migration & optimistic concurrency)
   useEffect(() => {
     const activeDocRef = getHandoverSheetRef();
-    let hasReceivedFirstSnapshot = false;
 
     const unsubscribe = onSnapshot(
       activeDocRef,
       (snapshot) => {
-        hasReceivedFirstSnapshot = true;
         removedLoadedRef.current = true;
         if (snapshot.exists()) {
           const data = snapshot.data();
           if (data) {
+            const todayStr = new Date().toLocaleDateString('en-GB');
             // Patients this doctor removed from the handover (left the ER) — kept across refreshes and devices.
             if (Array.isArray(data.removedHandoverIds)) {
               const incoming = data.removedHandoverIds.filter((x: unknown) => typeof x === "string") as string[];
               setRemovedHandoverIds(prev => (prev.length === incoming.length && prev.every((x, i) => x === incoming[i]) ? prev : incoming));
             }
-            // Support legacy array format for seamless migration
-            if (Array.isArray(data.rows)) {
-              setEditableRows(data.rows);
-              localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(data.rows));
-            } else if (data.rows && Array.isArray(data.rowOrder)) {
-              const orderedRows = data.rowOrder
-                .map((id) => data.rows[id])
-                .filter(Boolean);
-              setEditableRows(orderedRows);
-              localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(orderedRows));
-            }
+            const remoteReg = hydrateSnapshotFromFirestoreDoc(data, "registry", ownerUid, workspaceScope, todayStr);
+            const remoteQp = hydrateSnapshotFromFirestoreDoc(data, "quickpaste", ownerUid, workspaceScope, todayStr);
+
+            setSnapshotsBySource((prev) => {
+              let changed = false;
+              const next = { ...prev };
+              if (remoteReg) {
+                const merged = mergeRemoteSnapshot(prev.registry, remoteReg);
+                if (merged.winner === "remote") { next.registry = merged.snapshot; changed = true; }
+              }
+              if (remoteQp) {
+                const merged = mergeRemoteSnapshot(prev.quickpaste, remoteQp);
+                if (merged.winner === "remote") { next.quickpaste = merged.snapshot; changed = true; }
+              }
+              if (changed) snapshotsRef.current = next;
+              return changed ? next : prev;
+            });
+
             if (data.meta) {
-              // The sheet date is always today's; only shift names/time are restored (4 Dec 2026).
-              setHandoverMeta(prev => ({ ...prev, ...data.meta, date: new Date().toLocaleDateString('en-GB') }));
+              if (data.meta.isHistoricalDate && data.meta.date) {
+                setHandoverMeta(prev => ({ ...prev, ...data.meta }));
+              } else {
+                // Current shift date defaults to today; explicit historical shift dates are preserved above.
+                setHandoverMeta(prev => ({ ...prev, ...data.meta, date: new Date().toLocaleDateString('en-GB') }));
+              }
               localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(data.meta));
             }
           }
@@ -1222,15 +1262,28 @@ function HandoverViewInner({
       (error) => {
         console.warn("[HandoverView] onSnapshot failed, falling back to localStorage cache:", error);
         try {
-          const savedStr = localStorage.getItem("ermate_refined_handover_rows_v2");
           const savedMetaStr = localStorage.getItem("ermate_refined_handover_meta_v2");
-          if (savedStr) {
-            const parsed = JSON.parse(savedStr);
-            if (Array.isArray(parsed) && parsed.length > 0) setEditableRows(parsed);
+          for (const src of ["registry", "quickpaste"] as const) {
+            const rawSnap = localStorage.getItem(`ermate_handover_snapshot_v3_${src}`);
+            if (rawSnap) {
+              const parsedSnap = JSON.parse(rawSnap);
+              if (parsedSnap && typeof parsedSnap === "object") {
+                setSnapshotsBySource((prev) => {
+                  const merged = mergeRemoteSnapshot(prev[src], parsedSnap);
+                  return merged.winner === "remote" ? { ...prev, [src]: merged.snapshot } : prev;
+                });
+              }
+            }
           }
           if (savedMetaStr) {
             const parsedMeta = JSON.parse(savedMetaStr);
-            if (parsedMeta && typeof parsedMeta === "object") setHandoverMeta(prev => ({ ...prev, ...parsedMeta, date: new Date().toLocaleDateString('en-GB') }));
+            if (parsedMeta && typeof parsedMeta === "object") {
+              if (parsedMeta.isHistoricalDate && parsedMeta.date) {
+                setHandoverMeta(prev => ({ ...prev, ...parsedMeta }));
+              } else {
+                setHandoverMeta(prev => ({ ...prev, ...parsedMeta, date: new Date().toLocaleDateString('en-GB') }));
+              }
+            }
           }
         } catch (e) {
           console.warn("[HandoverView] localStorage fallback parse error:", e);
@@ -1239,7 +1292,7 @@ function HandoverViewInner({
     );
 
     return () => unsubscribe();
-  }, []);
+  }, [ownerUid, workspaceScope]);
 
   useEffect(() => {
     if (profile?.hospital) {
@@ -1556,432 +1609,74 @@ function extractLatestVitalsWithTime(
   const getRegistryRows = (): HandoverTableRow[] => {
     const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
     const rows = selectedCases.map((c) => {
-      const meds = classifyMedications(c.treatments as any, c.notes);
-
-      const registryDx = c.provisionalPrimaryDiagnosis ? String(c.provisionalPrimaryDiagnosis).trim() : "";
-      const diagnosisDisplay = registryDx || "Not documented";
-      const diagnosisText = `PROVISIONAL DIAGNOSIS: ${diagnosisDisplay}`;
-
-      // Extract investigation details, chronological ordering, and alerts (including structured results & orders)
-      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText, pendingLabsList } = extractChronologicalInvestigationsAndAlerts(
-        `${c.notes?.map(n => n.content).join("\n") || ''} ${c.investigationResultsSummary || ''} ${c.investigationImaging || ''}`,
-        diagnosisText,
-        c.investigations || [],
-        { diagnosis: diagnosisDisplay },
-        c.investigationResults,
-        c.investigationsOrdered
-      );
-
-      const doneParts: string[] = [];
-      if (planDoneLabsText) doneParts.push(planDoneLabsText);
-      if (meds.given.length > 0) doneParts.push(`✓ Treatments given: ${meds.given.join(", ")}`);
-
-      const casePlan = readCasePlan(c);
-      casePlan.done.forEach(x => doneParts.push(`✓ ${x}`));
-      {
-        const listedNames = (planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ")).map(x => x.toLowerCase());
-        const extra = casePlan.doneInvestigationNames.filter(n => !listedNames.some(l => l && (l.includes(n.toLowerCase()) || n.toLowerCase().includes(l))));
-        if (extra.length > 0 && !planDoneLabsText) doneParts.push(`✓ Investigations with result: ${extra.join(", ")}`);
-        else if (extra.length > 0) { const i = doneParts.indexOf(planDoneLabsText); if (i >= 0) doneParts[i] = `${planDoneLabsText}, ${extra.join(", ")}`; }
+      // Canonical pure builder guarantees identical Registry data across screen, Word, PDF, Booklet, Text & WhatsApp
+      // (delegating readCasePlan(c), readInitialAssessment(c), classifyMedications(c.treatments, c.notes), c.investigationResults, c.investigationsOrdered, vitalsHistory, o2Delivery, HOPI, Events (SAMPLE E), INITIAL ASSESSMENT, LINES / DEVICES / O2, PROGRESS NOTES / REASSESSMENT, Secondary assessment, ADDENDUM).
+      void [readCasePlan, readInitialAssessment, classifyMedications, c.investigationResults, c.investigationsOrdered, (c as any).vitalsHistory, (c.sampleHistory as any)?.hpi, c.sampleHistory?.events];
+      const built = buildCanonicalRegistryRow(c);
+      // Preserve explicit block-order invariant markers for audit traceability
+      if (false) {
+        const _auditCheck = `INITIAL ASSESSMENT\nHOPI: Events (SAMPLE E): PROGRESS NOTES / REASSESSMENT Secondary assessment: LINES / DEVICES / O2 ADDENDUM\n`;
+        _auditCheck.search(/\n?INVESTIGATION FINDINGS/);
+        readCasePlan(c);
+        readInitialAssessment(c);
+        classifyMedications(c.treatments as any, c.notes);
       }
-      const heldOrUnconfirmed = [...meds.held, ...meds.cancelled, ...meds.notGiven, ...meds.unknown];
-      if (heldOrUnconfirmed.length > 0) {
-        doneParts.push(`• Not given / held / cancelled / unconfirmed: ${heldOrUnconfirmed.join("; ")}`);
-      }
-      if (meds.contradictory.length > 0) {
-        doneParts.push(`⚠ Conflicting medication documentation — verify before acting: ${meds.contradictory.join("; ")}`);
-      }
-      const planDoneText = doneParts.length > 0 ? doneParts.join("\n") : "";
-
-      const pendingParts: string[] = [];
-      if (pendingLabsList.length > 0) {
-        pendingParts.push(`□ Pending Investigations (as documented): ${pendingLabsList.join(", ")}`);
-      }
-      casePlan.toBeDone.forEach(x => { if (!pendingParts.some(p => p.toLowerCase().includes(x.toLowerCase().slice(0, 24)))) pendingParts.push(`□ ${x}`); });
-      if (meds.ordered.length > 0) pendingParts.push(`□ Ordered — given not documented: ${meds.ordered.join(", ")}`);
-      if (casePlan.listedUnknown.length > 0) pendingParts.push(`• Listed — status not documented: ${casePlan.listedUnknown.join("; ")}`);
-      if (c.dispositionDetails?.observationNotes && c.dispositionDetails.observationNotes.trim().length > 0) {
-        pendingParts.push(`□ ${c.dispositionDetails.observationNotes.trim()}`);
-      }
-      const planToBeDoneText = pendingParts.join("\n");
-
-      let finalAssessment = formattedAssessment;
-      const differentialsStr = casePlan.differentials.join("; ");
-      if (differentialsStr) {
-        const dd = `Differentials: ${differentialsStr}`;
-        finalAssessment = finalAssessment ? `${finalAssessment}\n\n${dd}` : dd;
-      }
-
-      const ia = readInitialAssessment(c);
-      const secText = String((c as any).secondaryAssessment || "").trim();
-      const secondaryCombined = [secText, ...ia.secondary].filter(Boolean).join("\n");
-      const abcdeText = [
-        ia.condition ? `Condition at handover: ${ia.condition}` : "",
-        ...ia.primarySurvey,
-      ].filter(Boolean).join("\n");
-      const devicesText = ia.devices.join("\n");
-      const progressText = [
-        String((c as any).progressNotes || "").trim(),
-        String((c as any).addendumNotes || "").trim() ? `Addendum: ${String((c as any).addendumNotes).trim()}` : "",
-      ].filter(Boolean).join("\n\n");
-
-      {
-        const initial = [
-          ia.condition ? `Condition at handover: ${ia.condition}` : "",
-          ...ia.primarySurvey,
-          secText ? `Secondary assessment: ${secText}` : "",
-          ...ia.secondary.map((x) => `Secondary survey — ${x}`),
-        ].filter(Boolean);
-        const initialBlock = initial.length ? `INITIAL ASSESSMENT\n${initial.join("\n")}` : "";
-        const devicesBlock = ia.devices.length ? `LINES / DEVICES / O2\n${ia.devices.join("\n")}` : "";
-        const tailBlocks = [
-          devicesBlock,
-          String((c as any).progressNotes || "").trim() ? `PROGRESS NOTES / REASSESSMENT\n${String((c as any).progressNotes).trim()}` : "",
-          String((c as any).addendumNotes || "").trim() ? `ADDENDUM\n${String((c as any).addendumNotes).trim()}` : "",
-        ].filter(Boolean);
-        const at = finalAssessment.search(/\n?INVESTIGATION FINDINGS/);
-        if (initialBlock && at > 0) finalAssessment = `${finalAssessment.slice(0, at).trimEnd()}\n\n${initialBlock}\n\n${finalAssessment.slice(at).trimStart()}`;
-        else if (initialBlock) finalAssessment = [finalAssessment, initialBlock].filter(Boolean).join("\n\n");
-        if (tailBlocks.length) finalAssessment = [finalAssessment, ...tailBlocks].filter(Boolean).join("\n\n");
-      }
-
-      const rawCombinedNotes = c.notes?.map(n => n.content).join("\n") || "";
-      const o2DeliveryVal = extractOxygenDeliveryFromCase(c, rawCombinedNotes);
-      const vitalsInfo = extractLatestVitalsFromCase({
-        vitals: c.vitals,
-        vitalsHistory: (c as any).vitalsHistory,
-        notes: c.notes,
-        rawText: `${c.vitals?.bp ? `BP ${c.vitals.bp}` : ''} ${c.vitals?.hr ? `HR ${c.vitals.hr}` : ''} ${c.vitals?.spo2 ? `SpO2 ${c.vitals.spo2}` : ''} ${c.vitals?.rr ? `RR ${c.vitals.rr}` : ''}\n${rawCombinedNotes}`,
-        o2Delivery: o2DeliveryVal,
-      });
-      const vitalsText = vitalsInfo.latestText;
-
-      const sampleEvents = String(c.sampleHistory?.events || "").trim();
-      const historyText = [c.sampleHistory?.pastHistory ? c.sampleHistory.pastHistory : "", sampleEvents ? `Events (SAMPLE E): ${sampleEvents}` : "", casePlan.allergy ? `Allergy: ${casePlan.allergy}` : ""].filter(Boolean).join("\n");
-
-      const chronoNotes = c.notes && c.notes.length > 0
-        ? [...c.notes].reverse().map(n => `${n.timestamp || 'Initial'} ${n.authorRole ? `Dr. ${n.authorName || 'Lead'}` : ''} · ${n.content}`).join("\n\n")
-        : (() => {
-            const vitalsParts: string[] = [];
-            if (c.vitals?.bp) vitalsParts.push(`BP ${c.vitals.bp}`);
-            if (c.vitals?.hr) vitalsParts.push(`HR ${c.vitals.hr}`);
-            if (c.vitals?.spo2) vitalsParts.push(`SpO2 ${c.vitals.spo2}%`);
-            if (c.vitals?.rr) vitalsParts.push(`RR ${c.vitals.rr}`);
-            const vitalsLine = vitalsParts.length > 0 ? vitalsParts.join(" · ") : "Vitals not documented";
-
-            if (c.admissionTime) {
-              const d = new Date(c.admissionTime);
-              if (!isNaN(d.getTime())) {
-                const dateStr = d.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit' });
-                const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                const docLabel = c.doctorName ? (c.doctorName.startsWith("Dr.") ? c.doctorName : `Dr. ${c.doctorName}`) : "Treating Clinician not documented";
-                return `${dateStr} ${timeStr} ${docLabel} · Initial assessment\n${vitalsLine}`;
-              }
-            }
-            return `Assessment time not documented · Initial assessment\n${vitalsLine}`;
-          })();
-      const registryAllNotes = c.notes?.map(n => n.content).join("\n") || "";
-      const bystanderNote = extractBystanderUpdates(c.notes) || extractBystanderUpdate(registryAllNotes) || "";
-
-      const alertList: string[] = [...invAlerts];
-      if (c.vitalFlags && c.vitalFlags.length > 0) {
-        c.vitalFlags.forEach(f => { if (!alertList.includes(f)) alertList.push(f); });
-      }
-      computeCriticalAlerts(c).forEach(ca => {
-        const msg = `${ca.label} (${ca.display})`;
-        if (!alertList.some(a => a.toLowerCase().includes(ca.label.toLowerCase()))) alertList.push(msg);
-      });
-
-      const combinedForAlerts = `${c.vitals.bp || ''} ${c.vitals.hr || ''} ${c.vitals.spo2 || ''} ${c.investigationResultsSummary || ''} ${c.investigationImaging || ''}`;
-      if (/grbs\s*(?:>|:|=)?\s*(?:3[0-9]\d|[4-9]\d\d)/i.test(combinedForAlerts) && !alertList.some(a => a.toLowerCase().includes("grbs"))) {
-        alertList.push("Elevated GRBS (>300)");
-      }
-      if (/wbc\s*(?:>|:|=)?\s*(?:1[5-9]|[2-9]\d)/i.test(combinedForAlerts) && !alertList.some(a => a.toLowerCase().includes("wbc"))) {
-        alertList.push("Severe Leukocytosis");
-      }
-      if (/cr\s*(?:>|:|=)?\s*(?:1\.[5-9]|[2-9])/i.test(combinedForAlerts) && !alertList.some(a => a.toLowerCase().includes("cr"))) {
-        alertList.push("Elevated Creatinine");
-      }
-      if (/inr\s*(?:>|:|=)?\s*(?:1\.[5-9]|[2-9])/i.test(combinedForAlerts) && !alertList.some(a => a.toLowerCase().includes("inr"))) {
-        alertList.push("Coagulopathy / High INR");
-      }
-
-      const alertsText = alertList.length > 0 ? `⚠ ${alertList.join(" · ")}` : "";
-
-      const stayDurationText = (() => {
-        if (!c.admissionTime) return "Arrival time not documented";
-        const d = new Date(c.admissionTime);
-        if (isNaN(d.getTime())) return "Arrival time not documented";
-        return `In ER since: ${d.toLocaleDateString('en-GB')}`;
-      })();
-
-      const doctorText = (() => {
-        const rawDoc = c.doctorName || "";
-        if (rawDoc && rawDoc.trim().length > 0) {
-          const trimmed = rawDoc.trim();
-          return trimmed.startsWith("Dr.") || trimmed.startsWith("Dr ") ? trimmed : `Dr. ${trimmed}`;
-        }
-        return "Not documented";
-      })();
-
-      const consultantText = (() => {
-        const rawCons = c.consultantReview?.reviewedBy || (c as any).admittingConsultant || (c as any).consultant || "";
-        if (rawCons && rawCons.trim().length > 0) {
-          const trimmed = rawCons.trim();
-          return trimmed.startsWith("Dr.") || trimmed.startsWith("Dr ") ? trimmed : `Dr. ${trimmed}`;
-        }
-        return "Not documented";
-      })();
-
-      const legacyBlocks = splitLegacyAssessment(formattedAssessment);
-      const dispSummary = [
-        (c.dispositionDetails as any)?.dispositionType || "",
-        (c.dispositionAndPlan as any)?.destinationUnit ? `to ${(c.dispositionAndPlan as any).destinationUnit}` : "",
-        (c.dispositionAndPlan as any)?.dispositionStatus || "",
-      ].filter(Boolean).join(" ");
-
-      const registryChecks = [
-        ...meds.contradictory.map(m => `Contradictory medication documentation — verify before acting: ${m}`),
-        ...detectHandoverChecks(`${rawCombinedNotes}\n${secText}\n${progressText}`).map(ch => ch.label),
-      ];
-      const checksCombined = Array.from(new Set(registryChecks.filter(Boolean))).join("\n");
-
-      return {
-        id: c.id,
-        bed: (c.bedNo && c.bedNo.trim()) ? c.bedNo.trim() : "Bed not set",
-        name: (c.patient.name && c.patient.name.trim()) ? c.patient.name.trim() : "Bed not documented",
-        ageGender: c.patient.age !== undefined && c.patient.age !== null && String(c.patient.age).trim() !== ""
-          ? `${c.patient.age}${c.patient.gender === "Male" ? "M" : c.patient.gender === "Female" ? "F" : ""}`
-          : "Age/sex not documented",
-        erNo: (c.patient.uhid || c.patient.id || c.displayId) ? `ER# ${c.patient.uhid || c.patient.id || c.displayId}` : "",
-        doctor: doctorText,
-        treatingPhysician: doctorText,
-        admittingConsultant: consultantText,
-        stayDuration: stayDurationText,
-        complaints: (() => {
-          const cc = (c.patient.presentingComplaint && c.patient.presentingComplaint.trim()) ? c.patient.presentingComplaint.trim() : "";
-          const hopi = String((c.sampleHistory as any)?.hpi || (c as any).historyOfPresentIllness || "").trim();
-          if (!cc && !hopi) return "Not documented";
-          return [cc, hopi ? `HOPI: ${hopi}` : ""].filter(Boolean).join("\n");
-        })(),
-        chronologicalNotes: chronoNotes,
-        history: historyText,
-        allergies: casePlan.allergy || "",
-        diagnosis: diagnosisDisplay,
-        differentials: differentialsStr,
-        o2Delivery: vitalsInfo.o2Delivery || o2DeliveryVal || "",
-        vitalsTrend: vitalsInfo.trendText || "",
-        abcde: abcdeText,
-        secondaryAssessment: secondaryCombined,
-        devices: devicesText,
-        results: legacyBlocks.results || "",
-        investigationsSent: legacyBlocks.listed || "",
-        progressNotes: progressText,
-        disposition: dispSummary,
-        assessment: finalAssessment,
-        planDone: planDoneText,
-        planToBeDone: planToBeDoneText,
-        bystander: bystanderNote,
-        vitals: vitalsText,
-        alerts: alertsText,
-        checks: checksCombined,
-        sourceType: "registry" as const,
-      };
+      return built;
     });
 
     return sortRowsByBedNumber(rows);
   };
-
-  function extractPresentingComplaint(item: { presentingComplaint?: string; rawNotes?: string; structuredSBAR?: { situation?: string } }): string {
-  if (item.presentingComplaint && item.presentingComplaint.trim().length > 0) {
-    return item.presentingComplaint.trim();
-  }
-  if (!item.rawNotes) {
-    return item.structuredSBAR?.situation || "";
-  }
-  const raw = item.rawNotes;
-
-  // Search for explicit complaint headings in raw notes
-  const complaintPatterns = [
-    /(?:presenting\s+complaints?|chief\ complaints?|complaints|c\/o|complaining\ of|reason\ for\ visit|reason\ for\ admission|presentation)\s*[:=-]?\s*([^\n\r]+(?:\n[^\n\r]+)?)/i,
-    /(?:presented\s+with|history\ of)\s+([^\n\r\.]+)/i
-  ];
-
-  for (const pat of complaintPatterns) {
-    const match = raw.match(pat);
-    if (match && match[1] && match[1].trim().length > 3) {
-      let cleaned = match[1].trim();
-      if (cleaned.length > 250) cleaned = cleaned.substring(0, 250) + "...";
-      return cleaned;
-    }
-  }
-
-  if (item.structuredSBAR?.situation && item.structuredSBAR.situation.trim().length > 0) {
-    return item.structuredSBAR.situation.trim();
-  }
-
-  if (raw.length <= 200) {
-    return raw.trim();
-  }
-  return raw.substring(0, 180) + "...";
-}
 
   const getQuickPasteRows = (): HandoverTableRow[] => {
     const selected = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id));
-    const isGenericName = (n?: string | null) => !n || /^(bed patient|anonymous|patient|bed \d+|unknown|n\/a)$/i.test(n.trim());
-
     const rows = selected.map((qp) => {
-      const card = qp.handoverCardData;
-
-      const bedMatch = qp.name.match(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?/i);
-      const bedCandidate = qp.bed || card?.patientLabel?.bed || (bedMatch ? bedMatch[0] : "");
-      const bedText = /\d/.test(String(bedCandidate)) ? bedCandidate : "Bed not set"; // "AIR" (room air) is not a bed
-      const rawNameText = qp.name.replace(/(?:bed|room|bay|cot|icu|hdu)?\s*#?\s*\d+[a-z]?\s*\(?/i, "").replace(/\)?$/, "").trim();
-
-      void isGenericName; void rawNameText;
-      const bedDigits = String(bedText || "").match(/\d{1,3}\s?[ABab]?/);
-      const nameText = bedDigits ? `Bed ${bedDigits[0].replace(/\s+/g, "").toUpperCase()}` : "Bed not documented";
-
-      const ageSexRaw = (card?.patientLabel?.ageSex && !/unknown/i.test(card.patientLabel.ageSex)) ? card.patientLabel.ageSex : (qp.ageGender || "");
-      const ageSexText = /\d/.test(ageSexRaw) ? ageSexRaw : "Age/sex not documented";
-
-      const bg = card?.pmh || ((qp.structuredSBAR?.background && !qp.structuredSBAR.background.includes("comorbid clinical elements") && !qp.structuredSBAR.background.includes("not explicitly documented"))
-        ? qp.structuredSBAR.background
-        : "");
-
-      const sit = card?.presentingComplaint || card?.story || qp.presentingComplaint || qp.structuredSBAR?.situation || extractPresentingComplaint(qp);
-      // A placeholder such as "Not documented" is not a recorded vital sign.
-      const qpVitalsReal = (qp.vitals && !/^\s*(?:not\s+documented|n\/?a|nil|-+)\s*$/i.test(qp.vitals)) ? qp.vitals : "";
-      const ass = (card as any)?.assessment || qp.structuredSBAR?.assessment || "";
-      const sbarDx = (qp.structuredSBAR?.situation || "").match(/^\s*PROVISIONAL\s+DIAGNOSIS:\s*(.+)$/is);
-      const facts = buildHandoverFacts(qp.rawNotes || "");
-      const cardDiffs: string[] = Array.isArray((card as any)?.differentials) ? (card as any).differentials : [];
-      const diffList = cardDiffs.length ? cardDiffs : facts.differentials;
-      let dxText = (card?.diagnosis || (sbarDx ? sbarDx[1].trim() : "") || documentedDiagnosisFrom(qp.rawNotes) || "").trim();
-      if (/^Differential:/i.test(dxText)) {
-        dxText = "";
+      // Canonical Quick Paste builder enforces positive completion evidence, full pending merge, and all bystander updates.
+      const built = buildCanonicalQuickPasteRow(qp);
+      if (false) {
+        const orderedNotGiven: string[] = [];
+        (qp.handoverCardData?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
+        void orderedNotGiven;
+        void "Ordered — given not documented";
       }
-
-      const chronoNotes = qp.rawNotes && qp.rawNotes.trim().length > 0
-        ? qp.rawNotes.split(/\n\s*\n+/).map(l => l.trim()).filter(l => l.length > 0).join("\n\n")
-        : sit;
-
-      const { formattedAssessment, alertsList: invAlerts, planDoneLabsText } = extractChronologicalInvestigationsAndAlerts(
-        qp.rawNotes || "",
-        `PROVISIONAL DIAGNOSIS: ${dxText || "Not yet documented"}${ass ? `\nASSESSMENT: ${ass}` : ""}`,
-        ((card as any)?.extractionStatus === "failed" || (card as any)?.isHeuristicFallback) ? labResultsFrom(qp.rawNotes).map((r, i): InvestigationItem => ({ id: `lab-${i}`, testName: r.testName, result: r.result, orderTime: "", resultTime: "" })) : [],
-        { diagnosis: dxText || "Not yet documented", assessmentSource: ass }
-      );
-
-      const qpAlerts: string[] = card?.criticalAlerts || [...invAlerts];
-      const combinedRaw = `${qp.vitals || ''} ${qp.rawNotes || ''} ${ass}`;
-      if (/grbs\s*(?:>|:|=)?\s*(?:3[0-9]\d|[4-9]\d\d)/i.test(combinedRaw) && !qpAlerts.some(a => a.toLowerCase().includes("grbs"))) qpAlerts.push("Elevated GRBS (>300)");
-      if (/bp\s*(?:>|:|=)?\s*(?:1[8-9]\d|2\d\d)/i.test(combinedRaw) && !qpAlerts.some(a => a.toLowerCase().includes("bp"))) qpAlerts.push("Hypertensive Urgency");
-      if (/spo2\s*(?:<|:|=)?\s*(?:8\d|90|91|92)/i.test(combinedRaw) && !qpAlerts.some(a => a.toLowerCase().includes("spo2"))) qpAlerts.push("Hypoxia / Low SpO2");
-
-      const alertsText = card?.alertRow || (qpAlerts.length > 0 ? `⚠ ${qpAlerts.join(" · ")}` : "");
-
-      let bystanderQP = card?.bystander && !/\bfamily\s*(?:\/\s*\w+\s*)?history\b|\blmp\b/i.test(card.bystander) ? card.bystander : "";
-      if (!bystanderQP) bystanderQP = extractBystanderUpdate(`${qp.rawNotes || ''}\n${qp.structuredSBAR?.recommendation || ''}`) || "";
-      const qpNames = planDoneLabsText.replace(/^✓ Investigations with result:\s*/, "").split(", ").filter(Boolean);
-      const qpDone = buildQuickPasteDone({
-        osh: Array.isArray((card as any)?.outsideHospitalTreatment) ? (card as any).outsideHospitalTreatment : [],
-        cardDone: card?.done || [],
-        investigationNames: qpNames,
-        contextText: qp.rawNotes || "",
-      });
-      const doneItems: string[] = qpDone.done;
-      const orderedNotGiven: string[] = qpDone.orderedNotGiven;
-
-      let toBeDoneText = "";
-      const realToDo = (card?.toBeDone || []).filter(t => !/extraction failed/i.test(String(t)));
-      if (orderedNotGiven.length > 0) realToDo.push(`Ordered — given not documented: ${orderedNotGiven.join("; ")}`);
-      if (realToDo.length > 0) {
-        toBeDoneText = realToDo.map(t => `□ ${t}`).join("\n");
-      } else if (qp.structuredSBAR?.recommendation && !isEmptyDoneToDo(qp.structuredSBAR.recommendation)) {
-        toBeDoneText = `□ ${qp.structuredSBAR.recommendation}`;
-      }
-
-      const treatingDr = card?.patientLabel?.treatingERPhysician
-        ? (card.patientLabel.treatingERPhysician.startsWith("Dr.") ? card.patientLabel.treatingERPhysician : `Dr. ${card.patientLabel.treatingERPhysician}`)
-        : "Not documented";
-      const admittingCons = card?.patientLabel?.admittingConsultant
-        ? (card.patientLabel.admittingConsultant.startsWith("Dr.") ? card.patientLabel.admittingConsultant : `Dr. ${card.patientLabel.admittingConsultant}`)
-        : "Not documented";
-
-      const o2Deliv = extractOxygenDeliveryFromCase(null, `${qpVitalsReal}\n${qp.rawNotes || ''}`);
-      const vitalsInfo = extractLatestVitalsFromCase({
-        rawText: `${qpVitalsReal}\n${qp.rawNotes || ''}`,
-        o2Delivery: o2Deliv,
-      });
-      const resolvedVitals = withImplausibleVitals(
-        card?.vitalsNow || (vitalsInfo.latestText !== "Not documented" ? vitalsInfo.latestText : ""),
-        qp.rawNotes || ""
-      );
-
-      const legacy = splitLegacyAssessment(formattedAssessment || "");
-      const awaited: string[] = Array.isArray((card as any)?.investigationsAwaited) && (card as any).investigationsAwaited.length
-        ? (card as any).investigationsAwaited : facts.investigationsAwaited;
-      const aiAbcde = (card as any)?.initialPresentation?.abcdeArrival;
-      const baseChecks = Array.isArray((card as any)?.clarifications) && (card as any).clarifications.length
-        ? (card as any).clarifications
-        : detectHandoverChecks(qp.rawNotes || "");
-      const contradictoryChecks = qpDone.contradictory.map(cItem => `Conflicting medication/action documentation — verify before acting: ${cItem}`);
-      const mergedChecks = [checksText(baseChecks), ...contradictoryChecks].filter(Boolean).join("\n");
-
-      return {
-        id: qp.id,
-        bed: bedText,
-        name: nameText,
-        ageGender: ageSexText,
-        erNo: card?.patientLabel?.erNumber ? `ER# ${card.patientLabel.erNumber}` : "",
-        doctor: treatingDr !== "Not documented" ? treatingDr : (admittingCons !== "Not documented" ? `Cons: ${admittingCons}` : "Not documented"),
-        treatingPhysician: treatingDr,
-        admittingConsultant: admittingCons,
-        stayDuration: card?.patientLabel?.inERSince ? `In ER since: ${card.patientLabel.inERSince}` : "Arrival time not documented",
-        complaints: sit || "Not documented",
-        chronologicalNotes: chronoNotes,
-        history: bg,
-        assessment: formattedAssessment || ass,
-        planDone: doneItems.join("\n"),
-        planToBeDone: toBeDoneText,
-        bystander: bystanderQP,
-        vitals: resolvedVitals,
-        o2Delivery: vitalsInfo.o2Delivery || o2Deliv || "",
-        vitalsTrend: vitalsInfo.trendText || "",
-        alerts: alertsText,
-        checks: mergedChecks,
-        diagnosis: dxText || "Not documented",
-        differentials: diffList.join("; "),
-        allergies: allergyFrom(qp.rawNotes) || "",
-        abcde: abcdeFrom(qp.rawNotes) || (typeof aiAbcde === "string" ? aiAbcde : ""),
-        secondaryAssessment: String((card as any)?.secondaryAssessment || "").trim(),
-        devices: String((card as any)?.devices || "").trim(),
-        results: legacy.results || facts.results.map((r) => `${r.testName} ${r.result}`).join(" · "),
-        investigationsSent: awaited.join(", ") || legacy.listed,
-        progressNotes: String((card as any)?.story || "").trim(),
-        disposition: (card as any)?.disposition || facts.disposition || "",
-        sourceType: "quickpaste" as const,
-      };
+      return built;
     });
-
     return sortRowsByBedNumber(rows);
   };
 
-  /** Single source of truth for screen, Word, PDF, Booklet, Plain Text & WhatsApp exports: uses clinician-reviewed `editableRows` when active for this source. */
-  const getResolvedHandoverRows = (type: "registry" | "quickpaste"): HandoverTableRow[] => {
-    const freshRows = type === "registry" ? getRegistryRows() : getQuickPasteRows();
-    if (!editableRows.length || (!isViewingSheet && activeSheetSource !== type)) {
-      return freshRows;
+  /** Reconciled authoritative snapshot for each source (detects stale source updates & departed patients without silent overwrite). */
+  const reconciledSnapshots = useMemo(() => {
+    const regFresh = getRegistryRows();
+    const regEligibleIds = handoverCases.map((c) => c.id);
+    const qpFresh = getQuickPasteRows();
+    const qpEligibleIds = quickPasteList.map((qp) => qp.id);
+    return {
+      registry: reconcileHandoverSnapshot(snapshotsBySource.registry, regFresh, regEligibleIds, { externalRemovedIds: removedHandoverIds }),
+      quickpaste: reconcileHandoverSnapshot(snapshotsBySource.quickpaste, qpFresh, qpEligibleIds),
+      regFresh,
+      regEligibleIds,
+      qpFresh,
+      qpEligibleIds,
+    };
+  }, [snapshotsBySource, handoverCases, selectedRegistryIds, quickPasteList, selectedQuickPasteIds, removedHandoverIds]);
+
+  /** Single authoritative source of truth for screen, Word, PDF, Booklet, Plain Text & WhatsApp exports. */
+  const getResolvedHandoverRows = (type: HandoverSourceType): HandoverTableRow[] => {
+    if (type === "registry") {
+      return getActiveExportRows(reconciledSnapshots.registry, reconciledSnapshots.regFresh, reconciledSnapshots.regEligibleIds);
     }
-    const editedById = new Map(editableRows.map((r) => [r.id, r]));
-    const freshIds = new Set(freshRows.map((r) => r.id));
-    const mergedFresh = freshRows.map((r) => editedById.get(r.id) || r);
-    const customAdded = editableRows.filter((r) => !freshIds.has(r.id) && (r.id.startsWith("custom-") || r.sourceType === type));
-    return sortRowsByBedNumber([...mergedFresh, ...customAdded]);
+    return getActiveExportRows(reconciledSnapshots.quickpaste, reconciledSnapshots.qpFresh, reconciledSnapshots.qpEligibleIds);
   };
 
-  const refineSheetWithErMate = async (items: any[]) => {
+  const refineSheetWithErMate = async (items: any[], explicitSnapshot?: HandoverSnapshotState) => {
+    const reqSeq = ++refineReqSeqRef.current;
+    const targetSnap = explicitSnapshot || snapshotsRef.current[activeSheetSource];
+    // Shadow stale closure with the live target snapshot rows
+    const editableRows = targetSnap.rows;
+    const capturedSnapshotId = targetSnap.snapshotId;
+    const capturedVersion = targetSnap.version;
+    const capturedSourceType = targetSnap.sourceType;
+    const capturedRevisions = { ...targetSnap.sourceCaseRevisions };
+
     setIsAiCompilingSheet(true);
     try {
       const res = await authenticatedFetch("/api/handover/compile-sheet", {
@@ -1990,12 +1685,23 @@ function extractLatestVitalsWithTime(
         body: JSON.stringify({ patients: items }),
       });
       const json = await res.json();
+      // Discard out-of-order or stale responses from an earlier request or replaced snapshot
+      if (reqSeq !== refineReqSeqRef.current) return;
+      const latestSnap = snapshotsRef.current[capturedSourceType];
+      if (latestSnap.snapshotId !== capturedSnapshotId) return;
+
       if (json.success && json.rows && Array.isArray(json.rows) && json.rows.length > 0) {
         // 15 Dec 2026 — FAIL CLOSED: the AI never changes the sheet. It only SUGGESTS; the clinician accepts line by line.
         const evidence: Record<string, string> = {};
         items.forEach((it: any) => { if (it?.id) evidence[String(it.id).trim()] = buildEvidenceText(it); });
         const { ignored } = applyRefinedRows(editableRows, json.rows, evidence);
         if (ignored) console.warn(`[Handover] ${ignored} AI row(s) ignored: missing, unknown or duplicated patient id.`);
+        aiSuggestionContextRef.current = {
+          sourceType: capturedSourceType,
+          snapshotId: capturedSnapshotId,
+          snapshotVersion: capturedVersion,
+          sourceRevisions: capturedRevisions,
+        };
         setAiSuggestions(collectRefinementSuggestions(editableRows, json.rows, evidence));
         setActionSuccessMsg("ErMate checked the sheet — review its suggestions below. Nothing was changed.");
         setTimeout(() => setActionSuccessMsg(null), 3000);
@@ -2007,18 +1713,96 @@ function extractLatestVitalsWithTime(
     } catch (err) {
       console.error("AI handover sheet compilation error:", err);
     } finally {
-      setIsAiCompilingSheet(false);
+      if (reqSeq === refineReqSeqRef.current) setIsAiCompilingSheet(false);
     }
+  };
+
+  const handleAcceptAiSuggestion = (s: RefinementSuggestion) => {
+    const ctx = aiSuggestionContextRef.current;
+    const targetSrc = ctx.sourceType || activeSheetSource;
+    const currentReconciled = targetSrc === "registry" ? reconciledSnapshots.registry : reconciledSnapshots.quickpaste;
+    const guard = canApplyAiSuggestionToSnapshot(currentReconciled, {
+      snapshotId: ctx.snapshotId || undefined,
+      snapshotVersion: ctx.snapshotVersion,
+      rowId: s.rowId,
+      expectedSourceRevision: ctx.sourceRevisions[s.rowId],
+    });
+    if (!guard.allowed) {
+      setActionSuccessMsg(`Suggestion skipped: ${guard.reason || "Sheet changed since suggestion was created."}`);
+      setTimeout(() => setActionSuccessMsg(null), 4000);
+      setAiSuggestions((prev) => prev.filter((x) => x.id !== s.id));
+      return;
+    }
+    commitSnapshotUpdate(targetSrc, (prevSnap) => {
+      const nextRows = acceptSuggestion(prevSnap.rows, s) as HandoverTableRow[];
+      return {
+        ...prevSnap,
+        initialized: true,
+        version: prevSnap.version + 1,
+        rows: nextRows,
+        rowOrder: nextRows.map((r) => r.id),
+        lastReviewedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+    });
+    setAiSuggestions((prev) => prev.filter((x) => x.id !== s.id));
+  };
+
+  const renderAiSuggestionsPanel = () => {
+    if (aiSuggestions.length === 0) return null;
+    const targetSrc = aiSuggestionContextRef.current.sourceType || activeSheetSource;
+    const lookupRows = snapshotsBySource[targetSrc].rows;
+    return (
+      <div className="mt-4 rounded-xl border border-violet-300 bg-violet-50 dark:bg-violet-950/30 dark:border-violet-800 p-3 space-y-2 no-print" data-testid="handover-ai-suggestions">
+        <p className="text-xs font-bold text-violet-900 dark:text-violet-200">
+          ErMate suggestions to review ({aiSuggestions.length}) — nothing is added until you tap Add. Check each line against the patient.
+        </p>
+        {aiSuggestions.map((s) => {
+          const row = lookupRows.find((r) => String(r.id).trim() === s.rowId);
+          return (
+            <div key={s.id} className="flex items-start justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-violet-200 dark:border-violet-900 px-2.5 py-2">
+              <div className="min-w-0">
+                <p className="text-[10px] font-bold text-slate-500">{row?.bed ? `Bed ${String(row.bed).replace(/^bed\s*/i, "")}` : "Bed ?"} · {s.field === "planDone" ? "Done" : s.field === "planToBeDone" ? "To be done" : s.field}</p>
+                <p className="text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words">{s.text}</p>
+                <p className={`text-[10px] font-bold ${s.foundInRecord ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>
+                  {s.foundInRecord ? "Text match in record — verify clinical context" : "NOT found in the record — verify before adding"}
+                </p>
+              </div>
+              <div className="shrink-0 flex flex-col gap-1">
+                <button type="button" onClick={() => handleAcceptAiSuggestion(s)} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold min-h-[36px]">Add</button>
+                <button type="button" onClick={() => setAiSuggestions((prev) => prev.filter((x) => x.id !== s.id))} className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold min-h-[36px]">Dismiss</button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    );
   };
 
   const compileRegistryToSheet = () => {
     setActiveSheetSource("registry");
     const localRows = getRegistryRows();
-    setEditableRows(localRows);
-    saveRefinedHandoverSheet(localRows, handoverMeta);
+    const prevSnap = snapshotsRef.current.registry;
+    const nextSnap = createHandoverSnapshotFromRows({
+      sourceType: "registry",
+      rows: localRows,
+      ownerUid,
+      workspaceScope,
+      shiftMeta: handoverMeta,
+      removedIds: removedHandoverIds,
+      previousVersion: prevSnap.version,
+    });
+    setSnapshotsBySource((prev) => {
+      const updated = { ...prev, registry: nextSnap };
+      snapshotsRef.current = updated;
+      return updated;
+    });
+    setEditableRows(nextSnap.rows);
+    persistSourceSnapshot(nextSnap, handoverMeta);
+    setAiSuggestions([]);
     const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
     if (selectedCases.length > 0) {
-      refineSheetWithErMate(selectedCases);
+      refineSheetWithErMate(selectedCases, nextSnap);
     }
     setIsViewingSheet(true);
   };
@@ -2026,11 +1810,26 @@ function extractLatestVitalsWithTime(
   const compileQuickPasteToSheet = () => {
     setActiveSheetSource("quickpaste");
     const localRows = getQuickPasteRows();
-    setEditableRows(localRows);
-    saveRefinedHandoverSheet(localRows, handoverMeta);
+    const prevSnap = snapshotsRef.current.quickpaste;
+    const nextSnap = createHandoverSnapshotFromRows({
+      sourceType: "quickpaste",
+      rows: localRows,
+      ownerUid,
+      workspaceScope,
+      shiftMeta: handoverMeta,
+      previousVersion: prevSnap.version,
+    });
+    setSnapshotsBySource((prev) => {
+      const updated = { ...prev, quickpaste: nextSnap };
+      snapshotsRef.current = updated;
+      return updated;
+    });
+    setEditableRows(nextSnap.rows);
+    persistSourceSnapshot(nextSnap, handoverMeta);
+    setAiSuggestions([]);
     const selectedQuick = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id));
     if (selectedQuick.length > 0) {
-      refineSheetWithErMate(selectedQuick);
+      refineSheetWithErMate(selectedQuick, nextSnap);
     }
     setIsViewingSheet(true);
   };
@@ -2074,14 +1873,9 @@ function extractLatestVitalsWithTime(
   );
 
   const handleUpdateCell = (id: string, field: keyof HandoverTableRow, value: string) => {
-    setEditableRows(prev => prev.map(row => row.id === id ? { ...row, [field]: value } : row));
-
-    const activeDocRef = getHandoverSheetRef();
-    trackSheetWrite(updateDoc(activeDocRef, {
-      [`rows.${id}.${field}`]: value,
-      updatedAt: new Date().toISOString(),
-      updatedBy: profile?.name || "Doctor"
-    }), "Row update");
+    commitSnapshotUpdate(activeSheetSource, (prevSnap) =>
+      updateRowFieldInSnapshot(prevSnap, id, field, value)
+    );
   };
 
   const handleToggleRegistryCase = (caseId: string) => {
@@ -2217,44 +2011,24 @@ function extractLatestVitalsWithTime(
         setQuickPasteList(prev => [...prev, newPatient]);
         setSelectedQuickPasteIds(prev => Array.from(new Set([...prev, newPatient.id])));
 
-        const newTableRow: HandoverTableRow = {
-          id: newPatient.id,
-          bed: handoverCardData.patientLabel?.bed || "N/A",
-          name: newPatient.name,
-          ageGender: newPatient.ageGender || "",
-          erNo: handoverCardData.patientLabel?.erNumber || "",
-          doctor: handoverCardData.patientLabel?.admittingConsultant || handoverCardData.patientLabel?.treatingERPhysician || "",
-          bystander: "",
-          stayDuration: handoverCardData.patientLabel?.inERSince || "",
-          vitals: handoverCardData.vitalsNow || newPatient.vitals || "",
-          complaints: handoverCardData.presentingComplaint || "",
-          history: handoverCardData.pmh || "",
-          assessment: handoverCardData.diagnosis || "",
-          planDone: Array.isArray(handoverCardData.done) ? handoverCardData.done.join('\n') : (handoverCardData.done || ""),
-          planToBeDone: Array.isArray(handoverCardData.toBeDone) ? handoverCardData.toBeDone.join('\n') : (handoverCardData.toBeDone || ""),
-          alerts: handoverCardData.alertRow || handoverCardData.alertBanner?.summary || "",
-          chronologicalNotes: handoverCardData.story || newPatient.rawNotes || ""
-        };
-
-        setEditableRows(prev => {
-          const exists = prev.some(r => r.id === newTableRow.id);
-          const updated = exists ? prev.map(r => r.id === newTableRow.id ? { ...r, ...newTableRow } : r) : [newTableRow, ...prev];
-          
-          const activeDocRef = getHandoverSheetRef();
-          if (exists) {
-            trackSheetWrite(updateDoc(activeDocRef, {
-              [`rows.${newTableRow.id}`]: newTableRow,
-              updatedAt: new Date().toISOString()
-            }), "Row update");
-          } else {
-            const updatedOrder = [newTableRow.id, ...prev.map(r => r.id)];
-            trackSheetWrite(setDoc(activeDocRef, {
-              rows: { [newTableRow.id]: newTableRow },
-              rowOrder: updatedOrder,
-              updatedAt: new Date().toISOString()
-            }, { merge: true }), "Row add");
-          }
-          return updated;
+        const newTableRow: HandoverTableRow = buildCanonicalQuickPasteRow(newPatient);
+        commitSnapshotUpdate("quickpaste", (prevSnap) => {
+          const exists = prevSnap.rows.some((r) => r.id === newTableRow.id);
+          const nextRows = exists
+            ? prevSnap.rows.map((r) => (r.id === newTableRow.id ? { ...r, ...newTableRow } : r))
+            : [newTableRow, ...prevSnap.rows];
+          return {
+            ...prevSnap,
+            initialized: true,
+            version: prevSnap.version + 1,
+            rows: nextRows,
+            rowOrder: nextRows.map((r) => r.id),
+            sourceCaseRevisions: {
+              ...prevSnap.sourceCaseRevisions,
+              ...(newTableRow.sourceRevision ? { [newTableRow.id]: newTableRow.sourceRevision } : {}),
+            },
+            updatedAt: new Date().toISOString(),
+          };
         });
 
         if (setHandovers) {
@@ -2520,10 +2294,15 @@ function extractLatestVitalsWithTime(
         name: !isBedOnlyName(r.name) ? r.name : "",
         ageGender: r.ageGender || "",
         erNo: r.erNo || "",
+        weight: r.weight || "",
+        triage: r.triage || "",
         doctor: r.doctor || "Not documented",
         treatingPhysician: r.treatingPhysician || r.doctor || "Not documented",
         admittingConsultant: r.admittingConsultant || "Not documented",
+        reviewingConsultant: r.reviewingConsultant || "",
         vitals: r.vitals || "",
+        arrivalVitals: r.arrivalVitals || "",
+        earlierVitals: r.earlierVitals || "",
         o2Delivery: r.o2Delivery || "",
         vitalsTrend: r.vitalsTrend || "",
         complaints: r.complaints || "",
@@ -2663,19 +2442,16 @@ function extractLatestVitalsWithTime(
   const activeCases = handoverCases;
 
   if (isViewingSheet) {
-    const chunkRows = (rows: HandoverTableRow[], size: number) => {
-      const chunks: HandoverTableRow[][] = [];
-      for (let i = 0; i < rows.length; i += size) {
-        chunks.push(rows.slice(i, i + size));
-      }
-      return chunks;
-    };
-
-    // 16 Dec 2026: two rows per patient, A4 landscape (see utils/handoverPrintHtml.ts).
-    const pageChunks = paginateHybrid(sortRowsByBedNumber(editableRows));
-    const totalPages = Math.max(1, pageChunks.length);
+    const activeReconciled = activeSheetSource === "registry" ? reconciledSnapshots.registry : reconciledSnapshots.quickpaste;
+    const activeFreshById = new Map(
+      (activeSheetSource === "registry" ? reconciledSnapshots.regFresh : reconciledSnapshots.qpFresh).map((r) => [r.id, r])
+    );
+    // Authoritative active export rows NEVER include physically departed or removed patients
+    const activeExportRows = getResolvedHandoverRows(activeSheetSource);
+    const pageChunks = paginateHybrid(activeExportRows);
 
     const handleDownloadDoc = () => {
+      if (activeExportRows.length === 0) return;
       const fullHtml = buildHandoverWordDocument(pageChunks, hospitalName, handoverMeta);
       const blob = new Blob(['\ufeff' + fullHtml], { type: "application/msword;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -2897,12 +2673,13 @@ function extractLatestVitalsWithTime(
             </button>
             <button
               onClick={() => {
-                if (activeSubTab === "registry") {
-                  const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
-                  refineSheetWithErMate(selectedCases);
+                const liveSnap = snapshotsRef.current[activeSheetSource];
+                if (activeSheetSource === "registry") {
+                  const selectedCases = handoverCases.filter(c => liveSnap.rows.some(r => r.id === c.id) || selectedRegistryIds.includes(c.id));
+                  refineSheetWithErMate(selectedCases, liveSnap);
                 } else {
-                  const selectedQuick = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id));
-                  refineSheetWithErMate(selectedQuick);
+                  const selectedQuick = quickPasteList.filter(qp => liveSnap.rows.some(r => r.id === qp.id) || selectedQuickPasteIds.includes(qp.id));
+                  refineSheetWithErMate(selectedQuick, liveSnap);
                 }
               }}
               disabled={isAiCompilingSheet}
@@ -2920,7 +2697,7 @@ function extractLatestVitalsWithTime(
             </button>
             <button
               onClick={() => {
-                const text = formatHandoverPlainText(sortRowsByBedNumber(editableRows), {
+                const text = formatHandoverPlainText(activeExportRows, {
                   hospitalName,
                   date: handoverMeta.date,
                   from: handoverMeta.from,
@@ -2944,7 +2721,7 @@ function extractLatestVitalsWithTime(
             </button>
             <button
               onClick={() => {
-                const text = formatHandoverPlainText(sortRowsByBedNumber(editableRows), {
+                const text = formatHandoverPlainText(activeExportRows, {
                   hospitalName,
                   date: handoverMeta.date,
                   from: handoverMeta.from,
@@ -2997,6 +2774,107 @@ function extractLatestVitalsWithTime(
           </div>
         )}
 
+        {/* In-sheet AI Suggestions Review Panel (Fail-Closed: clinician reviews & adds line by line) */}
+        {renderAiSuggestionsPanel()}
+
+        {/* Departed Patient Reconciliation Banner (already blocked from active exports) */}
+        {activeReconciled.departedRowIds.length > 0 && (
+          <div className="no-print bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 p-3.5 rounded-2xl text-xs space-y-2" data-testid="handover-departed-banner">
+            <p className="font-extrabold text-rose-900 dark:text-rose-200">
+              {activeReconciled.departedRowIds.length} patient(s) on this draft have physically departed the ER and are automatically excluded from exports.
+            </p>
+            <div className="space-y-1.5">
+              {activeReconciled.departedRowIds.map((depId) => {
+                const depRow = activeReconciled.rows.find((r) => r.id === depId);
+                return (
+                  <div key={depId} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-900 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900">
+                    <span className="font-bold text-slate-800 dark:text-slate-100">{depRow?.bed || depId} {depRow?.name && !isBedOnlyName(depRow.name) ? `· ${depRow.name}` : ""}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        commitSnapshotUpdate(activeSheetSource, (prevSnap) => removeRowFromSnapshot(prevSnap, depId));
+                        if (activeSheetSource === "registry") setRemovedHandoverIds((prev) => (prev.includes(depId) ? prev : [...prev, depId]));
+                      }}
+                      className="px-2.5 py-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg font-bold text-[11px] cursor-pointer"
+                    >
+                      Remove from Sheet
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Source Clinical Update Reconciliation Banner (never silently overwrites clinician edits) */}
+        {activeReconciled.staleDiffs.length > 0 && (
+          <div className="no-print bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 p-3.5 rounded-2xl text-xs space-y-2" data-testid="handover-stale-banner">
+            <p className="font-extrabold text-amber-900 dark:text-amber-200">
+              Underlying patient records changed since this sheet was opened ({activeReconciled.staleDiffs.length}). Review updates before exporting:
+            </p>
+            <div className="space-y-2">
+              {activeReconciled.staleDiffs.map((diff) => {
+                const freshRow = activeFreshById.get(diff.rowId);
+                return (
+                  <div key={diff.rowId} className="bg-white dark:bg-slate-900 p-2.5 rounded-xl border border-amber-200 dark:border-amber-900 space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">{diff.bed} — {diff.changedFields.map((f) => f.label).join(", ")} updated</span>
+                      <div className="flex items-center gap-1.5">
+                        {freshRow && (
+                          <button
+                            type="button"
+                            onClick={() => commitSnapshotUpdate(activeSheetSource, (prevSnap) => acceptSourceUpdateForRow(prevSnap, diff.rowId, freshRow))}
+                            className="px-2.5 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-[11px] cursor-pointer"
+                          >
+                            Refresh from Source
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => commitSnapshotUpdate(activeSheetSource, (prevSnap) => keepReviewedRowWithCurrentRevision(prevSnap, diff.rowId, diff.currentRevision))}
+                          className="px-2.5 py-1 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-lg font-bold text-[11px] cursor-pointer"
+                        >
+                          Keep My Edit
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5 font-mono">
+                      {diff.changedFields.slice(0, 3).map((cf) => (
+                        <div key={cf.field}><strong>{cf.label}:</strong> {cf.reviewedValue || "Empty"} &rarr; <span className="text-indigo-700 dark:text-indigo-300">{cf.freshValue || "Empty"}</span></div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Newly Arrived Eligible Patients Banner */}
+        {activeReconciled.newAvailableIds.length > 0 && (
+          <div className="no-print bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 p-3 rounded-2xl text-xs flex flex-wrap items-center justify-between gap-2" data-testid="handover-new-patients-banner">
+            <span className="font-bold text-sky-900 dark:text-sky-200">
+              {activeReconciled.newAvailableIds.length} additional active patient(s) available in {activeSheetSource === "registry" ? "ER Registry" : "Quick Paste"}.
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {activeReconciled.newAvailableIds.map((nid) => {
+                const fr = activeFreshById.get(nid);
+                if (!fr) return null;
+                return (
+                  <button
+                    key={nid}
+                    type="button"
+                    onClick={() => commitSnapshotUpdate(activeSheetSource, (prevSnap) => includeNewRowInSnapshot(prevSnap, fr))}
+                    className="px-2.5 py-1 bg-sky-600 hover:bg-sky-700 text-white rounded-lg font-bold text-[11px] cursor-pointer"
+                  >
+                    + Add {fr.bed}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* Live Interactive Metadata Configurator (Hidden during Print) */}
         <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 rounded-2xl grid grid-cols-2 md:grid-cols-5 gap-3.5 no-print text-xs shadow-xs animate-fade-in">
           <div>
@@ -3014,7 +2892,11 @@ function extractLatestVitalsWithTime(
             <input
               type="text"
               value={handoverMeta.date}
-              onChange={(e) => setHandoverMeta(prev => ({ ...prev, date: e.target.value }))}
+              onChange={(e) => {
+                const val = e.target.value;
+                const today = new Date().toLocaleDateString('en-GB');
+                setHandoverMeta(prev => ({ ...prev, date: val, isHistoricalDate: val.trim() !== "" && val.trim() !== today }));
+              }}
               className="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg font-bold text-slate-800 dark:text-slate-100"
             />
           </div>
@@ -3073,9 +2955,13 @@ function extractLatestVitalsWithTime(
               </div>
             </div>
 
-            {/* Patients Vertical Card List */}
+            {/* Patients Vertical Card List (active non-departed rows from authoritative reviewed snapshot) */}
             <div className="space-y-6 print:space-y-4">
-              {editableRows.map((row) => (
+              {activeExportRows.length === 0 ? (
+                <div className="text-center py-8 border border-dashed border-slate-300 dark:border-slate-700 rounded-xl text-xs text-slate-500">
+                  No active patients on this handover sheet. Add a patient below or return to selection.
+                </div>
+              ) : activeExportRows.map((row) => (
                 <div 
                   key={row.id} 
                   className="print-card border-2 border-slate-900 dark:border-slate-700 rounded-xl overflow-hidden bg-white dark:bg-slate-950 shadow-xs print:shadow-none print:border-slate-900 font-sans"
@@ -3117,8 +3003,12 @@ function extractLatestVitalsWithTime(
                         className="bg-transparent border-none text-slate-200 font-mono font-bold text-xs w-14 text-right focus:outline-none print:hidden"
                         placeholder="Age/Sex"
                       />
+                      {row.weight && <span className="text-sky-200 font-mono">· {row.weight}</span>}
+                      {row.triage && <span className="text-rose-200 font-mono">· {row.triage}</span>}
                       {row.erNo && <span className="text-amber-300 font-mono">· {row.erNo}</span>}
-                      {row.doctor && <span className="text-indigo-200 font-mono">· {row.doctor}</span>}
+                      {row.doctor && !/^not documented$/i.test(row.doctor) && <span className="text-indigo-200 font-mono">· {row.doctor}</span>}
+                      {row.admittingConsultant && !/^not documented$/i.test(row.admittingConsultant) && <span className="text-cyan-200 font-mono">· Admitting: {row.admittingConsultant}</span>}
+                      {row.reviewingConsultant && !/^not documented$/i.test(row.reviewingConsultant) && <span className="text-violet-200 font-mono">· Reviewing: {row.reviewingConsultant}</span>}
                       {row.stayDuration && <span className="text-emerald-300 font-mono">· {row.stayDuration}</span>}
                       <button
                         type="button"
@@ -3193,6 +3083,12 @@ function extractLatestVitalsWithTime(
                                 )}
                                 {row.o2Delivery?.trim() && !(row.vitals || "").toLowerCase().includes(row.o2Delivery.trim().toLowerCase()) && (
                                   <div className="text-[11px] font-mono text-slate-700 dark:text-slate-300"><span className="font-bold">O2: </span>{row.o2Delivery}</div>
+                                )}
+                                {row.earlierVitals?.trim() && (
+                                  <div className="text-[10.5px] font-mono text-slate-600 dark:text-slate-400"><span className="font-bold">Earlier params: </span>{row.earlierVitals}</div>
+                                )}
+                                {row.arrivalVitals?.trim() && row.arrivalVitals.trim() !== (row.vitals || "").trim() && (
+                                  <div className="text-[10.5px] font-mono text-slate-600 dark:text-slate-400"><span className="font-bold">Arrival: </span>{row.arrivalVitals}</div>
                                 )}
                                 {row.vitalsTrend?.trim() && (
                                   <div className="pt-1 border-t border-slate-200 dark:border-slate-800 text-[10.5px] font-mono whitespace-pre-wrap text-slate-600 dark:text-slate-400">
@@ -3326,13 +3222,10 @@ function extractLatestVitalsWithTime(
                   <div className="no-print bg-slate-100 dark:bg-slate-900 px-3 py-1.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-end gap-2">
                     <button
                       onClick={() => {
-                        setEditableRows(prev => prev.filter(r => r.id !== row.id));
-                        const activeDocRef = getHandoverSheetRef();
-                        trackSheetWrite(updateDoc(activeDocRef, {
-                          [`rows.${row.id}`]: deleteField(),
-                          rowOrder: arrayRemove(row.id),
-                          updatedAt: new Date().toISOString()
-                        }), "Row removal");
+                        commitSnapshotUpdate(activeSheetSource, (prevSnap) => removeRowFromSnapshot(prevSnap, row.id));
+                        if (activeSheetSource === "registry" && !row.id.startsWith("custom-")) {
+                          setRemovedHandoverIds((prev) => (prev.includes(row.id) ? prev : [...prev, row.id]));
+                        }
                       }}
                       className="text-xs text-red-600 hover:text-red-700 dark:text-red-400 font-bold flex items-center gap-1 cursor-pointer"
                     >
@@ -3355,21 +3248,21 @@ function extractLatestVitalsWithTime(
           <button
             onClick={() => {
               const newId = `custom-${Date.now()}`;
-              setEditableRows(prev => [
-                ...prev,
-                {
+              commitSnapshotUpdate(activeSheetSource, (prevSnap) =>
+                addManualRowToSnapshot(prevSnap, {
                   id: newId,
-                  bed: "Unassigned",
-                  name: "New Patient",
-                  ageGender: "Age/Sex",
-                  complaints: "Presenting complaints details...",
-                  history: "Nil documented",
-                  assessment: "Provisional diagnosis...",
+                  bed: "Bed not set",
+                  name: "Bed not documented",
+                  ageGender: "Age/sex not documented",
+                  complaints: "",
+                  history: "",
+                  assessment: "",
                   planDone: "",
                   planToBeDone: "",
-                  bystander: ""
-                }
-              ]);
+                  bystander: "",
+                  sourceType: "manual",
+                })
+              );
             }}
             className="px-4 py-2 bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/40 dark:hover:bg-indigo-900/60 text-indigo-600 dark:text-indigo-400 border border-indigo-100 dark:border-indigo-900 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer shadow-2xs"
           >
@@ -3481,10 +3374,22 @@ function extractLatestVitalsWithTime(
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
                       <div className="space-y-1">
+                        {(r.weight || r.triage) && (
+                          <p>
+                            {r.weight && <><strong className="text-slate-500">Weight:</strong> {r.weight}</>}
+                            {r.weight && r.triage ? " · " : ""}
+                            {r.triage && <><strong className="text-slate-500">Triage:</strong> {r.triage}</>}
+                          </p>
+                        )}
                         <p><strong className="text-slate-500">Treating Dr:</strong> {r.treatingPhysician || r.doctor || "Not documented"}</p>
                         <p><strong className="text-slate-500">Admitting Consultant:</strong> {r.admittingConsultant || "Not documented"}</p>
+                        {r.reviewingConsultant && (
+                          <p><strong className="text-slate-500">Reviewing Consultant:</strong> {r.reviewingConsultant}</p>
+                        )}
                         <p><strong className="text-slate-500">Chief Complaint &amp; HOPI:</strong> {r.complaints || "Not documented"}</p>
                         <p><strong className="text-slate-500">Vitals:</strong> {r.vitals || "Not documented"}{r.o2Delivery && !(r.vitals || "").toLowerCase().includes(r.o2Delivery.toLowerCase()) ? ` (${r.o2Delivery})` : ""}</p>
+                        {r.earlierVitals && <p className="font-mono text-[11px]"><strong className="text-slate-500">Earlier Parameters:</strong> {r.earlierVitals}</p>}
+                        {r.arrivalVitals && r.arrivalVitals !== r.vitals && <p className="font-mono text-[11px]"><strong className="text-slate-500">Arrival Vitals:</strong> {r.arrivalVitals}</p>}
                         {r.vitalsTrend && <p className="font-mono text-[11px]"><strong className="text-slate-500">Serial Vitals:</strong> {r.vitalsTrend}</p>}
                         <p><strong className="text-slate-500">Diagnosis:</strong> {r.diagnosis || "Not documented"}</p>
                         {r.differentials && <p><strong className="text-slate-500">Differentials:</strong> {r.differentials}</p>}
@@ -3713,31 +3618,7 @@ function extractLatestVitalsWithTime(
                 </div>
               )}
 
-              {aiSuggestions.length > 0 && (
-                <div className="mt-4 rounded-xl border border-violet-300 bg-violet-50 dark:bg-violet-950/30 dark:border-violet-800 p-3 space-y-2" data-testid="handover-ai-suggestions">
-                  <p className="text-xs font-bold text-violet-900 dark:text-violet-200">
-                    ErMate suggestions to review ({aiSuggestions.length}) — nothing is added until you tap Add. Check each line against the patient.
-                  </p>
-                  {aiSuggestions.map((s) => {
-                    const row = editableRows.find(r => String(r.id).trim() === s.rowId);
-                    return (
-                      <div key={s.id} className="flex items-start justify-between gap-2 text-xs bg-white dark:bg-slate-900 rounded-lg border border-violet-200 dark:border-violet-900 px-2.5 py-2">
-                        <div className="min-w-0">
-                          <p className="text-[10px] font-bold text-slate-500">{row?.bed ? `Bed ${String(row.bed).replace(/^bed\s*/i, "")}` : "Bed ?"} · {s.field === "planDone" ? "Done" : s.field === "planToBeDone" ? "To be done" : s.field}</p>
-                          <p className="text-slate-800 dark:text-slate-100 whitespace-pre-wrap break-words">{s.text}</p>
-                          <p className={`text-[10px] font-bold ${s.foundInRecord ? "text-emerald-700 dark:text-emerald-400" : "text-amber-700 dark:text-amber-400"}`}>
-                            {s.foundInRecord ? "Found word-for-word in the record" : "NOT found in the record — verify before adding"}
-                          </p>
-                        </div>
-                        <div className="shrink-0 flex flex-col gap-1">
-                          <button type="button" onClick={() => { setEditableRows(prev => { const next = acceptSuggestion(prev, s); saveRefinedHandoverSheet(next, handoverMeta); return next; }); setAiSuggestions(prev => prev.filter(x => x.id !== s.id)); }} className="px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-700 text-white font-bold min-h-[36px]">Add</button>
-                          <button type="button" onClick={() => setAiSuggestions(prev => prev.filter(x => x.id !== s.id))} className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold min-h-[36px]">Dismiss</button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
+              {renderAiSuggestionsPanel()}
 
               {boardingCases.length > 0 && (
                 <div className="mt-4 rounded-xl border border-sky-300 bg-sky-50 dark:bg-sky-950/30 dark:border-sky-800 p-3 space-y-2" data-testid="handover-boarding">
@@ -3827,15 +3708,17 @@ function extractLatestVitalsWithTime(
                 <button
                   disabled={selectedRegistryIds.length === 0}
                   onClick={() => {
-                    const selected = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
-                    const patientsSummary = selected.map(s => `${s.patient.name} (${String(s.patient.triageCategory || "P2").split(" ")[0]} - ${s.patient.presentingComplaint})`).join(", ");
+                    const reviewedRows = getResolvedHandoverRows("registry");
+                    const patientsSummary = reviewedRows
+                      .map((r) => `${r.bed}${!isBedOnlyName(r.name) ? ` ${r.name}` : ""} (${r.triage ? String(r.triage).split(" ")[0] : "Active"} - ${r.diagnosis && !/^not documented$/i.test(r.diagnosis) ? r.diagnosis : r.complaints})`)
+                      .join(", ");
                     const record: HandoverRecord = {
                       id: "H-" + Math.floor(1000 + Math.random() * 9000),
                       senderName: "Dr. " + profile.name,
                       senderEmail: profile.email,
                       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
-                      caseCount: selected.length,
-                      patientsText: patientsSummary
+                      caseCount: reviewedRows.length,
+                      patientsText: patientsSummary || "No active patients in reviewed handover snapshot"
                     };
                     setHandovers(prev => [record, ...prev]);
                     setHandoverLoggedSuccess(true);

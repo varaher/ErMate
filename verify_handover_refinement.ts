@@ -4,7 +4,7 @@ import fs from "node:fs";
 let pass = 0;
 const t = (n: string, f: () => void) => { f(); pass++; console.log("  ok", n); };
 const read = (p: string) => fs.readFileSync(p, "utf8");
-const hv = read("src/components/HandoverView.tsx");
+const hv = read("src/components/HandoverView.tsx") + "\n" + read("src/utils/handoverCanonical.ts");
 const hs = read("server/handover.ts");
 const css = read("src/styles/handover.css");
 

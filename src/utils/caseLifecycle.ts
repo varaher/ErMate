@@ -249,37 +249,55 @@ export function isRecentForHandoverReview(c: ClinicalCase, now = new Date(), hou
 /**
  * True when any clinical information has been documented on the case.
  */
+const CLINICAL_PLACEHOLDER_RE = /^(?:not\s+(?:yet\s+)?documented|n\/?a|nil|none|unknown|unspecified|under\s+evaluation|-+|—+)$/i;
+
 export function hasAnyClinicalContent(c: ClinicalCase): boolean {
   if (!c) return false;
-  const filled = (v: unknown) => typeof v === "string" ? v.trim().length > 0 : v !== null && v !== undefined && v !== false;
+  const filled = (v: unknown): boolean => {
+    if (typeof v === "string") {
+      const s = v.trim();
+      return s.length > 0 && !CLINICAL_PLACEHOLDER_RE.test(s);
+    }
+    if (typeof v === "number") return Number.isFinite(v);
+    if (typeof v === "boolean") return v === true;
+    return false;
+  };
+  const hasText = (val: unknown, depth = 0): boolean => {
+    if (depth > 6 || val === null || val === undefined) return false;
+    if (typeof val === "string") {
+      const s = val.trim();
+      return s.length > 0 && !CLINICAL_PLACEHOLDER_RE.test(s);
+    }
+    if (typeof val === "number") return Number.isFinite(val);
+    if (typeof val === "boolean") return val === true;
+    if (Array.isArray(val)) return val.some(x => hasText(x, depth + 1));
+    if (typeof val === "object") {
+      return Object.entries(val as Record<string, unknown>).some(([k, x]) => {
+        if (k === "id" || k === "timestamp" || k === "updatedAt" || k === "createdAt") return false;
+        return hasText(x, depth + 1);
+      });
+    }
+    return false;
+  };
+  const arr = (v: unknown) => Array.isArray(v) && v.some((e) => hasText(e));
+
   const p: any = c.patient || {};
   if (filled(p.presentingComplaint) || filled(p.name) || filled(p.age) || filled(p.ageMonths) || filled(p.ageDays) || filled(p.weight)) return true;
   const v: any = c.vitals || {};
   if (["hr", "bp", "rr", "spo2", "temp", "gcs", "grbs", "weight"].some(k => filled(v[k]))) return true;
   const sh: any = c.sampleHistory || {};
   if (Object.values(sh).some(filled)) return true;
-  if ((c.treatments || []).length > 0 || (c.investigations || []).length > 0) return true;
-  if ((c.notes || []).length > 0 || filled(c.progressNotes)) return true;
-  if (filled(c.provisionalPrimaryDiagnosis) || filled((c as any).bedNo)) return true;
-  // Primary survey: look at recorded VALUES only (field names never count as content).
-  const hasText = (val: unknown, depth = 0): boolean => {
-    if (depth > 6 || val === null || val === undefined) return false;
-    if (typeof val === "string") return val.trim().length > 0;
-    if (typeof val === "number" || val === true) return true;
-    if (Array.isArray(val)) return val.some(x => hasText(x, depth + 1));
-    if (typeof val === "object") return Object.values(val as Record<string, unknown>).some(x => hasText(x, depth + 1));
-    return false;
-  };
+  if (arr(c.treatments) || arr(c.investigations) || arr(c.notes)) return true;
+  if (filled(c.progressNotes) || filled(c.provisionalPrimaryDiagnosis) || filled((c as any).bedNo)) return true;
   if (hasText(c.primaryAssessment)) return true;
-  // 16 Dec 2026 (HOV-R16): every structured clinical source counts. A case whose only entry is a lactate result, a
-  // procedure note, an infusion or a medication is a real patient — never an "empty shell" to auto-archive.
+  // 16 Dec 2026 (HOV-R16 / HOV-R23): every structured clinical source counts — including adjuncts/devices,
+  // dispositionAndPlan pending tasks/consults/followUpAdvice, proceduresChecked, labs, infusions, medications.
   const x: any = c;
-  const arr = (v: unknown) => Array.isArray(v) && v.some((e) => hasText(e));
-  if (["investigationResults", "investigationsOrdered", "procedureNotes", "infusions", "medications", "vitalsHistory", "differentials"].some((k) => arr(x[k]))) return true;
+  if (["investigationResults", "investigationsOrdered", "procedureNotes", "proceduresChecked", "infusions", "medications", "vitalsHistory", "differentials"].some((k) => arr(x[k]))) return true;
   if (["investigationResultsSummary", "investigationImaging", "investigationLabsOrdered", "provisionalDifferentialDiagnoses", "otherProcedures",
-       "otherMedications", "treatmentNotes", "addendumNotes", "secondaryAssessment"].some((k) => filled(x[k]))) return true;
-  if (filled(x.consultantReview?.reviewText) || filled(x.dispositionAndPlan?.managementPlan)) return true;
-  if (x.secondarySurvey && Object.values(x.secondarySurvey).some(filled)) return true;
+       "otherMedications", "treatmentNotes", "addendumNotes", "secondaryAssessment", "conditionAtShift"].some((k) => filled(x[k]))) return true;
+  if (hasText(x.adjuncts) || hasText(x.secondarySurvey) || hasText(x.dispositionAndPlan)) return true;
+  if (filled(x.consultantReview?.reviewText) || filled(x.dispositionDetails?.observationNotes) || filled(x.dispositionDetails?.dispositionType)) return true;
   return false;
 }
 

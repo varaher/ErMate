@@ -166,14 +166,14 @@ t("accepting a suggestion appends one line to the chosen field and nothing else"
 
 // ── the exact original defects (behavioural) ──────────────────────────────
 t("DONE ORIGINAL DEFECT: non-empty card.done does NOT hide completed investigations; ordered meds are not Done", () => {
-  const r = buildQuickPasteDone({ cardDone: ["IV paracetamol 1 g", "Ordered: Heparin 5000 U IV"], investigationNames: ["ECG", "VBG", "Echo"], osh: ["Aspirin 300 mg"] });
+  const r = buildQuickPasteDone({ cardDone: ["IV paracetamol 1 g given", "Ordered: Heparin 5000 U IV"], investigationNames: ["ECG", "VBG", "Echo"], osh: ["Aspirin 300 mg"] });
   const done = r.done.join("\n");
-  assert.match(done, /✓ IV paracetamol 1 g/); assert.match(done, /✓ Investigations with result: ECG, VBG, Echo/); assert.match(done, /OSH \(before arrival\): Aspirin/);
+  assert.match(done, /✓ IV paracetamol 1 g given/); assert.match(done, /✓ Investigations with result: ECG, VBG, Echo/); assert.match(done, /OSH \(before arrival\): Aspirin/);
   assert.ok(!/Heparin/.test(done)); assert.deepEqual(r.orderedNotGiven, ["Heparin 5000 U IV"]);
   // and with an empty card.done the investigations are still there
   assert.match(buildQuickPasteDone({ cardDone: [], investigationNames: ["ECG"] }).done.join("\n"), /ECG/);
   // no duplicate when the card already lists the investigation
-  assert.equal(buildQuickPasteDone({ cardDone: ["ECG"], investigationNames: ["ECG"] }).done.length, 1);
+  assert.equal(buildQuickPasteDone({ cardDone: ["ECG done"], investigationNames: ["ECG"] }).done.length, 1);
 });
 t("Registry and Quick Paste give the same Done / To Be Done facts for the same case", () => {
   const c: any = { ...baseCase, investigations: [{ id: "1", testName: "ECG", result: "NSR" }], investigationsOrdered: [{ name: "CT brain" }], procedureNotes: [{ procedureName: "Foley" }] };

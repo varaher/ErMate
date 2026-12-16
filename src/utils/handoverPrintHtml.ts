@@ -14,6 +14,9 @@ import { isBedOnlyName } from "./handoverModel.ts";
 
 export interface PrintRow {
   id?: string; bed?: string; name?: string; ageGender?: string; vitals?: string;
+  arrivalVitals?: string; earlierVitals?: string;
+  weight?: string; triage?: string;
+  treatingPhysician?: string; admittingConsultant?: string; reviewingConsultant?: string;
   o2Delivery?: string; vitalsTrend?: string;
   complaints?: string; history?: string; allergies?: string;
   diagnosis?: string; differentials?: string; abcde?: string; secondaryAssessment?: string;
@@ -41,6 +44,22 @@ export function cleanAgeSex(v: unknown): string {
   return /\d/.test(t) ? t : "Age/sex not documented";
 }
 
+const extractObsClocks = (s: string): string[] => {
+  const out: string[] = [];
+  const re = /\b([01]?\d|2[0-3]):([0-5]\d)(?:\s*([AP])\.?M\.?)?\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(String(s || "")))) {
+    let hh = parseInt(m[1], 10);
+    const mm = m[2];
+    const ap = (m[3] || "").toUpperCase();
+    if (ap === "P" && hh < 12) hh += 12;
+    if (ap === "A" && hh === 12) hh = 0;
+    const normT = `${String(hh).padStart(2, "0")}:${mm}`;
+    if (!out.includes(normT)) out.push(normT);
+  }
+  return out;
+};
+
 /** "RR 20 on 5 L O2" → normalised observation pieces: "rr 20 on 5 l o2". Labels with two spellings share one name. */
 const obsPieces = (s: string): string[] =>
   String(s || "")
@@ -55,17 +74,20 @@ const obsPieces = (s: string): string[] =>
  * Clean the assessment text for print:
  *  - an empty "(Dx: )" / "(Dx:)" label is removed (it carries no information);
  *  - a line that starts with "Vitals:" is dropped ONLY when every observation in it (label AND value AND any support /
- *    time wording, e.g. "RR 20 on 5 L O2") already prints, exactly, in the patient cell. 16 Dec 2026 (HOV-R13): numbers
- *    alone are never compared — "HR 20 · GRBS 5" does not cover "RR 20 on 5 L O2".
+ *    time wording, e.g. "RR 20 on 5 L O2") AND any observation timestamp already print in the patient cell.
+ *    16 Dec 2026 (HOV-R04 / HOV-R13): "@ 08:00 · HR 90" is NEVER dropped by "@ 14:00 · HR 90".
  */
 export function cleanAssessmentForPrint(text: string, vitals: string): string {
   const inCell = new Set(obsPieces(String(vitals || "")));
+  const cellClocks = new Set(extractObsClocks(String(vitals || "")));
   return String(text || "")
     .replace(/\r/g, "")
     .replace(/[ \t]*\(\s*Dx\s*:?\s*\)/gi, "")
     .split("\n")
     .filter((line) => {
       if (!/^\s*[•\-*]?\s*Vitals\s*:/i.test(line)) return true;
+      const lineClocks = extractObsClocks(line);
+      if (lineClocks.length > 0 && !lineClocks.every((t) => cellClocks.has(t))) return true;
       const pieces = obsPieces(line);
       return !(pieces.length > 0 && inCell.size > 0 && pieces.every((p) => inCell.has(p)));
     })
@@ -152,14 +174,16 @@ export function buildUnifiedBandText(r: PrintRow): string {
   return sections.join("\n\n");
 }
 
-function buildRow1PatientSummary(r: PrintRow): { vitalsText: string; historyText: string } {
+function buildRow1PatientSummary(r: PrintRow): { vitalsText: string; historyText: string; metaLine: string } {
   const baseVitals = r.vitals && !/not documented/i.test(String(r.vitals)) ? String(r.vitals).trim() : "";
   const o2 = cleanField(r.o2Delivery);
   const hasO2InVitals = o2 && baseVitals.toLowerCase().includes(o2.toLowerCase());
+  const earlier = cleanField(r.earlierVitals);
   const trend = cleanField(r.vitalsTrend);
   const vitalsParts = [
     baseVitals,
     o2 && !hasO2InVitals ? `O2: ${o2}` : "",
+    earlier ? `Earlier: ${earlier}` : "",
     trend ? `Trend:\n${trend}` : "",
   ].filter(Boolean);
 
@@ -168,7 +192,18 @@ function buildRow1PatientSummary(r: PrintRow): { vitalsText: string; historyText
   const hasAllergyInHist = allergy && hist.toLowerCase().includes(allergy.toLowerCase());
   const historyText = [hist, allergy && !hasAllergyInHist ? `Allergy: ${allergy}` : ""].filter(Boolean).join("\n");
 
-  return { vitalsText: vitalsParts.join("\n"), historyText };
+  const cleanDoc = (v: unknown) => {
+    const s = cleanField(v);
+    return s && !/^not\s+documented$/i.test(s) ? s : "";
+  };
+  const metaParts = [
+    cleanField(r.weight) && `Wt: ${cleanField(r.weight)}`,
+    cleanField(r.triage),
+    cleanDoc(r.admittingConsultant) && `Admitting: ${cleanDoc(r.admittingConsultant)}`,
+    cleanDoc(r.reviewingConsultant) && `Reviewing: ${cleanDoc(r.reviewingConsultant)}`,
+  ].filter(Boolean);
+
+  return { vitalsText: vitalsParts.join("\n"), historyText, metaLine: metaParts.join(" · ") };
 }
 
 /** One paragraph per line (Word ignores white-space and often drops <br/>). Warning lines red. */
@@ -230,9 +265,9 @@ export function twoColumnBlocks(text: string): [string, string] {
 
 /** Estimated printed height of one patient (both rows). Slightly generous, so a row never silently runs off the page. */
 export function estimateHybridHeight(r: PrintRow): number {
-  const { vitalsText, historyText } = buildRow1PatientSummary(r);
+  const { vitalsText, historyText, metaLine } = buildRow1PatientSummary(r);
   const row1 = [
-    [r.bed, !isBedOnlyName(r.name) ? r.name : "", cleanAgeSex(r.ageGender), vitalsText].filter(Boolean).join("\n"),
+    [r.bed, !isBedOnlyName(r.name) ? r.name : "", cleanAgeSex(r.ageGender), metaLine, vitalsText].filter(Boolean).join("\n"),
     r.complaints || "Not documented", historyText || "Not documented", r.planDone || "—", r.planToBeDone || "—", r.bystander || "Not documented",
   ];
   let max = 1;
@@ -282,9 +317,11 @@ const cell = (text: string, empty: string) => {
 
 /** Both table rows of one patient. */
 export function patientRowsHtml(r: PrintRow): string {
-  const { vitalsText, historyText } = buildRow1PatientSummary(r);
+  const { vitalsText, historyText, metaLine } = buildRow1PatientSummary(r);
   const vitals = vitalsText
     ? `<div style="font-family:monospace;font-size:7.5pt;color:#374151;margin-top:4px;">${esc(vitalsText).replace(/\n/g, "<br/>")}</div>` : "";
+  const metaHtml = metaLine
+    ? `<div style="font-family:monospace;font-size:7pt;color:#4b5563;margin-top:2px;">${esc(metaLine)}</div>` : "";
   const name = r.name && !isBedOnlyName(r.name) ? `<div style="font-weight:bold;color:#4f46e5;font-size:9pt;margin-top:3px;">${esc(r.name)}</div>` : "";
   const bandText = buildUnifiedBandText(r);
   return `
@@ -293,6 +330,7 @@ export function patientRowsHtml(r: PrintRow): string {
                 <div style="font-weight:bold;font-family:monospace;font-size:9pt;color:#111827;">${esc(r.bed || "Bed not set")}</div>
                 ${name}
                 <div style="font-family:monospace;font-size:8pt;color:#4b5563;margin-top:2px;">${esc(cleanAgeSex(r.ageGender))}</div>
+                ${metaHtml}
                 ${vitals}
               </td>
               <td style="${TD}width:${ROW1_PCT[1]}%;">${cell(r.complaints || "", "Not documented")}</td>

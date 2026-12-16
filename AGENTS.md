@@ -45,6 +45,20 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-16] — ErMate: Final Handover Stabilization & Release-Acceptance Sprint (R01–R25)
+- **Canonical Row Builders & Clinical Data Integrity (`src/utils/handoverCanonical.ts`, `src/utils/handoverModel.ts`, `src/utils/handoverAssessment.ts`, `src/utils/caseLifecycle.ts`)**:
+  - Extracted pure, zero-DOM `buildCanonicalRegistryRow`, `buildCanonicalQuickPasteRow`, `computeCaseSourceRevision`, `computeQuickPasteSourceRevision`, `formatPatientAgeSexForHandover` (neonatal `5dM` / infant `4moF`), and `extractAllBystanderLinesFromText` into `src/utils/handoverCanonical.ts`.
+  - Added typed `InvestigationEvent` + `buildCanonicalInvestigations` preserving `<0.04` vs `>0.04`, timed vs untimed equal lactates, repeat orders, and rejecting scan ordinals (`CT brain scan 2`) / unavailable / cancelled strings.
+  - Rewrote `extractLatestVitalsFromCase` around chronologically sorted `VitalObservationEvent[]` with `earlierParamsText` (never stamping earlier RR/GRBS with newer timestamps), clause-scoped clock parsing (`"CT booked 10:15. HR 70"` stays untimed), and latest-chronological `extractOxygenDeliveryFromCase`.
+  - Upgraded `classifyMedications` to 7 distinct states (`given`, `ordered`, `held`, `cancelled`, `not_given`, `contradictory`, `unknown`) with scheduled-future/ordered guards, `"never given"`, numeric dose compatibility on note-confirmed doses, PRN semantics, and `formatMedicationBucketsForHandover`.
+  - Hardened `buildQuickPasteDone` (checking `NOT_COMPLETED` before `Ordered:` and inside `osh`, requiring positive completion evidence for `✓`), full `formatSampleHistoryForHandover`, full `procedureNotes`/`infusions`/`followUpAdvice`, `Normal`-vs-abnormal primary survey conflict detection, distinct `treatingPhysician` / `admittingConsultant` / `reviewingConsultant`, honest `vitalTiles`, and hardened `hasAnyClinicalContent`.
+- **Authoritative Versioned Snapshot Engine & AI Safety (`src/utils/handoverSnapshot.ts`, `src/components/HandoverView.tsx`, `server/handoverAiInput.ts`)**:
+  - Implemented pure `HandoverSnapshotState` state machine with per-source `snapshotsBySource` (`registry` / `quickpaste`), `initialized` flag, `removedIds` tombstones, departed-patient export blocking (`departedRowIds`), source revision staleness diffs (`staleRowIds` / `staleDiffs`), optimistic concurrency (`mergeRemoteSnapshot`), and Firestore v2 + legacy hydration.
+  - Fixed `refineSheetWithErMate` stale closure, added `refineReqSeqRef` race guard + `canApplyAiSuggestionToSnapshot` check, rendered `renderAiSuggestionsPanel()` inside `isViewingSheet` with honest text-match verification labels, hardened `isSupportedByEvidence` for postposed negation & uncertainty, and updated `server/handoverAiInput.ts` to preserve BOTH ER and home medications plus full scrubbed clinical context.
+- **Export Parity & Verification (`src/utils/handoverPrintHtml.ts`, `server.ts`, `verify_handover_stabilization_r01_r25.ts`, `HANDOVER_STABILIZATION_LOG.md`)**:
+  - Aligned Card V3, Print Modal, Word/Print HTML, A5 Booklet, `/api/handover/pdf`, Plain Text, Clipboard, and WhatsApp on the single reviewed snapshot with weight, triage, arrival/earlier vitals, and distinct admitting vs reviewing consultants.
+  - Verified all 11 Handover test suites (including new `verify_handover_stabilization_r01_r25.ts`), `tsc --noEmit`, production Vite build, and headless Chromium A4 landscape + A5 booklet PDF rendering with 0 errors.
+
 ### [2026-12-16] — ErMate: Handover Clinical Integrity, Unified Model & Export Consistency
 - **Medication & Clinical Data Integrity (`src/utils/handoverModel.ts`, `src/utils/handoverAssessment.ts`, `src/components/HandoverView.tsx`)**:
   - Removed `classifyTreatments` completely from `HandoverView.tsx`; wired `classifyMedications` (blocking intra-item, sibling-record, and note-negated contradictions before `given`) and hardened `buildQuickPasteDone` across Registry, Quick Paste, PDF, Word, Booklet, Plain Text, Clipboard, and WhatsApp workflows.
