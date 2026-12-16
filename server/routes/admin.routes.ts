@@ -990,10 +990,17 @@ const LEGACY_NAME_COLLECTIONS = ["cases", "handovers", "handoverPatients", "hand
 
 router.get("/team-health", async (_req, res) => {
   try {
+    // TEAM-A24 (15 Dec 2026): every scan reports whether it was complete, truncated (hit its limit) or
+    // failed — a failed or partial scan is never shown as "none found".
+    const MEMBER_LIMIT = 10000, TEAM_LIMIT = 5000, LEGACY_LIMIT = 20000;
     const [membersSnap, teamsSnap] = await Promise.all([
-      db.collection("team_members").limit(10000).get(),
-      db.collection("teams").limit(5000).get(),
+      db.collection("team_members").limit(MEMBER_LIMIT).get(),
+      db.collection("teams").limit(TEAM_LIMIT).get(),
     ]);
+    const scanStatus: Record<string, { status: "complete" | "truncated" | "failed"; read: number; limit: number; error?: string }> = {
+      team_members: { status: membersSnap.docs.length >= MEMBER_LIMIT ? "truncated" : "complete", read: membersSnap.docs.length, limit: MEMBER_LIMIT },
+      teams: { status: teamsSnap.docs.length >= TEAM_LIMIT ? "truncated" : "complete", read: teamsSnap.docs.length, limit: TEAM_LIMIT },
+    };
     const members = membersSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
     const teams = new Map<string, any>(teamsSnap.docs.map((d: any) => [d.id, { id: d.id, ...d.data() }]));
 
@@ -1101,7 +1108,15 @@ router.get("/team-health", async (_req, res) => {
     for (const col of LEGACY_NAME_COLLECTIONS) {
       let q: any = db.collection(col);
       if (typeof q.select === "function") q = q.select("hospital", "workspaceType", "hospitalId");
-      const snap = await q.limit(20000).get().catch(() => ({ docs: [] }));
+      let snap: any;
+      try {
+        snap = await q.limit(LEGACY_LIMIT).get();
+        scanStatus[col] = { status: snap.docs.length >= LEGACY_LIMIT ? "truncated" : "complete", read: snap.docs.length, limit: LEGACY_LIMIT };
+      } catch (scanErr: any) {
+        scanStatus[col] = { status: "failed", read: 0, limit: LEGACY_LIMIT, error: String(scanErr?.message || scanErr).slice(0, 200) };
+        legacyScanned[col] = 0;
+        continue;
+      }
       legacyScanned[col] = snap.docs.length;
       for (const d of snap.docs) {
         const x = d.data() || {};
@@ -1129,11 +1144,15 @@ router.get("/team-health", async (_req, res) => {
       orphan: legacyHospitalRecords.filter((r) => r.verdict === "orphan").length,
       records: legacyHospitalRecords.reduce((a, r) => a + r.records, 0),
       scanned: legacyScanned,
+      // false when any collection failed or hit its limit: the numbers are then NOT the whole picture.
+      complete: LEGACY_NAME_COLLECTIONS.every((c) => scanStatus[c]?.status === "complete"),
     };
 
     const teamsWithoutAdmin: any[] = [];
     for (const [teamId, list] of byTeam) {
-      if (!list.some(effectiveAdmin)) {
+      // TEAM-A24: a team counts as having an admin only if that admin is APPROVED (an unapproved legacy
+      // flag is listed under "Admins not approved", not treated as a usable admin).
+      if (!list.some((m: any) => effectiveAdmin(m) && m.membershipVerified === true)) {
         const t = teams.get(teamId) || {};
         teamsWithoutAdmin.push({ teamId, teamName: t.teamName || list[0]?.teamName || "", hospitalName: t.hospitalName || list[0]?.hospitalName || "", activeMembers: list.length,
           // Who could be appointed: active members only (the server re-checks).
@@ -1204,6 +1223,7 @@ router.get("/team-health", async (_req, res) => {
       teamPaymentsToReview, refundedTeamPayments, chargedAfterSwitch,
       unverifiedAdmins, statusSpellingMismatch, conflictingTeamIds, nameOnlyHospitalMatches,
       legacyHospitalRecords: legacyHospitalRecords.slice(0, 300), legacySummary,
+      scanStatus, scanComplete: Object.values(scanStatus).every((x) => x.status === "complete"),
     });
   } catch (e: any) {
     res.status(500).json({ error: e?.message || "Could not build the team health report." });

@@ -9,16 +9,26 @@
  * Pure functions — tested directly.
  */
 import { normalizeMateBedId } from "../../src/mate/mateBedModel.ts";
-import { isCaseOperationallyActive } from "../../src/utils/caseLifecycle.ts";
+import { isCaseArchived } from "../../src/utils/caseLifecycle.ts";
 
 export const BED_CAPACITY_MIN = 1;
 export const BED_CAPACITY_MAX = 1000;
 
-/** Highest bed NUMBER held by an active case (e.g. "32B" → 32), and the beds above a given capacity. */
+/**
+ * TEAM-A21 (15 Dec 2026): PHYSICAL bed occupancy — the exact rule the bed allocator uses
+ * (allocateOrValidateBed + filterActiveNonArchivedCases): a case holds its bed until it is
+ * Discharged or archived. A disposition decision (Admit / Refer / LAMA …) is NOT departure: a patient
+ * awaiting a ward, ICU or transport still occupies the ER bed and must block a capacity reduction.
+ */
+export function occupiesBed(c: any): boolean {
+  return !!c && !isCaseArchived(c) && c.status !== "Discharged";
+}
+
+/** Highest bed NUMBER held by a patient still in the ER (e.g. "32B" → 32), and every such bed. */
 export function occupiedBeds(cases: any[]): { highest: number; beds: { bed: string; num: number }[] } {
   const beds: { bed: string; num: number }[] = [];
   for (const c of cases || []) {
-    if (!c || !isCaseOperationallyActive(c)) continue;
+    if (!occupiesBed(c)) continue;
     const bed = normalizeMateBedId(c.bedNo);
     const m = bed ? bed.match(/^(\d+)[AB]?$/) : null;
     if (!bed || !m) continue;

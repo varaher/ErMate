@@ -63,7 +63,7 @@ ok(/tx\.set\(auditRef, \{ eventType: "DUTY_OVERRIDE_SET"/.test(ov) && /tx\.set\(
 ok((ov.match(/canOverrideDuty\(me\)/g) || []).length === 2 && !/dutyBoardCaller\(uid\)/.test(ov), "A12: permission re-checked inside the transaction");
 
 // Gap fixes (brief of 15 Dec 2026)
-ok((routes.match(/await assertTeamAdminOfInTx\(tx, uid,/g) || []).length === 3, "A03: admin permission re-checked inside create, regenerate and revoke transactions");
+ok(["create invites", "revoke invites", "make a new invite link"].every((a) => routes.includes(`await assertTeamAdminOfInTx(tx, uid, `) && new RegExp(`assertTeamAdminOfInTx\\(tx, uid, [a-zA-Z]+, isAdmin, "${a}"\\)`).test(routes)), "A03: admin permission re-checked inside create, regenerate and revoke transactions");
 ok(/function teamLinkIsCurrent\(/.test(routes) && (routes.match(/teamLinkIsCurrent\(/g) || []).length >= 4, "A03: preview, accept and reuse all require the CURRENT team link");
 ok(/noCreateAfterRevoke === true && team\?\.inviteLinkRevokedAt/.test(ci), "A03: no automatic new link after an explicit revoke");
 ok(/inviteLinkRevokedAt: null/.test(rg), "A03: New link clears the revoke marker");

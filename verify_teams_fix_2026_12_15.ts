@@ -29,7 +29,8 @@ const section = (src: string, start: string, end: string) => {
 // ── P0-5 firestore.rules ──
 const shiftsRule = section(rules, "match /hospital_shifts/{hospitalId}", "allow delete: if false;");
 ok(/'teamName',/.test(shiftsRule), "P0-5 rules: teamName allowed in hospital_shifts");
-ok(/resource\.data\.get\('teamName', null\) == incoming\(\)\.teamName/.test(shiftsRule), "P0-5 rules: app can keep but never change teamName");
+// TEAM-A20 (15 Dec 2026): stricter form — also blocks deleting the field.
+ok(/incoming\(\)\.get\('teamName', null\) == \(resource == null \? null : resource\.data\.get\('teamName', null\)\)/.test(shiftsRule), "P0-5 rules: app can keep but never change or delete teamName");
 ok(!/team_invite_links/.test(rules), "D3 rules: team_invite_links has no client rule (server-only)");
 
 // ── P1-5 unset shift ──
@@ -40,13 +41,15 @@ ok(!/member\.shift && member\.shift !== "off"/.test(board), "P1-5 app: old 'any 
 
 // ── P0-6 update-team ──
 const upd = section(routes, 'router.post("/update-team"', "// ── POST /set-team-admin");
-ok(/membershipVerified !== true/.test(upd), "P0-6 server: only verified Team Admins");
-ok(/memberTeamId\(caller\) !== teamId/.test(upd), "P0-6 server: own team only");
+// Batch 3 (15 Dec 2026): the caller check moved INSIDE the transaction (assertTeamAdminOfInTx: active,
+// approved Team Admin of exactly this team).
+ok(/await assertTeamAdminOfInTx\(tx, uid, teamId, isAdmin, "change team settings"\)/.test(upd), "P0-6 server: only verified Team Admins");
+ok(/memberTeamId\(m\) !== teamId/.test(routes.slice(routes.indexOf("async function assertTeamAdminOfInTx"), routes.indexOf("async function readActiveTeamCasesInTx"))), "P0-6 server: own team only");
 ok(/can't be changed from Team Settings/.test(upd), "P0-6 server: hospital name not changed by Team Admins");
-ok(/cap < 1 \|\| cap > 1000/.test(upd), "P0-6 server: bed capacity 1–1000");
+ok(/wantCap < 1 \|\| wantCap > 1000/.test(upd), "P0-6 server: bed capacity 1–1000");
 ok(/collection\("team_members"\)\.where\("hospitalId", "==", teamId\)/.test(upd) && /collection\("team_members"\)\.where\("teamId", "==", teamId\)/.test(upd), "P0-6 server: finds members by hospitalId and teamId");
 ok(/collection\("users"\)\.doc\(d\.id\)/.test(upd), "P0-6 server: active members' users records updated");
-ok(/collection\("hospital_shifts"\)\.doc\(teamId\)\.set\(shiftUpdates/.test(upd) && !/shiftRef\.set\(shiftUpdates, \{ merge: true \}\)\.catch\(\(\) => \{\}\)/.test(upd), "P0-6 server: shift settings write is not silently ignored");
+ok(/tx\.set\(shiftRef, shiftUpdates, \{ merge: true \}\)/.test(upd) && !/\.catch\(\(\) => \{\}\)/.test(upd.slice(0, upd.indexOf("Copies on each member"))), "P0-6 server: shift settings write is not silently ignored (inside the transaction)");
 ok(/updateTeamWorkspace\(teamId, \{ teamName: name, department: dept, erPhysicalBedCapacity: cap \}\)/.test(board), "P0-6 app: Team Settings save calls update-team");
 ok(/erPhysicalBedCapacity=\{erPhysicalBedCapacity\}/.test(section(psv, "<TeamRosterBoard", "/>")), "P0-6 app: Team page receives real bed capacity");
 
@@ -57,8 +60,11 @@ ok((board.match(/disabled=\{!isUserTeamAdmin\}/g) || []).length >= 4, "P1-6 app:
 ok(/Only Team Admins can change these settings\./.test(board), "P1-6 app: non-admins told why");
 
 // ── P0-7 bed capacity permission ──
-const bed = section(app, "const handleUpdateErPhysicalBedCapacity", "setErPhysicalBedCapacity(validCapacity);");
-ok(/const isFacilityEditor =/.test(bed) && /membership\.isTeamAdmin === true/.test(bed) && /membership\.isRotaManager === true/.test(bed), "P0-7 app: Team Admin / Rota Manager can change bed capacity");
+// Batch 3 (15 Dec 2026): the permission check moved to the server (/api/team/bed-capacity, canOverrideDuty =
+// Team Admin / HOD / Rota Manager); the app only calls it.
+const bed = section(app, "const handleUpdateErPhysicalBedCapacity", "const handleSaveProfile");
+const bedRoute = section(routes, 'router.post("/bed-capacity"', "// ── POST /set-team-admin");
+ok(/authenticatedFetch\("\/api\/team\/bed-capacity"/.test(bed) && /!isAdmin && !canOverrideDuty\(me\)/.test(bedRoute) && /isRotaManager === true/.test(routes.slice(routes.indexOf("const canOverrideDuty"), routes.indexOf("const canOverrideDuty") + 200)), "P0-7: Team Admin / HOD / Rota Manager can change bed capacity (server-checked)");
 ok(!/!isActive \|\| !isVerified \|\| !isHospitalHod/.test(bed), "P0-7 app: exact-HOD-only check removed");
 
 // ── P0-8 Rota Manager ──

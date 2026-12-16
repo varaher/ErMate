@@ -75,7 +75,9 @@ const st = (b: any, uid: string) => b.rows.find((r: any) => r.uid === uid)?.stat
   const ab = board("2026-12-04T10:30:00", [M("A")], [D("A", "2026-12-04T08:00:00", "2026-12-04T18:00:00")], { A: S("2026-12-04T08:00:00", "2026-12-04T18:00:00") }, [{ ...o, uid: "A", status: "absent" }]);
   t("checked in but marked absent → shown awaiting, real status still checked in", ab.rows[0].effective === "awaiting" && ab.rows[0].status === "checked_in");
   const offd = board("2026-12-04T10:30:00", [M("B")], [duty], {}, [{ ...o, status: "off" }]);
-  t("marked off duty → off and out of scheduled-now count", offd.rows[0].effective === "off" && offd.counts.scheduledNow === 0);
+  // TEAM-A23 (15 Dec 2026): marking a scheduled doctor off changes attendance, not the rota — still 1 scheduled,
+  // not counted as present or awaiting, and still listed under their shift.
+  t("marked off duty → off, not present/awaiting, but still counted as scheduled (rota unchanged)", offd.rows[0].effective === "off" && offd.counts.scheduledNow === 1 && offd.counts.awaiting === 0 && offd.counts.checkedIn === 0 && offd.groups.length === 1);
   t("unscheduled doctor marked present → 'not on rota' present", board("2026-12-04T10:30:00", [M("Q")], [], {}, [{ ...o, uid: "Q" }]).rows[0].effective === "unscheduled_checked_in");
   const expired = board("2026-12-04T18:30:00", [M("B")], [duty], {}, [o]);
   t("expired override disappears", expired.rows[0].override === null);

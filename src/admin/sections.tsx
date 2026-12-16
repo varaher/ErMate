@@ -1217,6 +1217,15 @@ export function TeamHealthPage() {
             [["Team", r => r.teamName || r.teamId], ["Paid", r => inr((r.amountPaise || 0) / 100)], ["Refunded", r => inr((r.refundedPaise || 0) / 100)], ["Cover until", r => day(r.paidUntil)], ["Payment", r => r.paymentId]])}
           {/* Batch 4 (15 Dec 2026) — read-only data checks. Nothing here changes data. */}
           <h3 style={{ margin: "22px 0 8px", fontSize: 15 }}>Before tightening access (read-only)</h3>
+          {/* TEAM-A24: a failed or partial scan must never look like "none found". */}
+          {data.scanStatus && (
+            <div className="adm-card" role={data.scanComplete ? undefined : "alert"} style={{ padding: "10px 14px", marginBottom: 12, fontSize: 12, borderLeft: `4px solid ${data.scanComplete ? "var(--adm-green, #16a34a)" : "var(--adm-red, #dc2626)"}` }}>
+              <strong>{data.scanComplete ? "Every scan was complete." : "Some scans were NOT complete — the lists below are not the whole picture."}</strong>
+              <div style={{ color: "var(--adm-muted)", marginTop: 4 }}>
+                {Object.entries(data.scanStatus).map(([k, v]: any) => `${k}: ${v.status === "complete" ? "complete" : v.status === "truncated" ? `TRUNCATED at ${v.limit}` : "FAILED"} (${v.read})`).join(" · ")}
+              </div>
+            </div>
+          )}
           {list("Admins not approved", "Has a Team Admin flag but the membership was never approved. Today the server still lets them act as admin; after tightening they would not. Approve or remove admin first.", data.unverifiedAdmins || [],
             person.slice(0, 2))}
           {list("Active status the database rules don't accept", "The server treats these as active, the database rules do not — the doctor may be blocked from team cases. Fix the status spelling.", data.statusSpellingMismatch || [],

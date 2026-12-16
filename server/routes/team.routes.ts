@@ -234,15 +234,26 @@ async function assertTeamAdminOfInTx(tx: any, uid: string, teamId: string, isPla
  * high bed while capacity is being lowered makes the transaction retry and see that bed.
  * Only hospital-workspace cases with this team id (old name-only cases are A07 and are not counted).
  */
-async function readActiveTeamCasesInTx(tx: any, teamId: string): Promise<any[]> {
-  const base = db.collection("cases").where("hospitalId", "==", teamId);
-  let snap: any;
-  try {
-    snap = await tx.get(base.where("status", "in", ["Active", "Triage"]));
-  } catch {
-    snap = await tx.get(base); // fallback if the combined query is not available — same result, filtered below
+async function readActiveTeamCasesInTx(tx: any, teamId: string, legacyHospitalName = ""): Promise<any[]> {
+  // Every case not yet Discharged (Active or Triage — including dispositioned / boarding patients).
+  // The bed check (occupiesBed) then drops archived ones, exactly like the bed allocator.
+  const notDischarged = async (q: any) => {
+    try { return await tx.get(q.where("status", "in", ["Active", "Triage"])); }
+    catch { return await tx.get(q); } // fallback if the combined query is not available — filtered later
+  };
+  const modern = await notDischarged(db.collection("cases").where("hospitalId", "==", teamId));
+  const out = modern.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
+  // TEAM-A21 / A07: old cases saved before team ids are linked only by hospital NAME. Count those too,
+  // so a legacy patient's bed is protected. (If another hospital shares the name this only makes the
+  // check stricter — it can refuse a reduction, never allow an unsafe one.)
+  if (legacyHospitalName) {
+    const legacy = await notDischarged(db.collection("cases").where("hospital", "==", legacyHospitalName));
+    for (const d of legacy.docs) {
+      const x = d.data() || {};
+      if (!x.workspaceType && !out.some((c: any) => c.id === d.id)) out.push({ id: d.id, ...x });
+    }
   }
-  return snap.docs.map((d: any) => ({ id: d.id, ...(d.data() || {}) }));
+  return out;
 }
 
 /**
@@ -258,7 +269,10 @@ function teamLinkIsCurrent(invite: any, inviteDocId: string, rawToken: string, t
   const legacyRaw = String(team?.activeInviteToken || "");
   if (current) return current === String(invite.tokenHash || inviteDocId);
   if (legacyRaw) return legacyRaw === rawToken;
-  return !!invite.expiresAt; // no current link recorded: only time-limited legacy links
+  // TEAM-A18 (15 Dec 2026): after a Team Admin revoked the team link there is NO usable team link —
+  // an older, still-unexpired link must not come back to life.
+  if (team?.inviteLinkRevokedAt) return false;
+  return !!invite.expiresAt; // no current link recorded and never revoked: only time-limited legacy links
 }
 const SUPERSEDED_LINK_MSG = "This invite link has been replaced by a newer one. Ask your Team Admin for the current link.";
 
@@ -455,7 +469,8 @@ router.post("/create-invite", async (req: AuthRequest, res) => {
         createdByPlatformAdmin: isAdmin
       });
       if (isTeamLink) {
-        tx.set(teamRef, { activeInviteTokenHash: tokenHash, activeInviteExpiresAt: expiresAt, updatedAt: now }, { merge: true });
+        // TEAM-A18: a new team link also clears any old raw-token field and the "revoked" marker.
+        tx.set(teamRef, { activeInviteToken: null, activeInviteTokenHash: tokenHash, activeInviteExpiresAt: expiresAt, inviteLinkRevokedAt: null, updatedAt: now }, { merge: true });
         tx.set(linkRef, { teamId: callerHospitalId, token, tokenHash, createdAt: now, createdByUid: uid });
       }
       // Security requirement: Never place raw invitation tokens in audit logs!
@@ -3130,7 +3145,7 @@ router.post("/update-team", async (req: AuthRequest, res) => {
       }
       const previousCapacity = Number.isInteger(Number(shiftDoc.erPhysicalBedCapacity)) ? Number(shiftDoc.erPhysicalBedCapacity) : (Number(team.erPhysicalBedCapacity) || null);
       if (wantCap !== undefined && wantCap !== previousCapacity) {
-        const problem = checkBedCapacity(wantCap, await readActiveTeamCasesInTx(tx, teamId));
+        const problem = checkBedCapacity(wantCap, await readActiveTeamCasesInTx(tx, teamId, String(team.hospitalName || "")));
         if (problem) throw Object.assign(new Error(problem), { http: 409, code: "BEDS_IN_USE" });
         updates.erPhysicalBedCapacity = wantCap;
       }
@@ -3167,23 +3182,25 @@ router.post("/update-team", async (req: AuthRequest, res) => {
       return { updates, previousCapacity, unchanged: false };
     });
 
-    if (result.unchanged) {
-      return res.json({ success: true, message: "Nothing changed.", team: {}, membersUpdated: 0, mirrorsComplete: true });
-    }
-
-    // Copies on each member's records (display only; the team record above is authoritative).
+    // TEAM-A22 (15 Dec 2026): member copies are refreshed from the team record AS IT IS NOW (read after the
+    // transaction), not from this request — so a slower, older save can never overwrite a newer one, and
+    // simply saving again ("Nothing changed") repairs copies that failed to update last time.
     const updates = result.updates;
-    const memberPatch: any = {};
-    if (updates.teamName) memberPatch.teamName = updates.teamName;
-    if (updates.department) memberPatch.department = updates.department;
-    if (updates.hospitalName) { memberPatch.hospitalName = updates.hospitalName; memberPatch.hospital = updates.hospitalName; }
-    const userPatch: any = { ...memberPatch };
-    if (updates.erPhysicalBedCapacity) userPatch.erPhysicalBedCapacity = updates.erPhysicalBedCapacity;
-
     let membersUpdated = 0;
     let mirrorsComplete = true;
-    if (Object.keys(userPatch).length > 0) {
-      try {
+    try {
+      const [teamNow, shiftNow] = await Promise.all([teamRef.get(), shiftRef.get()]);
+      const t = teamNow.exists ? teamNow.data() || {} : {};
+      const sh = shiftNow.exists ? shiftNow.data() || {} : {};
+      const memberPatch: any = {};
+      if (t.teamName) memberPatch.teamName = String(t.teamName);
+      if (t.department) memberPatch.department = String(t.department);
+      if (t.hospitalName) { memberPatch.hospitalName = String(t.hospitalName); memberPatch.hospital = String(t.hospitalName); }
+      const userPatch: any = { ...memberPatch };
+      const capNow = Number(sh.erPhysicalBedCapacity);
+      if (Number.isInteger(capNow) && capNow > 0) userPatch.erPhysicalBedCapacity = capNow;
+
+      if (Object.keys(userPatch).length > 0) {
         const now = nowIso();
         const [byHospital, byTeam] = await Promise.all([
           db.collection("team_members").where("hospitalId", "==", teamId).get(),
@@ -3195,8 +3212,11 @@ router.post("/update-team", async (req: AuthRequest, res) => {
         let ops = 0;
         const flush = async () => { if (ops > 0) { await batch.commit(); batch = db.batch(); ops = 0; } };
         for (const d of docs) {
+          const m = d.data() || {};
+          // Only records that still belong to THIS team (a member may have moved since the query).
+          if (memberTeamId(m) !== teamId) continue;
           if (Object.keys(memberPatch).length > 0) { batch.set(d.ref, { ...memberPatch, updatedAt: now }, { merge: true }); ops++; }
-          if (isActiveStatus(d.data()?.status)) {
+          if (isActiveStatus(m.status)) {
             batch.set(db.collection("users").doc(d.id), { ...userPatch, updatedAt: now }, { merge: true });
             ops++;
             membersUpdated++;
@@ -3204,10 +3224,14 @@ router.post("/update-team", async (req: AuthRequest, res) => {
           if (ops >= 400) await flush();
         }
         await flush();
-      } catch (mirrorErr: any) {
-        mirrorsComplete = false;
-        console.error("Team settings saved; member copies not fully refreshed:", mirrorErr?.message || mirrorErr);
       }
+    } catch (mirrorErr: any) {
+      mirrorsComplete = false;
+      console.error("Team settings saved; member copies not fully refreshed:", mirrorErr?.message || mirrorErr);
+    }
+
+    if (result.unchanged) {
+      return res.json({ success: true, message: mirrorsComplete ? "Nothing changed." : "Nothing changed. Some members may still see old details — try again.", team: {}, membersUpdated, mirrorsComplete });
     }
 
     return res.json({
@@ -3254,7 +3278,7 @@ router.post("/bed-capacity", async (req: AuthRequest, res) => {
       const team = teamSnap.exists ? teamSnap.data() || {} : {};
       const previous = Number.isInteger(Number(shiftDoc.erPhysicalBedCapacity)) ? Number(shiftDoc.erPhysicalBedCapacity) : null;
       if (previous === capacity) return { teamId, capacity, previous, unchanged: true };
-      const problem = checkBedCapacity(capacity, await readActiveTeamCasesInTx(tx, teamId));
+      const problem = checkBedCapacity(capacity, await readActiveTeamCasesInTx(tx, teamId, String(team.hospitalName || shiftDoc.hospital || "")));
       if (problem) throw Object.assign(new Error(problem), { http: 409, code: "BEDS_IN_USE" });
 
       const now = nowIso();

@@ -1018,25 +1018,15 @@ match /teams/{teamId} {
     ])
 
     // P0-5 (15 Dec 2026): teamName is written only by the server (create-team / update-team).
-    // The app may carry it through a merge but never add or change it.
-    && (
-      !('teamName' in incoming())
-      || (
-        resource != null
-        && resource.data.get('teamName', null) == incoming().teamName
-      )
-    )
+    // TEAM-A20 (15 Dec 2026): the app may carry it through a merge but never add, change OR DELETE it —
+    // the value after the write must equal the stored value (both absent on a new document).
+    && incoming().get('teamName', null) == (resource == null ? null : resource.data.get('teamName', null))
 
     // TEAM-A10 (15 Dec 2026, Batch 3): the ER bed capacity is changed ONLY by the server
     // (/api/team/bed-capacity and Team Settings), which checks permission and occupied beds.
     // The app may carry the stored value through a merge but never add or change it.
-    && (
-      !('erPhysicalBedCapacity' in incoming())
-      || (
-        resource != null
-        && resource.data.get('erPhysicalBedCapacity', null) == incoming().erPhysicalBedCapacity
-      )
-    )
+    // TEAM-A20: …and never delete it (the value after the write must equal the stored value).
+    && incoming().get('erPhysicalBedCapacity', null) == (resource == null ? null : resource.data.get('erPhysicalBedCapacity', null))
 
     // Basic field integrity.
     && incoming().hospital is string

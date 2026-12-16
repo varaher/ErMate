@@ -129,12 +129,17 @@ export function computeDutyBoard(input: {
   });
 
   const counts = { scheduledNow: 0, checkedIn: 0, awaiting: 0, checkedOut: 0, unscheduledCheckedIn: 0, upcoming: 0, off: 0, unlinkedCheckIn: 0 };
+  // TEAM-A23 (15 Dec 2026): "scheduled now" comes from the SENT ROTA only (the row's own status), never
+  // from an admin's attendance override — marking a scheduled doctor off changes who is present, not how
+  // many were scheduled.
+  const scheduledStatuses: BoardStatus[] = ["checked_in", "awaiting", "checked_out"];
   for (const r of rows) {
     const e = r.effective;
     if (r.unlinkedCheckIn && !r.override) counts.unlinkedCheckIn++;
-    if (e === "checked_in") { counts.checkedIn++; counts.scheduledNow++; }
-    else if (e === "awaiting") { counts.awaiting++; counts.scheduledNow++; }
-    else if (e === "checked_out") { counts.checkedOut++; counts.scheduledNow++; }
+    if (scheduledStatuses.includes(r.status)) counts.scheduledNow++;
+    if (e === "checked_in") { counts.checkedIn++; }
+    else if (e === "awaiting") { counts.awaiting++; }
+    else if (e === "checked_out") { counts.checkedOut++; }
     else if (e === "unscheduled_checked_in") counts.unscheduledCheckedIn++;
     else if (e === "upcoming") counts.upcoming++;
     else counts.off++;
@@ -143,7 +148,8 @@ export function computeDutyBoard(input: {
 
   const gmap = new Map<string, { shiftType: string; startIso: string; endIso: string; uids: string[] }>();
   for (const r of rows) {
-    if (!r.duty || !["checked_in", "awaiting", "checked_out"].includes(r.effective)) continue;
+    // Grouped by the rota (status), so a scheduled doctor marked off still appears under their shift, labelled.
+    if (!r.duty || !scheduledStatuses.includes(r.status)) continue;
     const k = `${r.duty.shiftType}|${r.duty.startIso}|${r.duty.endIso}`;
     if (!gmap.has(k)) gmap.set(k, { ...r.duty, uids: [] });
     gmap.get(k)!.uids.push(r.uid);

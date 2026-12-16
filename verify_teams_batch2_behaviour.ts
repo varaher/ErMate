@@ -275,7 +275,11 @@ async function main() {
     },
   });
   const st = (u: string) => board.rows.find((x: any) => x.uid === u)?.status;
-  ok(st("old") === "unscheduled_checked_in" && st("new") === "unscheduled_checked_in", "20. an existing session without a team id keeps counting (no interruption)", `${st("old")}/${st("new")}`);
+  // Batch 3 (15 Dec 2026, A11 step 2): a session without a team id is no longer counted, but it is NOT ended
+  // or hidden — the board flags it "not linked" so the doctor can check in again or an admin can mark present.
+  const oldRow = board.rows.find((x: any) => x.uid === "old") as any;
+  ok(st("new") === "unscheduled_checked_in" && oldRow && oldRow.unlinkedCheckIn === true && st("old") !== "checked_in",
+    "20. an existing session without a team id is kept and flagged (not ended, not counted)", `${st("old")}/${st("new")}`);
   ok(st("away") !== "unscheduled_checked_in" && st("away") !== "checked_in", "20. a session for another team is still excluded");
 
   console.log(`\n${passed} passed, ${failed} failed  (executed behavioural tests)`);
