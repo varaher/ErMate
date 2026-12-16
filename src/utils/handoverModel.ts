@@ -27,10 +27,17 @@ const uniq = (arr: string[]): string[] => {
 };
 
 /** Words that mean "no result yet" when they are written in a result field. */
-const PLACEHOLDER_RESULT = /^(?:pending|ordered|awaited|awaiting(?:\s+(?:results?|report))?|sent|sample\s*(?:collected|sent|drawn|rejected)|scheduled|due|repeat\b.*|to\s*be\b.*|to\s*do|advised|requisition.*|result\s+unavailable|results?\s+not\s+(?:available|ready|back|yet)|unavailable|no\s+report(?:\s+yet)?|report\s+(?:not\s+(?:available|ready|yet)|unavailable|pending|awaited)|not\s*(?:done|performed|available|documented|obtained|recorded|yet).*|cancelled|canceled|declined|refused|n\/?a|nil|-+|—+)$/i;
+const PLACEHOLDER_RESULT = /^(?:(?:pending|ordered|awaited|awaiting(?:\s+(?:results?|report))?|sent|planned|scheduled|requested|booked|sample\s*(?:collected|sent|drawn|rejected)|due|advised)(?:\s*(?:at|@|for|on|by)?\s*(?:(?:[01]?\d|2[0-3])[:.][0-5]\d\s*(?:[ap]\.?m\.?|hrs?|hours)?|(?:1[0-2]|0?[1-9])\s*[ap]\.?m\.?|(?:[01]?\d|2[0-3])\s*(?:hrs?|hours)))?|repeat\b.*|to\s*be\b.*|to\s*do|requisition.*|result\s+unavailable|results?\s+not\s+(?:available|ready|back|yet)|unavailable|no\s+report(?:\s+yet)?|report\s+(?:not\s+(?:available|ready|yet)|unavailable|pending|awaited)|not\s*(?:done|performed|available|documented|obtained|recorded|yet).*|cancelled|canceled|declined|refused|n\/?a|nil|-+|—+)$/i;
+// B.5: "<test> sent/ordered/planned/scheduled/booked at <time>" with no documented result value is NOT a result.
+const SENT_OR_ORDERED_AT_TIME_PLACEHOLDER = /^(?:[a-z][a-z0-9\s\-/()]{0,60}?\s+)?(?:sent|ordered|planned|scheduled|requested|booked|awaited|pending|due|advised|sample\s*(?:collected|sent|drawn))\s*(?:at|@|for|on|by)\s*(?:(?:[01]?\d|2[0-3])[:.][0-5]\d\s*(?:[ap]\.?m\.?|hrs?|hours)?|(?:1[0-2]|0?[1-9])\s*[ap]\.?m\.?|(?:[01]?\d|2[0-3])\s*(?:hrs?|hours))[.\s]*$/i;
 export const isPlaceholderResult = (r: unknown): boolean => {
   const t = clean(r);
-  return !t || PLACEHOLDER_RESULT.test(t);
+  if (!t) return true;
+  if (PLACEHOLDER_RESULT.test(t)) return true;
+  if (SENT_OR_ORDERED_AT_TIME_PLACEHOLDER.test(t) && !/\d+(?:\.\d+)?\s*(?:mg|mmol|ng|pg|u\/l|iu|g\/dl|%|meq|k\/ul)/i.test(t)) {
+    return true;
+  }
+  return false;
 };
 
 // ── 1. Investigations ──────────────────────────────────────────────────────
@@ -833,11 +840,9 @@ export function classifyMedications(
       status = "contradictory";
       evidence = `contradictory: status ${st} conflicts with clock time "${tg}"`;
     } else if (hasOrderedStatus && isClock) {
-      // A4: status: "ordered" + timeGiven: "14:00" MUST NOT become given
-      status = hasFutureInstr ? "ordered" : "contradictory";
-      evidence = hasFutureInstr
-        ? `ordered/scheduled for ${tg} — administration not confirmed`
-        : `status "ordered" conflicts with timeGiven "${tg}" — verify if administered`;
+      // B.6: status: "ordered" + scheduled time = "ordered" (NOT "contradictory", NEVER "given")
+      status = "ordered";
+      evidence = `ordered/scheduled for ${tg} — administration not confirmed`;
     } else if (hasFutureInstr && isClock && !hasPosStatus) {
       // A4: instruction "to be given at 14:00" + timeGiven "14:00" is NOT unconditionally given
       status = "ordered";
@@ -1287,12 +1292,12 @@ export function extractLatestVitalsFromCase(opts: {
         }
       });
       if (missingParts.length) {
-        const key = ev.timeStr || "earlier";
+        const key = ev.timeStr || "time not documented";
         byTime.set(key, [...(byTime.get(key) || []), ...missingParts]);
       }
     }
     byTime.forEach((parts, key) => {
-      earlierGroups.push(key === "earlier" ? `[earlier] ${parts.join(" · ")}` : `[${key}] ${parts.join(" · ")}`);
+      earlierGroups.push(`[${key}] ${parts.join(" · ")}`);
     });
   }
 
@@ -1301,13 +1306,21 @@ export function extractLatestVitalsFromCase(opts: {
   if (ordered.length > 1) {
     for (const ev of ordered) {
       const evLine = formatVitalEventLine(ev);
-      if (evLine) trendLines.push(ev.timeStr ? `[${ev.timeStr}] ${evLine}` : evLine);
+      if (evLine) trendLines.push(ev.timeStr ? `[${ev.timeStr}] ${evLine}` : `[time not documented] ${evLine}`);
     }
   }
 
-  const latestText = latestLine ? (latestTime ? `@ ${latestTime} · ${latestLine}` : latestLine) : "Not documented";
+  const latestText = latestLine
+    ? (latestTime
+        ? `@ ${latestTime} · ${latestLine}`
+        : (latestEvent?.source === "vitalsHistory" ? `[time not documented] · ${latestLine}` : latestLine))
+    : "Not documented";
   const arrivalText = arrivalEvent
-    ? (arrivalEvent.timeStr ? `@ ${arrivalEvent.timeStr} · ${formatVitalEventLine(arrivalEvent)}` : formatVitalEventLine(arrivalEvent))
+    ? (arrivalEvent.timeStr
+        ? `@ ${arrivalEvent.timeStr} · ${formatVitalEventLine(arrivalEvent)}`
+        : (arrivalEvent.source === "vitalsHistory"
+            ? `[time not documented] · ${formatVitalEventLine(arrivalEvent)}`
+            : formatVitalEventLine(arrivalEvent)))
     : "";
   const latestRR = [...ordered].reverse().map((e) => clean(e.rr)).find(Boolean) || "";
 

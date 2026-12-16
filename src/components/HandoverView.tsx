@@ -22,6 +22,10 @@ import {
   mergeRemoteSnapshot,
   canApplyAiSuggestionToSnapshot,
   hydrateSnapshotFromFirestoreDoc,
+  readScopedHandoverCache,
+  writeScopedHandoverCache,
+  clearScopedHandoverCache,
+  clearExportedQuickPastePatients,
 } from "../utils/handoverSnapshot";
 import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
@@ -44,6 +48,7 @@ import { isCaseHandoverEligible, handoverLeftOutReason, isRecentForHandoverRevie
 import { BoundChatModal } from "./BoundChatModal";
 import { ChatContext } from "../hooks/useBoundChat";
 import { db, auth } from "../firebase";
+import { onAuthStateChanged } from "firebase/auth";
 import { authenticatedFetch } from "../services/authenticatedFetch";
 import { doc, setDoc, getDoc, updateDoc, onSnapshot, arrayRemove, deleteField } from "firebase/firestore";
 import { captureFeedbackCorrection } from "../services/learningClient";
@@ -507,17 +512,14 @@ function HandoverViewInner({
     });
   }, [handoverCases]);
 
-  // Quick Paste lists state (synced with Firestore if provided via props, else local state)
+  // B.3: Authoritative user + workspace scope for fail-closed localStorage isolation (empty when signed out — never "local")
+  const ownerUid = (auth.currentUser?.uid || profile?.email || "").trim();
+  const workspaceScope = String((profile as any)?.hospitalId || profile?.hospital || "individual").trim() || "individual";
+
+  // Quick Paste lists state (synced with Firestore if provided via props, else fail-closed user+workspace scoped local state)
   const [localQuickPasteList, setLocalQuickPasteList] = useState<QuickPastePatient[]>(() => {
-    const saved = localStorage.getItem("ermate_quick_paste_list");
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch (e) {
-        console.error("Error parsing saved quick paste list:", e);
-      }
-    }
-    return [];
+    const cached = readScopedHandoverCache<QuickPastePatient[]>(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope);
+    return Array.isArray(cached) ? cached : [];
   });
 
   const quickPasteList = propQuickPasteList !== undefined ? propQuickPasteList : localQuickPasteList;
@@ -571,13 +573,15 @@ function HandoverViewInner({
     }
   };
 
-  // Sync quickPasteList to localStorage so it is robustly saved over refreshes/reboots
+  // Sync quickPasteList strictly to user+workspace scoped localStorage (never unscoped — B.3)
   useEffect(() => {
-    localStorage.setItem("ermate_quick_paste_list", JSON.stringify(quickPasteList));
-  }, [quickPasteList]);
+    if (!ownerUid || !workspaceScope) return;
+    writeScopedHandoverCache(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope, quickPasteList);
+  }, [quickPasteList, ownerUid, workspaceScope]);
 
   // Post-Print Handover Completion State
   const [showPostPrintCleanPrompt, setShowPostPrintCleanPrompt] = useState(false);
+  const [confirmClearQuickPaste, setConfirmClearQuickPaste] = useState(false);
   // Print as Book: ErMate imposes the booklet itself (A5 pages two-up on A4 landscape, numbered).
   const [showBookletDialog, setShowBookletDialog] = useState(false);
   const [bookletRotateBack, setBookletRotateBack] = useState<boolean>(() => readRotateBack());
@@ -1021,14 +1025,47 @@ function HandoverViewInner({
   });
 
   // Authoritative per-source versioned snapshots (strict Registry vs Quick Paste isolation)
-  const ownerUid = auth.currentUser?.uid || profile?.email || "local";
-  const workspaceScope = (profile as any)?.hospitalId || profile?.hospital || "individual";
   const [snapshotsBySource, setSnapshotsBySource] = useState<Record<HandoverSourceType, HandoverSnapshotState>>(() => ({
     registry: createEmptyHandoverSnapshot({ sourceType: "registry", ownerUid, workspaceScope }),
     quickpaste: createEmptyHandoverSnapshot({ sourceType: "quickpaste", ownerUid, workspaceScope }),
   }));
   const snapshotsRef = useRef(snapshotsBySource);
   snapshotsRef.current = snapshotsBySource;
+
+  // Clear all handover localStorage caches on logout or account/workspace switch (B.3 — fail closed)
+  const prevScopeKeyRef = useRef<string>(`${ownerUid}::${workspaceScope}`);
+  useEffect(() => {
+    const nextScopeKey = `${ownerUid}::${workspaceScope}`;
+    if (prevScopeKeyRef.current !== nextScopeKey) {
+      const [prevUid, prevWs] = prevScopeKeyRef.current.split("::");
+      if (!ownerUid) {
+        clearScopedHandoverCache(localStorage);
+      } else if (prevUid && prevUid !== ownerUid) {
+        clearScopedHandoverCache(localStorage, prevUid, prevWs);
+      }
+      prevScopeKeyRef.current = nextScopeKey;
+      const freshEmpty: Record<HandoverSourceType, HandoverSnapshotState> = {
+        registry: createEmptyHandoverSnapshot({ sourceType: "registry", ownerUid, workspaceScope }),
+        quickpaste: createEmptyHandoverSnapshot({ sourceType: "quickpaste", ownerUid, workspaceScope }),
+      };
+      setSnapshotsBySource(freshEmpty);
+      snapshotsRef.current = freshEmpty;
+      setEditableRows([]);
+      if (propQuickPasteList === undefined) {
+        const scopedQp = readScopedHandoverCache<QuickPastePatient[]>(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope);
+        setLocalQuickPasteList(Array.isArray(scopedQp) ? scopedQp : []);
+      }
+    }
+  }, [ownerUid, workspaceScope, propQuickPasteList]);
+
+  useEffect(() => {
+    const unsubAuth = onAuthStateChanged(auth, (user) => {
+      if (!user) {
+        clearScopedHandoverCache(localStorage);
+      }
+    });
+    return () => unsubAuth();
+  }, []);
 
   // Monotonic sequence & snapshot provenance guards for async AI refinement (prevents stale closures & late responses)
   const refineReqSeqRef = useRef(0);
@@ -1052,18 +1089,13 @@ function HandoverViewInner({
       });
   };
 
-  // Persist a source's versioned snapshot to localStorage + Firestore (allows intentionally empty reviewed sheets!)
+  // Persist a source's versioned snapshot to user+workspace scoped localStorage + Firestore (allows intentionally empty reviewed sheets!)
   const persistSourceSnapshot = useCallback((nextSnap: HandoverSnapshotState, metaOverride?: typeof handoverMeta) => {
     const metaToSave = metaOverride || nextSnap.shiftMeta || handoverMeta;
     setAutoSaveStatus("saving");
-    const storageKey = `ermate_handover_snapshot_v3_${nextSnap.sourceType}`;
-    try {
-      localStorage.setItem(storageKey, JSON.stringify({ ...nextSnap, shiftMeta: metaToSave }));
-      localStorage.setItem("ermate_refined_handover_rows_v2", JSON.stringify(nextSnap.rows));
-      localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(metaToSave));
-    } catch (err) {
-      console.warn("Failed to write handover snapshot to localStorage:", err);
-    }
+    writeScopedHandoverCache(localStorage, `ermate_handover_snapshot_v3_${nextSnap.sourceType}`, ownerUid, workspaceScope, { ...nextSnap, shiftMeta: metaToSave });
+    writeScopedHandoverCache(localStorage, "ermate_refined_handover_rows_v2", ownerUid, workspaceScope, nextSnap.rows);
+    writeScopedHandoverCache(localStorage, "ermate_refined_handover_meta_v2", ownerUid, workspaceScope, metaToSave);
 
     const activeDocRef = getHandoverSheetRef();
     const rowsMap = {} as Record<string, any>;
@@ -1248,45 +1280,42 @@ function HandoverViewInner({
             });
 
             if (data.meta) {
-              if (data.meta.isHistoricalDate && data.meta.date) {
-                setHandoverMeta(prev => ({ ...prev, ...data.meta }));
-              } else {
-                // Current shift date defaults to today; explicit historical shift dates are preserved above.
-                setHandoverMeta(prev => ({ ...prev, ...data.meta, date: new Date().toLocaleDateString('en-GB') }));
-              }
-              localStorage.setItem("ermate_refined_handover_meta_v2", JSON.stringify(data.meta));
+              // B.4: A restored sheet ALWAYS keeps its saved date — never reset to today.
+              const restoredDate = typeof data.meta.date === "string" && data.meta.date.trim()
+                ? data.meta.date.trim()
+                : todayStr;
+              const restoredMeta = { ...data.meta, date: restoredDate };
+              setHandoverMeta(prev => ({ ...prev, ...restoredMeta }));
+              writeScopedHandoverCache(localStorage, "ermate_refined_handover_meta_v2", ownerUid, workspaceScope, restoredMeta);
             }
           }
         }
       },
       (error) => {
-        console.warn("[HandoverView] onSnapshot failed, falling back to localStorage cache:", error);
-        try {
-          const savedMetaStr = localStorage.getItem("ermate_refined_handover_meta_v2");
-          for (const src of ["registry", "quickpaste"] as const) {
-            const rawSnap = localStorage.getItem(`ermate_handover_snapshot_v3_${src}`);
-            if (rawSnap) {
-              const parsedSnap = JSON.parse(rawSnap);
-              if (parsedSnap && typeof parsedSnap === "object") {
-                setSnapshotsBySource((prev) => {
-                  const merged = mergeRemoteSnapshot(prev[src], parsedSnap);
-                  return merged.winner === "remote" ? { ...prev, [src]: merged.snapshot } : prev;
-                });
+        console.warn("[HandoverView] onSnapshot failed, falling back to scoped localStorage cache:", error);
+        // B.3: Fail closed — read ONLY user+workspace scoped cache; never adopt another account's or unscoped keys.
+        if (!ownerUid || !workspaceScope) return;
+        const savedMeta = readScopedHandoverCache<typeof handoverMeta>(localStorage, "ermate_refined_handover_meta_v2", ownerUid, workspaceScope);
+        for (const src of ["registry", "quickpaste"] as const) {
+          const parsedSnap = readScopedHandoverCache<HandoverSnapshotState>(localStorage, `ermate_handover_snapshot_v3_${src}`, ownerUid, workspaceScope);
+          if (parsedSnap && typeof parsedSnap === "object") {
+            setSnapshotsBySource((prev) => {
+              const merged = mergeRemoteSnapshot(prev[src], parsedSnap);
+              if (merged.winner === "remote") {
+                const next = { ...prev, [src]: merged.snapshot };
+                snapshotsRef.current = next;
+                return next;
               }
-            }
+              return prev;
+            });
           }
-          if (savedMetaStr) {
-            const parsedMeta = JSON.parse(savedMetaStr);
-            if (parsedMeta && typeof parsedMeta === "object") {
-              if (parsedMeta.isHistoricalDate && parsedMeta.date) {
-                setHandoverMeta(prev => ({ ...prev, ...parsedMeta }));
-              } else {
-                setHandoverMeta(prev => ({ ...prev, ...parsedMeta, date: new Date().toLocaleDateString('en-GB') }));
-              }
-            }
-          }
-        } catch (e) {
-          console.warn("[HandoverView] localStorage fallback parse error:", e);
+        }
+        if (savedMeta && typeof savedMeta === "object") {
+          // B.4: Restored cached sheet preserves its saved date — never reset to today.
+          const restoredDate = typeof savedMeta.date === "string" && savedMeta.date.trim()
+            ? savedMeta.date.trim()
+            : new Date().toLocaleDateString('en-GB');
+          setHandoverMeta(prev => ({ ...prev, ...savedMeta, date: restoredDate }));
         }
       }
     );
@@ -1300,11 +1329,25 @@ function HandoverViewInner({
     }
   }, [profile?.hospital]);
 
-  // Quick-Paste Local Scratchpad Clear Handler
+  // Quick-Paste Local Scratchpad Clear Handlers (full clear vs B.2 exported-only clear)
   const handleClearQuickPaste = () => {
     setQuickPasteList([]);
-    localStorage.removeItem("ermate_quick_paste_list");
+    writeScopedHandoverCache(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope, []);
     setActionSuccessMsg("Local Quick-Paste patient logs cleared successfully!");
+    setTimeout(() => setActionSuccessMsg(null), 4000);
+  };
+
+  const handleClearExportedQuickPaste = (exportedIds: string[]) => {
+    if (!exportedIds.length) return;
+    const remaining = clearExportedQuickPastePatients(quickPasteList, exportedIds);
+    setQuickPasteList(remaining);
+    writeScopedHandoverCache(localStorage, "ermate_quick_paste_list", ownerUid, workspaceScope, remaining);
+    setSelectedQuickPasteIds((prev) => prev.filter((id) => !exportedIds.includes(id)));
+    setActionSuccessMsg(
+      remaining.length > 0
+        ? `Cleared ${quickPasteList.length - remaining.length} exported Quick-Paste patient(s). ${remaining.length} other patient(s) kept.`
+        : "Exported Quick-Paste patients cleared successfully."
+    );
     setTimeout(() => setActionSuccessMsg(null), 4000);
   };
 
@@ -2288,6 +2331,8 @@ function extractLatestVitalsWithTime(
   const handleDownloadHandoverPdf = async (type: "registry" | "quickpaste") => {
     try {
       const resolvedRows = sortRowsByBedNumber(getResolvedHandoverRows(type));
+      if (resolvedRows.length === 0) return;
+      const exportedIds = resolvedRows.map((r) => r.id);
       const patientList = resolvedRows.map((r) => ({
         id: r.id,
         bed: r.bed || "Bed not set",
@@ -2349,17 +2394,16 @@ function extractLatestVitalsWithTime(
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
+
+      // B.1 & B.2: Clean-up prompt opens ONLY after a successful PDF export (never on failure / finally)
+      // and tracks ONLY the actually exported patient IDs.
+      setPostPrintDataType(type);
+      setIdsToCleanup(exportedIds);
+      setConfirmClearQuickPaste(false);
+      setShowPostPrintCleanPrompt(true);
     } catch (err) {
       console.error("[Handover PDF Download Error]", err);
       triggerPrintWithTip();
-    } finally {
-      setPostPrintDataType(type);
-      if (type === "registry") {
-        setIdsToCleanup(selectedRegistryIds);
-      } else {
-        setIdsToCleanup(selectedQuickPasteIds);
-      }
-      setShowPostPrintCleanPrompt(true);
     }
   };
 
@@ -2441,6 +2485,121 @@ function extractLatestVitalsWithTime(
 
   const activeCases = handoverCases;
 
+  const renderPostPrintCleanPromptModal = () => {
+    if (!showPostPrintCleanPrompt) return null;
+    const exportedQuickPastePatients = quickPasteList.filter(p => idsToCleanup.includes(p.id));
+    return (
+      <div className="fixed inset-0 bg-slate-950/80 z-55 flex items-center justify-center p-4 no-print" data-testid="post-print-cleanup-modal">
+        <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 relative">
+          <button
+            type="button"
+            onClick={() => {
+              setConfirmClearQuickPaste(false);
+              setShowPostPrintCleanPrompt(false);
+            }}
+            className="absolute right-4 top-4 p-1 hover:bg-slate-100 dark:hover:bg-slate-850 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
+          >
+            <X className="w-5 h-5" />
+          </button>
+
+          <div className="flex items-center gap-2.5 text-emerald-600 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800 pb-3">
+            <CheckCircle className="w-6 h-6 shrink-0" />
+            <h3 className="text-base font-black font-display tracking-tight text-slate-900 dark:text-white">Handover Prepared Successfully</h3>
+          </div>
+
+          <div className="space-y-3">
+            <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-medium">
+              Handover document prepared successfully. Active patients remain on the ER board until their actual clinical disposition.
+            </p>
+
+            <div className="bg-slate-50 dark:bg-slate-900/40 border rounded-xl p-3.5 space-y-2">
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">
+                Handed-Over Patients ({idsToCleanup.length})
+              </span>
+              <div className="max-h-[140px] overflow-y-auto space-y-1.5 pr-2">
+                {postPrintDataType === "registry" ? (
+                  cases.filter(c => idsToCleanup.includes(c.id)).map((c, i) => (
+                    <div key={`${c.id}-${i}`} className="text-[11px] font-mono flex justify-between text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-950 p-1.5 rounded border border-slate-100 dark:border-slate-800">
+                      <span className="font-bold">{i + 1}. {c.patient.name}</span>
+                      <span>{c.patient.age}y / {c.patient.gender} • {c.patient.triageCategory}</span>
+                    </div>
+                  ))
+                ) : (
+                  exportedQuickPastePatients.map((p, i) => (
+                    <div key={`${p.id}-${i}`} className="text-[11px] font-mono flex justify-between text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-950 p-1.5 rounded border border-slate-100 dark:border-slate-800">
+                      <span className="font-bold">{i + 1}. {p.name}</span>
+                      <span>{p.triage}</span>
+                    </div>
+                  ))
+                )}
+                {idsToCleanup.length === 0 && (
+                  <div className="text-[11px] text-slate-400 text-center py-2">No patients selected.</div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2 pt-2">
+            {postPrintDataType === "quickpaste" && exportedQuickPastePatients.length > 0 && (
+              !confirmClearQuickPaste ? (
+                <button
+                  type="button"
+                  data-testid="clear-exported-quickpaste-btn"
+                  onClick={() => setConfirmClearQuickPaste(true)}
+                  className="w-full py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-850 text-slate-600 dark:text-slate-400 text-xs font-bold rounded-xl transition-all flex items-center justify-center cursor-pointer"
+                >
+                  Clear Quick-Paste Scratchpad
+                </button>
+              ) : (
+                <div className="rounded-xl border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 p-3 space-y-2" data-testid="confirm-clear-quickpaste-box">
+                  <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                    Remove only these {exportedQuickPastePatients.length} exported patient(s) from the Quick-Paste scratchpad? Other Quick-Paste patients will stay.
+                  </p>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      data-testid="confirm-clear-quickpaste-btn"
+                      onClick={() => {
+                        handleClearExportedQuickPaste(idsToCleanup);
+                        setConfirmClearQuickPaste(false);
+                        setShowPostPrintCleanPrompt(false);
+                      }}
+                      className="flex-1 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      Confirm Clear Exported
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmClearQuickPaste(false)}
+                      className="flex-1 py-1.5 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold rounded-lg cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmClearQuickPaste(false);
+                setShowPostPrintCleanPrompt(false);
+                // Deselect the checkboxes after export without altering patient statuses
+                setSelectedRegistryIds([]);
+                setActionSuccessMsg("Handover prepared successfully. Active patients remain on the ER board until their actual disposition.");
+                setTimeout(() => setActionSuccessMsg(null), 5000);
+              }}
+              className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   if (isViewingSheet) {
     const activeReconciled = activeSheetSource === "registry" ? reconciledSnapshots.registry : reconciledSnapshots.quickpaste;
     const activeFreshById = new Map(
@@ -2471,12 +2630,10 @@ function extractLatestVitalsWithTime(
     };
 
     const afterPrintCleanupPrompt = () => {
-      setPostPrintDataType(activeSubTab === "registry" ? "registry" : "quickpaste");
-      if (activeSubTab === "registry") {
-        setIdsToCleanup(editableRows.map(r => r.id));
-      } else {
-        setIdsToCleanup(quickPasteList.map(p => p.id));
-      }
+      if (activeExportRows.length === 0) return;
+      setPostPrintDataType(activeSheetSource);
+      setIdsToCleanup(activeExportRows.map((r) => r.id));
+      setConfirmClearQuickPaste(false);
       setShowPostPrintCleanPrompt(true);
     };
 
@@ -3275,6 +3432,7 @@ function extractLatestVitalsWithTime(
             <p>Ensure layout margins are set to "Default" or "None" and background graphics are "Enabled" in the print pop-up for perfect formatting.</p>
           </div>
         </div>
+        {renderPostPrintCleanPromptModal()}
       </div>
     );
   }
@@ -3302,6 +3460,8 @@ function extractLatestVitalsWithTime(
                 </button>
                 <button
                   onClick={() => {
+                    const exportedRows = getResolvedHandoverRows(printType);
+                    if (exportedRows.length === 0) return;
                     const text = printType === "registry" ? getRegistryPrintText() : getQuickPastePrintText();
                     const blob = new Blob([text], { type: "text/plain;charset=utf-8;" });
                     const url = URL.createObjectURL(blob);
@@ -3311,13 +3471,11 @@ function extractLatestVitalsWithTime(
                     document.body.appendChild(link);
                     link.click();
                     document.body.removeChild(link);
+                    URL.revokeObjectURL(url);
 
                     setPostPrintDataType(printType);
-                    if (printType === "registry") {
-                      setIdsToCleanup(selectedRegistryIds);
-                    } else {
-                      setIdsToCleanup(quickPasteList.map(p => p.id));
-                    }
+                    setIdsToCleanup(exportedRows.map((r) => r.id));
+                    setConfirmClearQuickPaste(false);
                     setShowPostPrintCleanPrompt(true);
                   }}
                   className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-850 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-bold transition-all flex items-center gap-1"
@@ -4728,86 +4886,7 @@ function extractLatestVitalsWithTime(
       )}
 
       {/* HANDOVER COMPLETION CONFIRMATION MODAL */}
-      {showPostPrintCleanPrompt && (
-        <div className="fixed inset-0 bg-slate-950/80 z-55 flex items-center justify-center p-4 no-print">
-          <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl max-w-lg w-full p-6 shadow-2xl space-y-4 relative">
-            <button 
-              onClick={() => {
-                setShowPostPrintCleanPrompt(false);
-              }}
-              className="absolute right-4 top-4 p-1 hover:bg-slate-100 dark:hover:bg-slate-850 rounded text-slate-400 hover:text-slate-600 cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-
-            <div className="flex items-center gap-2.5 text-emerald-600 dark:text-emerald-400 border-b border-slate-200 dark:border-slate-800 pb-3">
-              <CheckCircle className="w-6 h-6 shrink-0" />
-              <h3 className="text-base font-black font-display tracking-tight text-slate-900 dark:text-white">Handover Prepared Successfully</h3>
-            </div>
-
-            <div className="space-y-3">
-              <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed font-medium">
-                Handover document prepared successfully. Active patients remain on the ER board until their actual clinical disposition.
-              </p>
-              
-              <div className="bg-slate-50 dark:bg-slate-900/40 border rounded-xl p-3.5 space-y-2">
-                <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block font-mono">
-                  Handed-Over Patients ({idsToCleanup.length})
-                </span>
-                <div className="max-h-[140px] overflow-y-auto space-y-1.5 pr-2">
-                  {postPrintDataType === "registry" ? (
-                    cases.filter(c => idsToCleanup.includes(c.id)).map((c, i) => (
-                      <div key={`${c.id}-${i}`} className="text-[11px] font-mono flex justify-between text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-950 p-1.5 rounded border border-slate-100 dark:border-slate-800">
-                        <span className="font-bold">{i + 1}. {c.patient.name}</span>
-                        <span>{c.patient.age}y / {c.patient.gender} • {c.patient.triageCategory}</span>
-                      </div>
-                    ))
-                  ) : (
-                    quickPasteList.map((p, i) => (
-                      <div key={`${p.id}-${i}`} className="text-[11px] font-mono flex justify-between text-slate-600 dark:text-slate-400 bg-white dark:bg-slate-950 p-1.5 rounded border border-slate-100 dark:border-slate-800">
-                        <span className="font-bold">{i + 1}. {p.name}</span>
-                        <span>{p.triage}</span>
-                      </div>
-                    ))
-                  )}
-                  {idsToCleanup.length === 0 && (
-                    <div className="text-[11px] text-slate-400 text-center py-2">No patients selected.</div>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-2 pt-2">
-              {postPrintDataType === "quickpaste" && quickPasteList.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleClearQuickPaste();
-                    setShowPostPrintCleanPrompt(false);
-                  }}
-                  className="w-full py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-850 text-slate-600 dark:text-slate-400 text-xs font-bold rounded-xl transition-all flex items-center justify-center cursor-pointer"
-                >
-                  Clear Quick-Paste Scratchpad
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPostPrintCleanPrompt(false);
-                  // Deselect the checkboxes after export without altering patient statuses
-                  setSelectedRegistryIds([]);
-                  setActionSuccessMsg("Handover prepared successfully. Active patients remain on the ER board until their actual disposition.");
-                  setTimeout(() => setActionSuccessMsg(null), 5000);
-                }}
-                className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5 cursor-pointer"
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderPostPrintCleanPromptModal()}
 
       {/* EDIT PATIENT DETAIL MODAL */}
       {isEditModalOpen && editingPatient && (

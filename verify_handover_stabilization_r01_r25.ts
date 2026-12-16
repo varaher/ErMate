@@ -18,6 +18,7 @@ import {
   formatHandoverPlainText,
   formatMedicationBucketsForHandover,
   formatSampleHistoryForHandover,
+  isPlaceholderResult,
   isSupportedByEvidence,
   readCasePlan,
   readInitialAssessment,
@@ -32,7 +33,10 @@ import {
 import {
   acceptSourceUpdateForRow,
   addManualRowToSnapshot,
+  buildScopedHandoverStorageKey,
   canApplyAiSuggestionToSnapshot,
+  clearExportedQuickPastePatients,
+  clearScopedHandoverCache,
   createEmptyHandoverSnapshot,
   createHandoverSnapshotFromRows,
   getActiveExportRows,
@@ -40,9 +44,11 @@ import {
   includeNewRowInSnapshot,
   keepReviewedRowWithCurrentRevision,
   mergeRemoteSnapshot,
+  readScopedHandoverCache,
   reconcileHandoverSnapshot,
   removeRowFromSnapshot,
   updateRowFieldInSnapshot,
+  writeScopedHandoverCache,
 } from "./src/utils/handoverSnapshot";
 import { buildHandoverWordDocument, cleanAssessmentForPrint } from "./src/utils/handoverPrintHtml";
 import { formatHandoverWhatsApp } from "./src/utils/whatsappShare";
@@ -154,9 +160,9 @@ test("A3: extractLatestVitalsFromCase sorts unsorted vitalsHistory chronological
   const c = makeBaseCase({
     vitals: {},
     vitalsHistory: [
-      { timestamp: "2026-12-16T14:00:00.000Z", time: "14:00", hr: "90", bp: "126/78" },
-      { timestamp: "2026-12-16T08:00:00.000Z", time: "08:00", hr: "118", bp: "94/60", rr: "28", spo2: "93%", grbs: "312 mg/dL", o2Delivery: "Room air" },
-      { timestamp: "2026-12-16T11:00:00.000Z", time: "11:00", spo2: "98%", o2Delivery: "10 L NRBM" },
+      { timestamp: "2026-12-16T14:00:00+05:30", time: "14:00", hr: "90", bp: "126/78" },
+      { timestamp: "2026-12-16T08:00:00+05:30", time: "08:00", hr: "118", bp: "94/60", rr: "28", spo2: "93%", grbs: "312 mg/dL", o2Delivery: "Room air" },
+      { timestamp: "2026-12-16T11:00:00+05:30", time: "11:00", spo2: "98%", o2Delivery: "10 L NRBM" },
     ],
   });
 
@@ -230,7 +236,8 @@ test("A4: classifyMedications enforces 7-state truth, scheduled-future/ordered b
   assert.ok(!givenNames.includes("Paracetamol"), `PRN-only must NEVER be in given: ${givenNames}`);
 
   assert.ok(result.contradictory.some((x) => /Heparin/i.test(x)), "Heparin dose mismatch should be contradictory");
-  assert.ok(result.contradictory.some((x) => /Ceftriaxone/i.test(x)), "Ordered+timeGiven should be contradictory");
+  assert.ok(result.ordered.some((x) => /Ceftriaxone/i.test(x)), "Ordered + scheduled timeGiven must be ordered, NOT contradictory and NEVER given");
+  assert.ok(!result.contradictory.some((x) => /Ceftriaxone/i.test(x)), "Ordered + scheduled timeGiven must NOT be contradictory");
   assert.ok(result.ordered.some((x) => /Vancomycin/i.test(x)), "Future-scheduled 'to be given at 14:00' + timeGiven must be ordered (never given)");
   assert.ok(result.notGiven.some((x) => /Aspirin/i.test(x)), "Aspirin never given should be notGiven");
   assert.ok(result.held.some((x) => /Metoprolol/i.test(x)), "Metoprolol should be held");
@@ -521,13 +528,13 @@ test("B1 Scenarios 6–7: Strict per-source isolation, optimistic concurrency me
   assert.equal(mergedStaleRemote.winner, "local");
   assert.equal(mergedStaleRemote.snapshot.rows[0].bystander, "Remote v3");
 
-  // Firestore hydration preserves historical shift date when flagged, and resets non-historical old date to today
+  // B.4: Firestore hydration ALWAYS preserves saved shift date (both v2 and legacy — never reset to today)
   const hydratedHist = hydrateSnapshotFromFirestoreDoc(
     {
       snapshots: {
         registry: {
           ...regSnap,
-          shiftMeta: { date: "14/12/2026", from: "Night", to: "Morning", time: "07:15 AM", isHistoricalDate: true },
+          shiftMeta: { date: "14/12/2026", from: "Night", to: "Morning", time: "07:15 AM" },
         },
       },
     },
@@ -536,7 +543,7 @@ test("B1 Scenarios 6–7: Strict per-source isolation, optimistic concurrency me
     "individual",
     "16/12/2026"
   );
-  assert.equal(hydratedHist?.shiftMeta.date, "14/12/2026");
+  assert.equal(hydratedHist?.shiftMeta.date, "14/12/2026", "v2 restored sheet must keep saved date even without isHistoricalDate");
 
   const hydratedLegacy = hydrateSnapshotFromFirestoreDoc(
     {
@@ -551,7 +558,7 @@ test("B1 Scenarios 6–7: Strict per-source isolation, optimistic concurrency me
     "16/12/2026"
   );
   assert.equal(hydratedLegacy?.rows.length, 1);
-  assert.equal(hydratedLegacy?.shiftMeta.date, "16/12/2026");
+  assert.equal(hydratedLegacy?.shiftMeta.date, "10/12/2026", "Legacy restored sheet must preserve saved date 10/12/2026");
   assert.deepEqual(hydratedLegacy?.removedIds, ["pat-old"]);
 });
 
@@ -646,8 +653,8 @@ test("B2 UI Wiring: HandoverView renders AI suggestions inside sheet view and gu
 test("C: Export parity across Word HTML, Plain Text, WhatsApp, and server /api/handover/pdf", () => {
   const c = makeBaseCase({
     vitalsHistory: [
-      { timestamp: "2026-12-16T08:00:00.000Z", time: "08:00", hr: "115", bp: "100/60", rr: "26", spo2: "94%", o2Delivery: "Room air" },
-      { timestamp: "2026-12-16T14:00:00.000Z", time: "14:00", hr: "86", bp: "124/78", spo2: "98%", o2Delivery: "4 L nasal prongs" },
+      { timestamp: "2026-12-16T08:00:00+05:30", time: "08:00", hr: "115", bp: "100/60", rr: "26", spo2: "94%", o2Delivery: "Room air" },
+      { timestamp: "2026-12-16T14:00:00+05:30", time: "14:00", hr: "86", bp: "124/78", spo2: "98%", o2Delivery: "4 L nasal prongs" },
     ],
     provisionalPrimaryDiagnosis: "Acute Anterior Wall STEMI",
     treatments: [
@@ -723,6 +730,211 @@ test("C: Export parity across Word HTML, Plain Text, WhatsApp, and server /api/h
   const srv = fs.readFileSync("server.ts", "utf8");
   assert.ok(srv.includes("Reviewing Cons"), "Server PDF route must render Reviewing Cons distinctly");
   assert.ok(srv.includes("earlierVitals"), "Server PDF route must render earlierVitals");
+});
+
+// ============================================================
+// PHASE D — INDEPENDENT REVIEW RELEASE-BLOCKER REGRESSION SUITE (B.1–B.7)
+// ============================================================
+
+test("B.1: PDF export opens cleanup prompt ONLY after successful export (never in finally or catch)", () => {
+  const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
+  const start = hv.indexOf("const handleDownloadHandoverPdf = async");
+  const end = hv.indexOf("const handlePrint = (type:", start);
+  assert.ok(start > 0 && end > start, "handleDownloadHandoverPdf must exist");
+  const fnBody = hv.slice(start, end);
+
+  assert.ok(!/\bfinally\s*\{/.test(fnBody), "handleDownloadHandoverPdf must NOT have a finally block");
+  const catchIdx = fnBody.indexOf("} catch");
+  const promptIdx = fnBody.indexOf("setShowPostPrintCleanPrompt(true)");
+  const okCheckIdx = fnBody.indexOf("if (!response.ok)");
+  const clickIdx = fnBody.indexOf("link.click()");
+  assert.ok(okCheckIdx > 0 && clickIdx > okCheckIdx && promptIdx > clickIdx && promptIdx < catchIdx,
+    "setShowPostPrintCleanPrompt(true) must execute strictly inside try AFTER response.ok + download, and BEFORE catch");
+  const catchBody = fnBody.slice(catchIdx);
+  assert.ok(!catchBody.includes("setShowPostPrintCleanPrompt(true)"), "catch block must NEVER open cleanup prompt");
+});
+
+test("B.2: Integrated Quick Paste export + cleanup clears ONLY exported patient IDs after confirmation and keeps all others", () => {
+  const qpPatients = [
+    { id: "qp-1", bedNo: "1", name: "Bed 1", rawText: "Chest pain, BP 130/80" },
+    { id: "qp-2", bedNo: "2", name: "Bed 2", rawText: "Fever, HR 110" },
+    { id: "qp-3", bedNo: "3", name: "Bed 3", rawText: "Asthma exacerbation, SpO2 92%" },
+  ];
+  const freshRows = qpPatients.map((p) => buildCanonicalQuickPasteRow(p as any));
+  // Clinician builds reviewed sheet and removes qp-3 before exporting (only qp-1 and qp-2 exported)
+  let qpSnap = createHandoverSnapshotFromRows({ sourceType: "quickpaste", ownerUid: "u1", rows: freshRows });
+  qpSnap = removeRowFromSnapshot(qpSnap, "qp-3");
+  const exportedRows = getActiveExportRows(qpSnap, freshRows, qpPatients.map((p) => p.id));
+  const exportedIds = exportedRows.map((r) => r.id);
+  assert.deepEqual(exportedIds, ["qp-1", "qp-2"], "Exported IDs must only contain qp-1 and qp-2");
+
+  // Confirming "Clear Quick-Paste Scratchpad" removes ONLY qp-1 and qp-2; qp-3 stays intact
+  const remaining = clearExportedQuickPastePatients(qpPatients, exportedIds);
+  assert.deepEqual(remaining.map((p) => p.id), ["qp-3"], "Unexported Quick Paste patient qp-3 must stay");
+
+  // Empty exportedIds never wipes anything
+  assert.equal(clearExportedQuickPastePatients(qpPatients, []).length, 3);
+
+  // Verify HandoverView wiring across Print, Text Export, PDF Export, and Cleanup Modal
+  const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
+  assert.ok(hv.includes("setIdsToCleanup(activeExportRows.map((r) => r.id))"), "Print cleanup must track activeExportRows IDs only");
+  assert.ok(hv.includes("setIdsToCleanup(exportedRows.map((r) => r.id))"), "Text export cleanup must track exportedRows IDs only");
+  assert.ok(hv.includes("setIdsToCleanup(exportedIds)"), "PDF export cleanup must track exportedIds only");
+  assert.ok(hv.includes("quickPasteList.filter(p => idsToCleanup.includes(p.id))"), "Cleanup modal must list ONLY exported Quick Paste patients");
+  assert.ok(hv.includes('data-testid="confirm-clear-quickpaste-btn"'), "Clear Quick-Paste Scratchpad must require explicit confirmation");
+  assert.ok(hv.includes("handleClearExportedQuickPaste(idsToCleanup)"), "Confirmed clear must clear ONLY idsToCleanup");
+  assert.ok((hv.match(/\{renderPostPrintCleanPromptModal\(\)\}/g) || []).length === 2, "Cleanup modal must render in both sheet view and main view");
+});
+
+test("B.3: Scoped handover localStorage isolates user+workspace, fails closed on error/mismatch, wipes on logout, and eliminates unscoped usage in HandoverView", () => {
+  const store = new Map<string, string>();
+  const mockStorage: Storage = {
+    get length() { return store.size; },
+    clear() { store.clear(); },
+    getItem(k: string) { return store.has(k) ? store.get(k)! : null; },
+    key(i: number) { return Array.from(store.keys())[i] ?? null; },
+    removeItem(k: string) { store.delete(k); },
+    setItem(k: string, v: string) { store.set(k, v); },
+  };
+
+  const keys = [
+    "ermate_handover_snapshot_v3_registry",
+    "ermate_handover_snapshot_v3_quickpaste",
+    "ermate_refined_handover_rows_v2",
+    "ermate_refined_handover_meta_v2",
+    "ermate_quick_paste_list",
+  ];
+
+  // Legacy unscoped key present -> MUST NEVER be read
+  mockStorage.setItem("ermate_quick_paste_list", JSON.stringify([{ id: "stale-unscoped" }]));
+  assert.equal(readScopedHandoverCache(mockStorage, "ermate_quick_paste_list", "uid-A", "ws-1"), null, "Unscoped legacy key must never be read");
+
+  // Write all 4 key families under uid-A + ws-1
+  for (const k of keys) {
+    assert.equal(writeScopedHandoverCache(mockStorage, k, "uid-A", "ws-1", { key: k, owner: "A" }), true);
+    const readOwn = readScopedHandoverCache<any>(mockStorage, k, "uid-A", "ws-1");
+    assert.equal(readOwn?.owner, "A", `Owner uid-A/ws-1 must read ${k}`);
+    // Different user -> fail closed (null)
+    assert.equal(readScopedHandoverCache<any>(mockStorage, k, "uid-B", "ws-1"), null, `uid-B must NEVER read uid-A's ${k}`);
+    // Different workspace -> fail closed (null)
+    assert.equal(readScopedHandoverCache<any>(mockStorage, k, "uid-A", "ws-2"), null, `ws-2 must NEVER read ws-1's ${k}`);
+    // Missing user or workspace -> fail closed (null)
+    assert.equal(readScopedHandoverCache<any>(mockStorage, k, "", "ws-1"), null, "Signed-out empty uid must fail closed");
+    assert.equal(readScopedHandoverCache<any>(mockStorage, k, "uid-A", ""), null, "Empty workspace must fail closed");
+  }
+
+  // Corrupt JSON -> fail closed (null)
+  const scopedKey = buildScopedHandoverStorageKey("ermate_quick_paste_list", "uid-A", "ws-1")!;
+  mockStorage.setItem(scopedKey, "{corrupt json");
+  assert.equal(readScopedHandoverCache(mockStorage, "ermate_quick_paste_list", "uid-A", "ws-1"), null, "Corrupt JSON must fail closed");
+
+  // Tampered envelope ownerUid -> fail closed (null)
+  mockStorage.setItem(scopedKey, JSON.stringify({ v: 1, ownerUid: "uid-B", workspaceScope: "ws-1", savedAt: 1, payload: [{ id: "evil" }] }));
+  assert.equal(readScopedHandoverCache(mockStorage, "ermate_quick_paste_list", "uid-A", "ws-1"), null, "Mismatched envelope ownerUid must fail closed");
+
+  // Throwing storage -> fail closed without throwing
+  const throwingStorage = {
+    get length() { throw new Error("quota"); },
+    clear() { throw new Error("quota"); },
+    getItem() { throw new Error("blocked"); },
+    key() { throw new Error("blocked"); },
+    removeItem() { throw new Error("blocked"); },
+    setItem() { throw new Error("quota"); },
+  } as unknown as Storage;
+  assert.equal(writeScopedHandoverCache(throwingStorage, "ermate_quick_paste_list", "uid-A", "ws-1", []), false);
+  assert.equal(readScopedHandoverCache(throwingStorage, "ermate_quick_paste_list", "uid-A", "ws-1"), null);
+
+  // Logout wipe clears all scoped AND any lingering unscoped handover keys
+  clearScopedHandoverCache(mockStorage);
+  for (const k of keys) {
+    assert.equal(readScopedHandoverCache(mockStorage, k, "uid-A", "ws-1"), null, `Logout clear must remove ${k}`);
+  }
+  assert.equal(mockStorage.getItem("ermate_quick_paste_list"), null, "Logout clear must also scrub unscoped legacy key");
+
+  // Verify HandoverView has ZERO unscoped localStorage.getItem/setItem calls for any of the 4 B.3 keys
+  const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
+  assert.doesNotMatch(hv, /localStorage\.(?:getItem|setItem|removeItem)\([^)]*(?:ermate_handover_snapshot_v3|ermate_refined_handover_rows_v2|ermate_refined_handover_meta_v2|ermate_quick_paste_list)/);
+  assert.ok(hv.includes("clearScopedHandoverCache(localStorage)"), "HandoverView must clear handover caches on sign-out / account switch");
+});
+
+test("B.5: 'Troponin sent at 2 pm' and other sent/ordered/planned-at-time lines are NOT results", () => {
+  const nonResults = [
+    "Troponin sent at 2 pm",
+    "Troponin I sent at 14:00",
+    "CT brain ordered at 14:00",
+    "Echo planned at 4 pm",
+    "Blood culture sent at 10:30 am",
+    "ABG scheduled at 15 hrs",
+    "Repeat lactate planned for 6 pm",
+    "D-dimer ordered at 11:15",
+  ];
+  for (const line of nonResults) {
+    assert.equal(hasDocumentedResult(line), false, `hasDocumentedResult must reject: "${line}"`);
+    assert.equal(isPlaceholderResult(line), true, `isPlaceholderResult must treat as non-result: "${line}"`);
+  }
+
+  // Real result mentioning when sent MUST still count as a documented result
+  assert.equal(hasDocumentedResult("Troponin I sent at 2 pm, result 0.45 ng/mL"), true);
+  assert.equal(hasDocumentedResult("Lactate 4.2 mmol/L at 2 pm"), true);
+
+  // Integrated buildCanonicalInvestigations: "Troponin sent at 2 pm" stays pending/sent, NEVER resulted
+  const inv = buildCanonicalInvestigations({
+    investigations: [
+      { id: "t1", testName: "Troponin", result: "Troponin sent at 2 pm", status: "sent" },
+      { id: "t2", testName: "CT Brain", result: "ordered at 14:00", status: "ordered" },
+    ],
+  });
+  assert.equal(inv.events.filter((e) => e.kind === "result").length, 0, "Sent/ordered-at-time lines must NEVER appear as resulted events");
+});
+
+test("B.6: Untimed vitalsHistory displays 'time not documented' and vitalTiles ignores the untimed tag", () => {
+  // Single untimed vitalsHistory entry -> latestText shows "time not documented"
+  const cSingle = makeBaseCase({
+    vitals: {},
+    vitalsHistory: [
+      { hr: "112", bp: "100/62", rr: "24", spo2: "95%" },
+    ],
+  });
+  const vSingle = extractLatestVitalsFromCase(cSingle);
+  assert.ok(/time not documented/i.test(vSingle.latestText), `Single untimed vitalsHistory must show 'time not documented': ${vSingle.latestText}`);
+  const tiles = vitalTiles(vSingle.latestText);
+  assert.ok(tiles.some((t) => t.label === "HR" && t.value === "112"), "Real HR tile must still parse");
+  assert.ok(!tiles.some((t) => /time not documented/i.test(t.label) || /time not documented/i.test(t.value)), "Untimed label must not render as a vital tile");
+
+  // Untimed arrival vitalsHistory + timed reassessment -> arrivalText, earlierParamsText, trendText all show "time not documented"
+  const cMulti = makeBaseCase({
+    vitals: {},
+    vitalsHistory: [
+      { hr: "118", bp: "94/60", rr: "28", spo2: "93%" },
+      { timestamp: "2026-12-16T14:00:00+05:30", hr: "86", bp: "124/78" },
+    ],
+  });
+  const vMulti = extractLatestVitalsFromCase(cMulti);
+  assert.ok(/time not documented/i.test(vMulti.arrivalText), `Untimed arrival vitalsHistory must show 'time not documented': ${vMulti.arrivalText}`);
+  assert.ok(/time not documented/i.test(vMulti.earlierParamsText), `Earlier params from untimed vitalsHistory must show 'time not documented': ${vMulti.earlierParamsText}`);
+  assert.ok(/time not documented/i.test(vMulti.trendText), `Trend from untimed vitalsHistory must show 'time not documented': ${vMulti.trendText}`);
+});
+
+test("B.7: Timezone local-time fidelity under TZ=Asia/Kolkata (+05:30 vs Z)", () => {
+  const cIst = makeBaseCase({
+    vitals: {},
+    vitalsHistory: [
+      { timestamp: "2026-12-16T14:00:00+05:30", hr: "88", bp: "120/80" },
+    ],
+  });
+  const vIst = extractLatestVitalsFromCase(cIst);
+  assert.ok(vIst.latestText.includes("14:00"), `14:00+05:30 must display 14:00 in IST: ${vIst.latestText}`);
+
+  if (process.env.TZ === "Asia/Kolkata") {
+    const cUtc = makeBaseCase({
+      vitals: {},
+      vitalsHistory: [
+        { timestamp: "2026-12-16T14:00:00.000Z", hr: "88", bp: "120/80" },
+      ],
+    });
+    const vUtc = extractLatestVitalsFromCase(cUtc);
+    assert.ok(vUtc.latestText.includes("19:30"), `14:00Z must display local 19:30 under TZ=Asia/Kolkata: ${vUtc.latestText}`);
+  }
 });
 
 console.log(`\nverify_handover_stabilization_r01_r25: ${passed} passed, ${failed} failed`);

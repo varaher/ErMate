@@ -559,8 +559,9 @@ export function hydrateSnapshotFromFirestoreDoc(
         ? perSource.rowOrder.map((id: string) => perSource.rows[id]).filter(Boolean)
         : [];
     const meta = perSource.shiftMeta || data.meta || {};
+    // B.4: A restored sheet ALWAYS keeps its saved date — never reset to today.
     const shiftMeta: HandoverShiftMeta = {
-      date: meta.isHistoricalDate && clean(meta.date) ? clean(meta.date) : todayStr,
+      date: clean(meta.date) || todayStr,
       from: clean(meta.from) || "Night Shift",
       to: clean(meta.to) || "Morning Shift",
       time: clean(meta.time) || "07:15 AM",
@@ -621,7 +622,8 @@ export function hydrateSnapshotFromFirestoreDoc(
     ownerUid,
     workspaceScope,
     shiftMeta: {
-      date: meta.isHistoricalDate && clean(meta.date) ? clean(meta.date) : todayStr,
+      // B.4: Legacy restored sheet keeps its saved date — never reset to today.
+      date: clean(meta.date) || todayStr,
       from: clean(meta.from) || "Night Shift",
       to: clean(meta.to) || "Morning Shift",
       time: clean(meta.time) || "07:15 AM",
@@ -638,4 +640,159 @@ export function hydrateSnapshotFromFirestoreDoc(
     lastReviewedAt: clean(data.updatedAt),
     updatedAt: clean(data.updatedAt),
   };
+}
+
+// ============================================================
+// B.3 — Fail-Closed User + Workspace Scoped Handover localStorage Helpers
+// ============================================================
+
+export const HANDOVER_SCOPED_KEY_PREFIXES = [
+  "ermate_handover_snapshot_v3_",
+  "ermate_refined_handover_rows_v2",
+  "ermate_refined_handover_meta_v2",
+  "ermate_quick_paste_list",
+] as const;
+
+const sanitizeScopeToken = (raw: string | null | undefined): string => {
+  const s = clean(raw);
+  if (!s) return "";
+  return encodeURIComponent(s.toLowerCase());
+};
+
+/**
+ * Builds a deterministic user + workspace scoped localStorage key.
+ * Returns null (fail-closed) when either ownerUid or workspaceScope is missing.
+ */
+export function buildScopedHandoverStorageKey(
+  baseKey: string,
+  ownerUid: string | null | undefined,
+  workspaceScope: string | null | undefined
+): string | null {
+  const k = clean(baseKey);
+  const uid = sanitizeScopeToken(ownerUid);
+  const ws = sanitizeScopeToken(workspaceScope);
+  if (!k || !uid || !ws) return null;
+  return `${k}::u=${uid}::w=${ws}`;
+}
+
+interface ScopedCacheEnvelope<T> {
+  v: 1;
+  ownerUid: string;
+  workspaceScope: string;
+  savedAt: number;
+  payload: T;
+}
+
+/**
+ * Fail-closed scoped write. Returns false if scope is missing or storage throws.
+ * Never writes to unscoped keys.
+ */
+export function writeScopedHandoverCache<T>(
+  storage: Storage | null | undefined,
+  baseKey: string,
+  ownerUid: string | null | undefined,
+  workspaceScope: string | null | undefined,
+  payload: T
+): boolean {
+  if (!storage) return false;
+  const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
+  if (!scopedKey) return false;
+  const uid = clean(ownerUid).toLowerCase();
+  const ws = clean(workspaceScope).toLowerCase();
+  try {
+    const env: ScopedCacheEnvelope<T> = {
+      v: 1,
+      ownerUid: uid,
+      workspaceScope: ws,
+      savedAt: Date.now(),
+      payload,
+    };
+    storage.setItem(scopedKey, JSON.stringify(env));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Fail-closed scoped read. Never reads unscoped legacy keys, never returns another
+ * user's or another workspace's data, and returns null on corrupt JSON or storage error.
+ */
+export function readScopedHandoverCache<T>(
+  storage: Storage | null | undefined,
+  baseKey: string,
+  ownerUid: string | null | undefined,
+  workspaceScope: string | null | undefined
+): T | null {
+  if (!storage) return null;
+  const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
+  if (!scopedKey) return null;
+  const uid = clean(ownerUid).toLowerCase();
+  const ws = clean(workspaceScope).toLowerCase();
+  try {
+    const raw = storage.getItem(scopedKey);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ScopedCacheEnvelope<T>> | null;
+    if (!parsed || typeof parsed !== "object" || parsed.v !== 1) return null;
+    if (clean(parsed.ownerUid).toLowerCase() !== uid) return null;
+    if (clean(parsed.workspaceScope).toLowerCase() !== ws) return null;
+    if (!("payload" in parsed)) return null;
+    return parsed.payload as T;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Clears handover localStorage entries. When ownerUid & workspaceScope are provided,
+ * clears keys matching that scope (plus any legacy unscoped handover keys).
+ * When omitted (e.g. on sign-out), clears ALL handover keys across all scopes.
+ */
+export function clearScopedHandoverCache(
+  storage: Storage | null | undefined,
+  ownerUid?: string | null,
+  workspaceScope?: string | null
+): void {
+  if (!storage) return;
+  try {
+    const uidTok = ownerUid ? `::u=${sanitizeScopeToken(ownerUid)}` : "";
+    const wsTok = workspaceScope ? `::w=${sanitizeScopeToken(workspaceScope)}` : "";
+    const toRemove: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const k = storage.key(i);
+      if (!k) continue;
+      const isHandoverKey = HANDOVER_SCOPED_KEY_PREFIXES.some((p) => k === p || k.startsWith(p));
+      if (!isHandoverKey) continue;
+      if (!uidTok && !wsTok) {
+        toRemove.push(k);
+      } else if (!k.includes("::u=")) {
+        // Also remove any lingering legacy unscoped handover key so it can never leak
+        toRemove.push(k);
+      } else if ((!uidTok || k.includes(uidTok)) && (!wsTok || k.includes(wsTok))) {
+        toRemove.push(k);
+      }
+    }
+    toRemove.forEach((k) => {
+      try { storage.removeItem(k); } catch { /* ignore */ }
+    });
+  } catch {
+    // Fail closed — never throw during cleanup
+  }
+}
+
+// ============================================================
+// B.2 — Partial Quick Paste Cleanup Helper (Exported IDs Only)
+// ============================================================
+
+/**
+ * Removes ONLY the patients whose IDs were actually exported, keeping all other
+ * Quick Paste patients untouched.
+ */
+export function clearExportedQuickPastePatients<T extends { id: string }>(
+  list: T[],
+  exportedIds: string[]
+): T[] {
+  const exportedSet = new Set(exportedIds.map((id) => String(id || "").trim()).filter(Boolean));
+  if (exportedSet.size === 0) return list;
+  return list.filter((p) => !exportedSet.has(String(p?.id || "").trim()));
 }

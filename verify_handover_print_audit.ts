@@ -66,9 +66,15 @@ t("AI failure is shown with its reason, never as a fake to-do item", () => {
   assert.match(hv, /filter\(t => !\/extraction failed\/i\.test\(String\(t\)\)\)/, "old saved rows lose the fake task too");
 });
 
-t("sheet date is always today; empty PMH prints 'Not documented'", () => {
+t("restored sheet preserves saved date (never reset to today); empty PMH prints 'Not documented'", () => {
   const hv = src("src/components/HandoverView.tsx");
-  assert.equal((hv.match(/date: new Date\(\)\.toLocaleDateString\('en-GB'\) \}\)\)/g) || []).length, 2);
+  assert.equal(
+    (hv.match(/date: new Date\(\)\.toLocaleDateString\('en-GB'\) \}\)\)/g) || []).length,
+    0,
+    "Restored sheet must NOT reset saved date to today"
+  );
+  assert.match(hv, /typeof data\.meta\.date === "string" && data\.meta\.date\.trim\(\)/, "Firestore restore must keep saved meta.date");
+  assert.match(hv, /typeof savedMeta\.date === "string" && savedMeta\.date\.trim\(\)/, "Scoped cache restore must keep saved meta.date");
   assert.match(hv, /row\.history && row\.history\.trim\(\) \? <HighlightedHandoverText text=\{row\.history\} \/> : nd/);
 });
 
