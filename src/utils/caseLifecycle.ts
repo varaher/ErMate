@@ -14,8 +14,8 @@
  *    but remain retrievable and viewable in Case Log / history.
  */
 
-import { ClinicalCase } from "../types";
-import { getCasePendingStatus } from "./caseHelper";
+import type { ClinicalCase } from "../types.ts";
+import { getCasePendingStatus } from "./caseHelper.ts";
 
 export const INCOMPLETE_CASE_ARCHIVE_MS = 24 * 60 * 60 * 1000; // 24 hours in milliseconds
 
