@@ -45,6 +45,23 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-16] — ErMate: Handover `d7cae52` Integration & H4-03–H4-10 Residual Clinical Gate Closure
+- **Integrated `varaher/ErMate` commit `d7cae52` (`handover-r21-r25-860ee2d`) cleanly against `860ee2d`**:
+  - Zero merge conflicts; preserved original `R01–R25` and `H4-01–H4-11` audit numbering in `HANDOVER_STABILIZATION_LOG.md`, leaving unrelated modules, `firestore.rules`, and `src/types.ts` untouched.
+- **H4-03, H4-08, H4-09 Snapshot & Concurrency Hardening (`src/utils/handoverSnapshot.ts`, `src/components/HandoverView.tsx`)**:
+  - Excluded `staleRowIds` in `getActiveExportRows`; expanded `TRACKED_DIFF_FIELDS` to include `allergies`, `allergyStatus`, complaints, history, differentials, secondary assessment, devices, progress notes, weight, triage, and consultants; updated stale banner messaging.
+  - Added `removedRowVersions` / `restoredRowVersions` monotonic tombstones so same-base concurrent deletions cannot resurrect removed rows during `mergeRemoteSnapshot`.
+  - Enforced `snapshotVersion`, `sourceCaseRevisions`, and non-stale gating in `canApplyAiSuggestionToSnapshot`, added `snapshotVersion` mismatch guard in `refineSheetWithErMate`, and advanced batch `snapshotVersion` per accepted suggestion in `handleAcceptAiSuggestion`.
+- **H4-04, H4-05, H4-06, H4-07 Clinical Integrity & Narrative Parity (`src/utils/handoverModel.ts`, `src/utils/handoverCanonical.ts`, `server.ts`)**:
+  - `classifyMedications`: normalized mass/volume units (`mg`/`mcg`/`g`, `ml`/`l`) via `dosesMatch`, added `routeMismatch` (`IV` vs `PO`), and keyed duplicate sibling conflicts on `(drugKey, doseKey, routeKey)` so separate given/held doses retain distinct statuses.
+  - `extractLatestVitalsFromCase`: comma-split non-vital left clauses + logistic-verb clock guards (`"CT booked 10:15, HR 70"`), stripped target/goal vital phrases (`"Target HR 70. HR not documented."`), prevented expired earlier `o2Delivery` inheritance on newer SpO2 readings, added multi-day `DD/MM` labels across midnight, and guarded Quick Paste `rawNotes` chronology against older `handoverCardData.vitalsNow`.
+  - `buildCanonicalInvestigations`: included explicit record ID, `flag`, `isAbnormal`, and `referenceRange` in `dedupKey`.
+  - `formatHandoverPlainText` & `/api/handover/pdf` (`server.ts`, `HandoverView.tsx`): retained distinct `ASSESSMENT`/`ADDENDUM`/unheaded narrative alongside structured diagnosis/labs; sent and rendered `from`/`to`/`time` and `arrivalVitals` in PDF output.
+- **H4-10 Pending & WhatsApp Parity (`src/utils/handoverCanonical.ts`, `src/utils/whatsappShare.ts`, `src/components/HandoverView.tsx`)**:
+  - Merged pending lab orders, `facts.plan`, and raw pending fragments into `planToBeDone` in `buildCanonicalQuickPasteRow`; emitted `To do:` (`pending`) and `Plan:` (`disposition` + distinct `progressNotes`) separately in `formatHandoverWhatsApp`.
+- **Verification**:
+  - 12/12 `verify_handover_*.ts` suites passed under `TZ=Asia/Kolkata` (including `verify_handover_residuals.ts` 19/19, `verify_handover_stabilization_r01_r25.ts` 27/27, `verify_handover_unification.ts` 19/19), plus `tsc --noEmit`, `compile_applet`, `lint_applet`, and `npx vite build` (exit 0). Release decision stays **HOLD** pending emulator, two-account/two-workspace (`H4-01`, `H4-11`), real browser print/cancellation (`H4-02`, `H4-07`), and multi-tab concurrency (`H4-08`) runs.
+
 ### [2026-12-16] — ErMate: Final Handover Stabilization & Release-Acceptance Sprint (R01–R25)
 - **Canonical Row Builders & Clinical Data Integrity (`src/utils/handoverCanonical.ts`, `src/utils/handoverModel.ts`, `src/utils/handoverAssessment.ts`, `src/utils/caseLifecycle.ts`)**:
   - Extracted pure, zero-DOM `buildCanonicalRegistryRow`, `buildCanonicalQuickPasteRow`, `computeCaseSourceRevision`, `computeQuickPasteSourceRevision`, `formatPatientAgeSexForHandover` (neonatal `5dM` / infant `4moF`), and `extractAllBystanderLinesFromText` into `src/utils/handoverCanonical.ts`.
