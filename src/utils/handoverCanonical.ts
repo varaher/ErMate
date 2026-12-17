@@ -869,7 +869,7 @@ export function buildCanonicalQuickPasteRow(qp: QuickPastePatient): HandoverTabl
     contextText: qp.rawNotes || "",
   });
 
-  // Merge ALL independent pending sources (card.toBeDone + orderedNotGiven + structuredSBAR.recommendation)
+  // Merge ALL independent pending sources (card.toBeDone + invOut.pendingLabsList + rawNotes pending + orderedNotGiven + structuredSBAR.recommendation)
   const pendingSeen = new Set<string>();
   const pendingLines: string[] = [];
   const pushPending = (rawLine: string) => {
@@ -877,10 +877,22 @@ export function buildCanonicalQuickPasteRow(qp: QuickPastePatient): HandoverTabl
     if (!t || /extraction failed/i.test(t) || isEmptyDoneToDo(t)) return;
     const key = t.toLowerCase().replace(/\s+/g, " ");
     if (pendingSeen.has(key)) return;
+    if (pendingLines.some((existing) => existing.replace(/^□\s*/, "").toLowerCase() === key)) return;
     pendingSeen.add(key);
     pendingLines.push(`□ ${t}`);
   };
   (card?.toBeDone || []).forEach((t) => pushPending(String(t)));
+  invOut.pendingLabsList.forEach((p) => pushPending(p));
+  facts.plan.forEach((p) => pushPending(p));
+  splitFragments(qp.rawNotes || "").forEach((frag) => {
+    const f = cleanFragment(frag);
+    if (!f) return;
+    if (/\b(?:bystander|relatives?|attenders?|family|wife|husband|son|daughter|mother|father|counsel(?:l)?ed|informed)\b/i.test(f)) return;
+    if (/\b(?:withheld|with-held|held|not\s+(?:given|done|performed)|never\s+(?:given|done)|cancelled|canceled|refused|declined)\b/i.test(f)) return;
+    if (/\b(?:pending|to\s+be\s+(?:done|given|sent|reviewed|seen|completed)|awaiting|awaited|follow[\s-]?up)\b/i.test(f)) {
+      pushPending(f);
+    }
+  });
   if (qpDone.orderedNotGiven.length > 0) {
     pushPending(`Ordered — given not documented: ${qpDone.orderedNotGiven.join("; ")}`);
   }
@@ -899,8 +911,23 @@ export function buildCanonicalQuickPasteRow(qp: QuickPastePatient): HandoverTabl
     rawText: `${qpVitalsReal}\n${qp.rawNotes || ""}`,
     o2Delivery: o2Deliv,
   });
+  const cardVitalsStr = clean(card?.vitalsNow);
+  const cardVitalsInfo = cardVitalsStr ? extractLatestVitalsFromCase({ rawText: cardVitalsStr }) : null;
+  const latestRawEpoch = Math.max(-Infinity, ...vitalsInfo.observations.map((o) => o.epochMs));
+  const latestCardEpoch = cardVitalsInfo ? Math.max(-Infinity, ...cardVitalsInfo.observations.map((o) => o.epochMs)) : -Infinity;
+  const cardMatchesEarlierRawOnly = Boolean(
+    cardVitalsStr &&
+    vitalsInfo.observations.length > 1 &&
+    !Number.isFinite(latestCardEpoch) &&
+    vitalsInfo.observations.slice(0, -1).some((o) => o.line && o.line.toLowerCase().includes(cardVitalsStr.toLowerCase()))
+  );
+  const rawHasNewer =
+    (Number.isFinite(latestRawEpoch) && (!Number.isFinite(latestCardEpoch) || latestRawEpoch >= latestCardEpoch)) ||
+    cardMatchesEarlierRawOnly;
   const resolvedVitals = withImplausibleVitals(
-    card?.vitalsNow || (vitalsInfo.latestText !== "Not documented" ? vitalsInfo.latestText : ""),
+    (rawHasNewer && vitalsInfo.latestText !== "Not documented")
+      ? vitalsInfo.latestText
+      : (cardVitalsStr || (vitalsInfo.latestText !== "Not documented" ? vitalsInfo.latestText : "")),
     qp.rawNotes || ""
   );
 

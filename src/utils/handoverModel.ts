@@ -192,13 +192,18 @@ export function buildCanonicalInvestigations(input: {
 } {
   const events: InvestigationEvent[] = [];
   const seenKeys = new Set<string>();
-  const pushEvent = (ev: InvestigationEvent) => {
-    // Exact event identity preserves comparator (< / >), exact value, exact timestamp (timed != untimed), and kind.
+  const pushEvent = (ev: InvestigationEvent, explicitId?: string) => {
+    // Exact event identity preserves comparator (< / >), exact value, exact timestamp (timed != untimed),
+    // distinct flag/abnormal/referenceRange, explicit record ID, and kind.
     const dedupKey = [
+      clean(explicitId),
       ev.kind,
       ev.name.toLowerCase().replace(/\s+/g, " ").trim(),
       clean(ev.value).toLowerCase().replace(/\s+/g, ""),
       clean(ev.unit).toLowerCase().replace(/\s+/g, ""),
+      clean(ev.flag).toLowerCase(),
+      ev.isAbnormal ? "abn" : "norm",
+      clean(ev.referenceRange).toLowerCase().replace(/\s+/g, ""),
       clean(ev.status).toLowerCase(),
       clean(ev.timestamp).toLowerCase().replace(/\s+/g, ""),
     ].join("|");
@@ -223,8 +228,9 @@ export function buildCanonicalInvestigations(input: {
     });
     if (!line) return;
     const isOrder = line.kind === "listed" && (st === "ordered" || st === "sent" || st === "collected" || st === "pending");
+    const explicitId = clean(inv?.id);
     pushEvent({
-      eventId: clean(inv?.id) || `inv-${idx}`,
+      eventId: explicitId || `inv-${idx}`,
       source: "investigations",
       kind: line.kind === "result" ? "result" : isOrder ? "order" : "listed",
       name,
@@ -234,7 +240,7 @@ export function buildCanonicalInvestigations(input: {
       timestamp: ts || undefined,
       sortMinutes: parseClockMinutes(ts || rawRes),
       text: `${line.text}${inv?.isAbnormal && line.kind === "result" && !line.text.includes("⚠") ? " ⚠" : ""}`,
-    });
+    }, explicitId);
   });
 
   (input.investigationResults || []).forEach((sr: any, idx: number) => {
@@ -242,10 +248,11 @@ export function buildCanonicalInvestigations(input: {
     if (!name) return;
     const formatted = formatStructuredInvestigationResult(sr);
     const ts = clean(sr?.timestamp);
+    const explicitId = clean(sr?.id);
     if (formatted) {
       const isAbn = !!sr?.isAbnormal || (!!clean(sr?.flag) && clean(sr?.flag).toUpperCase() !== "NORMAL");
       pushEvent({
-        eventId: clean(sr?.id) || `invres-${idx}`,
+        eventId: explicitId || `invres-${idx}`,
         source: "investigationResults",
         kind: "result",
         name,
@@ -258,14 +265,14 @@ export function buildCanonicalInvestigations(input: {
         timestamp: ts || undefined,
         sortMinutes: parseClockMinutes(ts || formatted),
         text: `${formatted}${isAbn && !formatted.includes("⚠") ? " ⚠" : ""}`,
-      });
+      }, explicitId);
     } else {
       const st = readInvStatus(sr?.status) || readInvStatus(sr?.value);
       const line = investigationLine({ name, status: sr?.status || sr?.value, resultTime: ts });
       if (line) {
         const isOrder = st === "ordered" || st === "sent" || st === "collected" || st === "pending";
         pushEvent({
-          eventId: clean(sr?.id) || `invres-${idx}`,
+          eventId: explicitId || `invres-${idx}`,
           source: "investigationResults",
           kind: isOrder ? "order" : "listed",
           name,
@@ -273,7 +280,7 @@ export function buildCanonicalInvestigations(input: {
           timestamp: ts || undefined,
           sortMinutes: parseClockMinutes(ts),
           text: line.text,
-        });
+        }, explicitId);
       }
     }
   });
@@ -286,8 +293,9 @@ export function buildCanonicalInvestigations(input: {
     const line = investigationLine({ name, status: ord?.status, orderTime: ts });
     if (!line) return;
     const isOrder = st === "ordered" || st === "sent" || st === "collected" || st === "pending";
+    const explicitId = clean(ord?.id);
     pushEvent({
-      eventId: clean(ord?.id) || `invord-${idx}`,
+      eventId: explicitId || `invord-${idx}`,
       source: "investigationsOrdered",
       kind: isOrder ? "order" : "listed",
       name,
@@ -295,7 +303,7 @@ export function buildCanonicalInvestigations(input: {
       timestamp: ts || undefined,
       sortMinutes: parseClockMinutes(ts),
       text: line.text,
-    });
+    }, explicitId);
   });
 
   events.sort((a, b) => a.sortMinutes - b.sortMinutes);
@@ -354,13 +362,25 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
   (c.procedureNotes || []).forEach((p: any) => {
     const n = clean(p?.procedureName);
     if (!n) return;
+    // The actual ProcedureNote contract stores these fields in metadata;
+    // keep legacy flat aliases for imported notes. Never invent a time/operator.
+    const meta = p?.metadata || {};
+    const fields = p?.data?.fields || {};
+    const site = clean(p?.site || p?.anatomicalSite) || [clean(fields.side), clean(fields.site)].filter(Boolean).join(" ");
+    const date = clean(meta.date || p?.date);
+    const time = clean(meta.time || p?.performedAt || p?.time || p?.timestamp);
+    const performer = clean(meta.performedBy || p?.performedBy || p?.performer || p?.operator);
+    const complications = clean(meta.complications || p?.complications);
+    const complicationDetails = clean(meta.complicationDetails || p?.complicationDetails);
     const details = [
-      clean(p?.site || p?.anatomicalSite) && `site: ${clean(p?.site || p?.anatomicalSite)}`,
-      clean(p?.performedAt || p?.time || p?.timestamp) && `time: ${clean(p?.performedAt || p?.time || p?.timestamp)}`,
-      clean(p?.performedBy || p?.operator) && `by: ${clean(p?.performedBy || p?.operator)}`,
+      site && `site: ${site}`,
+      date && `date: ${date}`,
+      time && `time: ${time}`,
+      performer && `by: ${performer}`,
       clean(p?.outcome || p?.findings || p?.result) && `outcome: ${clean(p?.outcome || p?.findings || p?.result)}`,
-      clean(p?.complications) && `complications: ${clean(p?.complications)}`,
-      clean(p?.followUp || p?.postProcedurePlan) && `follow-up: ${clean(p?.followUp || p?.postProcedurePlan)}`,
+      complications && `complications: ${complications.replace(/_/g, " ")}`,
+      complicationDetails && `complication details: ${complicationDetails}`,
+      clean(p?.followUp || p?.postProcedurePlan || fields.plan) && `follow-up: ${clean(p?.followUp || p?.postProcedurePlan || fields.plan)}`,
     ].filter(Boolean);
     done.push(details.length ? `Procedure: ${n} (${details.join("; ")})` : `Procedure: ${n}`);
   });
@@ -371,7 +391,8 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
     const dose = clean(i?.dose);
     const dilution = clean(i?.dilution);
     const rate = clean(i?.rate);
-    const status = clean(i?.status).toLowerCase();
+    const documentedStatus = clean(i?.status);
+    const status = documentedStatus.toLowerCase();
     const startTime = clean(i?.startTime || i?.startedAt);
     const stopTime = clean(i?.stopTime || i?.stoppedAt);
     const tx = [
@@ -388,7 +409,7 @@ export function readCasePlan(c: ClinicalCase): CasePlan {
     } else if (/^(?:stopped|held|discontinued|paused|cancelled|canceled)$/.test(status)) {
       listedUnknown.push(`Infusion (${status}): ${tx}`);
     } else {
-      listedUnknown.push(`Infusion listed: ${tx}`);
+      listedUnknown.push(documentedStatus ? `Infusion listed (status: ${documentedStatus}): ${tx}` : `Infusion listed: ${tx}`);
     }
   });
   // 16 Dec 2026: medication lists and treatment notes carry no "given" flag: listed, never Done (Rule 8).
@@ -784,6 +805,61 @@ function extractNumericDose(s: string): { amount: number; unit: string; raw: str
   return { amount: parseFloat(m[1]), unit: u, raw: `${m[1]} ${m[2]}` };
 }
 
+function normalizeDoseUnit(rawUnit: string): { family: "mass" | "vol" | "other"; scale: number; unit: string } {
+  let u = rawUnit.toLowerCase();
+  if (u === "u" || u === "unit") u = "units";
+  if (u === "gm") u = "g";
+  if (u === "µg" || u === "ug") u = "mcg";
+  if (u === "g") return { family: "mass", scale: 1000, unit: "mg" };
+  if (u === "mg") return { family: "mass", scale: 1, unit: "mg" };
+  if (u === "mcg") return { family: "mass", scale: 0.001, unit: "mg" };
+  if (u === "l") return { family: "vol", scale: 1000, unit: "ml" };
+  if (u === "ml") return { family: "vol", scale: 1, unit: "ml" };
+  return { family: "other", scale: 1, unit: u };
+}
+
+function dosesMatch(a: { amount: number; unit: string }, b: { amount: number; unit: string }): boolean {
+  const na = normalizeDoseUnit(a.unit);
+  const nb = normalizeDoseUnit(b.unit);
+  if (na.family !== nb.family) return false;
+  if (na.family === "other" && na.unit !== nb.unit) return false;
+  return Math.abs(a.amount * na.scale - b.amount * nb.scale) <= 1e-6;
+}
+
+function buildDoseKey(doseStr: string, drugStr: string): string {
+  const parsed = extractNumericDose(`${doseStr} ${drugStr}`);
+  if (parsed) {
+    const nu = normalizeDoseUnit(parsed.unit);
+    const val = Number((parsed.amount * nu.scale).toPrecision(10));
+    return `${nu.family}:${nu.unit}:${val}`;
+  }
+  const raw = clean(doseStr).toLowerCase().replace(/\s+/g, "");
+  return raw ? `raw:${raw}` : "";
+}
+
+function normalizeRoute(s: string): string {
+  const t = clean(s).toLowerCase().replace(/\./g, "").replace(/\s+/g, " ");
+  if (!t) return "";
+  if (/^(?:iv|intravenous)$/.test(t)) return "iv";
+  if (/^(?:po|oral|orally|per oral|by mouth)$/.test(t)) return "po";
+  if (/^(?:im|intramuscular)$/.test(t)) return "im";
+  if (/^(?:sc|sq|subcut|subcutaneous)$/.test(t)) return "sc";
+  if (/^(?:sl|sublingual)$/.test(t)) return "sl";
+  if (/^(?:pr|rectal|per rectum)$/.test(t)) return "pr";
+  if (/^(?:inh|inhaled|inhalation|neb|nebulized|nebulised|nebulization|nebulisation)$/.test(t)) return "inh";
+  if (/^(?:io|intraosseous)$/.test(t)) return "io";
+  if (/^(?:et|endotracheal)$/.test(t)) return "et";
+  if (/^(?:topical|local)$/.test(t)) return "topical";
+  return t;
+}
+
+function extractRouteFromText(s: string): string {
+  const t = clean(s).toLowerCase().replace(/\./g, "");
+  if (!t) return "";
+  const m = /\b(intravenous|iv|per oral|by mouth|orally|oral|po|intramuscular|im|subcutaneous|subcut|sc|sq|sublingual|sl|per rectum|rectal|pr|nebulised|nebulized|nebulisation|nebulization|inhalation|inhaled|inh|neb|intraosseous|io|endotracheal|et|topical)\b/i.exec(t);
+  return m ? normalizeRoute(m[1]) : "";
+}
+
 export function classifyMedications(
   treatments: Array<{ drugName?: string; dose?: string; route?: string; instruction?: string; timeGiven?: string; ipsgVerified?: boolean; status?: string }> | null | undefined,
   notes?: Array<{ content?: string }> | null,
@@ -820,10 +896,14 @@ export function classifyMedications(
       : null;
     const noteGiven = Boolean(noteGivenMatch);
 
-    // Check dose compatibility between record and note clause (e.g. record 5000 units vs note 2500 units given)
+    // Check dose & route compatibility between record and note clause (e.g. 5 mg vs 5 mcg, IV vs PO)
     const recDose = extractNumericDose(`${dose} ${drug}`);
     const noteDose = noteGivenMatch ? extractNumericDose(noteGivenMatch[1]) : null;
-    const doseMismatch = Boolean(recDose && noteDose && recDose.unit === noteDose.unit && Math.abs(recDose.amount - noteDose.amount) > 1e-6);
+    const doseMismatch = Boolean(recDose && noteDose && !dosesMatch(recDose, noteDose));
+
+    const recRoute = normalizeRoute(route) || extractRouteFromText(`${drug} ${instr}`);
+    const noteRoute = noteGivenMatch ? extractRouteFromText(noteGivenMatch[1]) : "";
+    const routeMismatch = Boolean(recRoute && noteRoute && recRoute !== noteRoute);
 
     let status: MedStatus = "unknown";
     let evidence = "administration not documented";
@@ -836,6 +916,11 @@ export function classifyMedications(
         : hasNegTime
           ? `contradictory: status ${st || "timed"} conflicts with timeGiven "${tg}"`
           : `contradictory: ${st || "timed"} conflicts with instruction "${instr}"`;
+    } else if ((hasPosStatus || isClock) && noteGiven && !noteNegated && (doseMismatch || routeMismatch)) {
+      status = "contradictory";
+      evidence = doseMismatch && recDose && noteDose
+        ? `dose mismatch: record ${recDose.raw} vs note ${noteDose.raw} given — verify`
+        : `route mismatch: record ${recRoute.toUpperCase()} vs note ${noteRoute.toUpperCase()} given — verify`;
     } else if (hasNegStatus && isClock) {
       status = "contradictory";
       evidence = `contradictory: status ${st} conflicts with clock time "${tg}"`;
@@ -878,6 +963,9 @@ export function classifyMedications(
       if (doseMismatch && recDose && noteDose) {
         status = "contradictory";
         evidence = `dose mismatch: record ${recDose.raw} vs note ${noteDose.raw} given — verify`;
+      } else if (routeMismatch) {
+        status = "contradictory";
+        evidence = `route mismatch: record ${recRoute.toUpperCase()} vs note ${noteRoute.toUpperCase()} given — verify`;
       } else if ((countByDrug.get(drug.toLowerCase()) || 0) === 1) {
         status = "given";
         evidence = hasPrnInstr ? "PRN medication documented as given in note" : "note documents this drug as given";
@@ -893,25 +981,44 @@ export function classifyMedications(
       evidence = "note documents held/not given";
     }
 
-    return { drugKey: normDrugKey(drug) || drug.toLowerCase(), desc, tg, isClock, ipsgChecked: !!t.ipsgVerified, status, evidence };
+    return {
+      drugKey: normDrugKey(drug) || drug.toLowerCase(),
+      doseKey: buildDoseKey(dose, drug),
+      routeKey: recRoute,
+      desc,
+      tg,
+      isClock,
+      ipsgChecked: !!t.ipsgVerified,
+      status,
+      evidence,
+    };
   });
 
-  // Duplicate sibling conflict check: if the same drug has BOTH a given entry and a held/cancelled/not_given/contradictory entry,
-  // neither may appear in `given` — promote the positive entry to `contradictory`.
-  const hasPosDrug = new Set<string>();
-  const hasNegDrug = new Set<string>();
+  // Duplicate sibling conflict check: if the same drug has BOTH a given entry and a held/cancelled/not_given/contradictory entry
+  // WITH compatible/matching (or unspecified) dose and route, promote the positive entry to `contradictory`.
+  // Separate distinct doses (e.g. 5 mg given + 10 mg held) keep their respective statuses.
+  const negByDrug = new Map<string, Array<{ doseKey: string; routeKey: string }>>();
   for (const d of draft) {
-    if (d.status === "given") hasPosDrug.add(d.drugKey);
-    if (d.status === "held" || d.status === "cancelled" || d.status === "not_given" || d.status === "contradictory") hasNegDrug.add(d.drugKey);
+    if (d.status === "held" || d.status === "cancelled" || d.status === "not_given" || d.status === "contradictory") {
+      const arr = negByDrug.get(d.drugKey) || [];
+      arr.push({ doseKey: d.doseKey, routeKey: d.routeKey });
+      negByDrug.set(d.drugKey, arr);
+    }
   }
-  const conflictedDrugs = new Set<string>([...hasPosDrug].filter((k) => hasNegDrug.has(k)));
 
   for (const d of draft) {
     let status = d.status;
     let evidence = d.evidence;
-    if (status === "given" && conflictedDrugs.has(d.drugKey)) {
-      status = "contradictory";
-      evidence = "conflicting duplicate medication records (given vs held/not given) — verify";
+    if (status === "given") {
+      const negs = negByDrug.get(d.drugKey) || [];
+      const hasConflict = negs.some((neg) =>
+        (!d.doseKey || !neg.doseKey || d.doseKey === neg.doseKey) &&
+        (!d.routeKey || !neg.routeKey || d.routeKey === neg.routeKey)
+      );
+      if (hasConflict) {
+        status = "contradictory";
+        evidence = "conflicting duplicate medication records (given vs held/not given) — verify";
+      }
     }
     const line: MedLine = {
       text: status === "given" && d.isClock ? `${d.desc} at ${d.tg}` : d.desc,
@@ -1021,6 +1128,26 @@ export function extractOxygenDeliveryFromCase(c?: Partial<ClinicalCase> | null, 
   return candidates.length ? candidates[candidates.length - 1] : "";
 }
 
+function formatObsDateLabel(ts: unknown): string {
+  const s = clean(ts);
+  if (!s) return "";
+  const ddmmyyyy = /^(\d{1,2})[\/-](\d{1,2})[\/-](\d{2,4})\b/.exec(s);
+  if (ddmmyyyy) {
+    const dd = ddmmyyyy[1].padStart(2, "0");
+    const mm = ddmmyyyy[2].padStart(2, "0");
+    return `${dd}/${mm}`;
+  }
+  if (/T|\d{4}-\d{2}-\d{2}/.test(s)) {
+    const d = new Date(s);
+    if (!Number.isNaN(d.getTime())) {
+      const dd = String(d.getDate()).padStart(2, "0");
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      return `${dd}/${mm}`;
+    }
+  }
+  return "";
+}
+
 function formatObsTimeOnly(ts: unknown): string {
   const s = clean(ts);
   if (!s) return "";
@@ -1064,6 +1191,7 @@ export interface VitalObservationEvent {
   obsId: string;
   source: "vitalsHistory" | "arrivalVitals" | "note" | "rawText";
   timestampRaw?: string;
+  dateStr?: string;
   timeStr: string;
   epochMs: number;
   bp?: string;
@@ -1098,17 +1226,23 @@ function formatVitalEventLine(rec: {
   return parts.join(" · ");
 }
 
+const TARGET_VITAL_PHRASE_RE = /\b(?:target|goal|aim(?:\s+for)?|desired|ideal|maintain(?:ing)?|keep(?:ing)?)\s+(?:vitals?\s*(?:at|of|:)?\s*)?(?:(?:B\.?P\.?|blood\s+pressure|SBP|DBP|MAP|HR|PR|pulse(?:\s*rate)?|heart\s*rate|Sp\s?O2|saturation|sats?|RR|resp(?:iratory)?\s*rate|temp(?:erature)?|GRBS|CBG|RBS)\s*(?:of|is|was|at|to|<|>|<=|>=|[:=\-])*\s*\d+(?:\s*(?:\/|to|-)\s*\d+)?(?:\.\d+)?\s*(?:%|bpm|\/min|mmhg|°?\s*[fc])?(?:\s*(?:,|and|\/)\s*)?)+/gi;
+
 function extractVitalsFromSegment(seg: string): {
   bp?: string; hr?: string; spo2?: string; rr?: string; temp?: string; grbs?: string; gcs?: string; o2Delivery?: string;
 } {
-  const bpM = /\b(?:B\.?P\.?|blood\s+pressure)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*(?:\/|,|by|over)\s*(\d{2,3})\b/i.exec(seg);
-  const hrM = /\b(?:HR|PR|pulse(?:\s*rate)?|heart\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\b(?!\d)/i.exec(seg);
-  const spM = /\b(?:Sp\s?O2|saturation|sats?)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*%?/i.exec(seg);
-  const rrM = /\b(?:RR|resp(?:iratory)?\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{1,2})\b/i.exec(seg);
-  const tpM = /\b(?:temp(?:erature)?|T)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3}(?:\.\d)?\s*(?:°?\s*[FC])?)/i.exec(seg);
-  const grM = /\b(?:GRBS|CBG|RBS)\s*[:=\-]?\s*(\d{2,3})\b/i.exec(seg);
-  const gcM = /\bGCS\s*[:=\-]?\s*(E\d\s*V[\dT]\s*M\d|\d{1,2}(?:\/15)?)\b/i.exec(seg);
-  const respList = extractAllRespSupportsFromText(seg);
+  if (/^\s*(?:target|goal|aim(?:\s+for)?|desired|ideal)\s*[:\-\s]/i.test(seg) && !/\b(?:actual|measured|now|current)\b/i.test(seg)) {
+    return {};
+  }
+  const sanitized = seg.replace(TARGET_VITAL_PHRASE_RE, " ");
+  const bpM = /\b(?:B\.?P\.?|blood\s+pressure)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*(?:\/|,|by|over)\s*(\d{2,3})\b/i.exec(sanitized);
+  const hrM = /\b(?:HR|PR|pulse(?:\s*rate)?|heart\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\b(?!\d)/i.exec(sanitized);
+  const spM = /\b(?:Sp\s?O2|saturation|sats?)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3})\s*%?/i.exec(sanitized);
+  const rrM = /\b(?:RR|resp(?:iratory)?\s*rate)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{1,2})\b/i.exec(sanitized);
+  const tpM = /\b(?:temp(?:erature)?|T)\s*(?:of|is|was)?\s*[:=\-]?\s*(\d{2,3}(?:\.\d)?\s*(?:°?\s*[FC])?)/i.exec(sanitized);
+  const grM = /\b(?:GRBS|CBG|RBS)\s*[:=\-]?\s*(\d{2,3})\b/i.exec(sanitized);
+  const gcM = /\bGCS\s*[:=\-]?\s*(E\d\s*V[\dT]\s*M\d|\d{1,2}(?:\/15)?)\b/i.exec(sanitized);
+  const respList = extractAllRespSupportsFromText(sanitized);
   return {
     bp: bpM ? `${bpM[1]}/${bpM[2]}` : undefined,
     hr: hrM ? hrM[1] : undefined,
@@ -1127,7 +1261,7 @@ const hasAnyVitalField = (r: { bp?: string; hr?: string; spo2?: string; rr?: str
 /**
  * Extracts chronological vital-sign observation events with true observation timestamps (NEVER fabricates
  * wall-clock time, NEVER stamps an older parameter like RR/GRBS with a newer observation's timestamp,
- * NEVER attaches unrelated clock times like "CT booked 10:15. HR 70" to a vital sign).
+ * NEVER attaches unrelated clock times like "CT booked 10:15. HR 70" or "CT booked 10:15, HR 70" to a vital sign).
  */
 export function extractLatestVitalsFromCase(opts: {
   vitals?: any;
@@ -1163,12 +1297,14 @@ export function extractLatestVitalsFromCase(opts: {
       o2Delivery: clean(h?.o2Delivery || h?.oxygenDelivery),
     };
     if (!hasAnyVitalField(rec) && !rec.o2Delivery) continue;
+    const dateStr = formatObsDateLabel(h?.timestamp);
     const timeStr = formatObsTimeOnly(h?.timestamp);
     const epochMs = parseObsEpoch(h?.timestamp, seq);
     events.push({
       obsId: clean(h?.id) || `vh-${seq++}`,
       source: "vitalsHistory",
       timestampRaw: clean(h?.timestamp) || undefined,
+      dateStr: dateStr || undefined,
       timeStr,
       epochMs,
       ...rec,
@@ -1189,16 +1325,18 @@ export function extractLatestVitalsFromCase(opts: {
     o2Delivery: clean(v?.o2Delivery || v?.oxygenDelivery),
   };
   if (hasAnyVitalField(vRec)) {
+    const vDate = formatObsDateLabel(v?.timestamp);
     const vTime = formatObsTimeOnly(v?.timestamp);
     const vEpoch = parseObsEpoch(v?.timestamp, seq);
     // Avoid duplicating an identical observation already in vitalsHistory at the same time
     const vLine = formatVitalEventLine(vRec);
-    const dupInHist = events.some((e) => e.line === vLine && (!vTime || e.timeStr === vTime));
+    const dupInHist = events.some((e) => e.line === vLine && (!vTime || (e.timeStr === vTime && (!vDate || !e.dateStr || e.dateStr === vDate))));
     if (!dupInHist) {
       events.push({
         obsId: `arrival-${seq++}`,
         source: "arrivalVitals",
         timestampRaw: clean(v?.timestamp) || undefined,
+        dateStr: vDate || undefined,
         timeStr: vTime,
         epochMs: vEpoch,
         ...vRec,
@@ -1208,29 +1346,70 @@ export function extractLatestVitalsFromCase(opts: {
   }
 
   // 3. Parse timed / untimed observation segments from notes and rawText (sentence/clause-scoped timestamps ONLY)
+  const TIMESTAMP_HEADER_RE = /^(?:(?:vitals?|reassess(?:ed|ment)?|obs(?:ervations?)?)\s*(?:@|at)?\s*)?(?:@|at\s+)?\[?\b(?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[ap]\.?m\.?)?\b\]?[\s:,-]*$/i;
+  const LOGISTIC_VERB_BEFORE_CLOCK_RE = /\b(?:booked|scheduled|ordered|planned|sent|collected|shifted|called|due|advised)\s*(?:@|at|for)?\s*$/i;
   const parseFreeTextObservations = (text: string, source: "note" | "rawText", noteTs?: string) => {
     if (!clean(text)) return;
     // Split on newlines, sentence periods (not decimals), semicolons, or comma before a clock timestamp (e.g. "08:00 HR 110, 14:00 HR 70")
-    const segments = clean(text)
+    const primarySegments = clean(text)
       .split(/\r?\n+|(?<=[.!?])\s+|;\s+|,\s*(?=(?:@|at\s+)?\[?(?:[01]?\d|2[0-3]):[0-5]\d\b)/i)
       .map((s) => s.trim())
       .filter(Boolean);
+    const segments: string[] = [];
+    for (const rawSeg of primarySegments) {
+      if (!rawSeg.includes(",")) {
+        segments.push(rawSeg);
+        continue;
+      }
+      const commaParts = rawSeg.split(/\s*,\s*/).map((p) => p.trim()).filter(Boolean);
+      let cur = "";
+      for (const part of commaParts) {
+        if (!cur) {
+          cur = part;
+          continue;
+        }
+        const curHasVitals = hasAnyVitalField(extractVitalsFromSegment(cur)) || extractAllRespSupportsFromText(cur).length > 0;
+        const curIsTsHeader = TIMESTAMP_HEADER_RE.test(cur);
+        if (!curHasVitals && !curIsTsHeader) {
+          // Unrelated non-vital left clause (e.g. "CT booked 10:15, HR 70") must never lend its clock to right clause
+          segments.push(cur);
+          cur = part;
+        } else if (curIsTsHeader || (curHasVitals && (hasAnyVitalField(extractVitalsFromSegment(part)) || extractAllRespSupportsFromText(part).length > 0))) {
+          cur = `${cur}, ${part}`;
+        } else {
+          segments.push(cur);
+          cur = part;
+        }
+      }
+      if (cur) segments.push(cur);
+    }
+
     for (const seg of segments) {
       const extracted = extractVitalsFromSegment(seg);
       if (!hasAnyVitalField(extracted)) continue;
-      // Clock time ONLY counts if present inside THIS vital-bearing clause (not an unrelated earlier sentence like "CT booked 10:15.")
-      const clauseClockM = /(?:@|at\s+)?\[?\b([01]?\d|2[0-3]):([0-5]\d)(?:\s*([AP])\.?M\.?)?\b\]?/i.exec(seg);
-      const rawTs = clauseClockM ? clauseClockM[0].replace(/^[@\[\s]+|[\]\s]+$/g, "").replace(/^at\s+/i, "") : clean(noteTs);
+      // Clock time ONLY counts if present inside THIS vital-bearing clause and NOT immediately preceded by a booking/order verb
+      const clockRe = /(?:@|at\s+)?\[?\b([01]?\d|2[0-3]):([0-5]\d)(?:\s*([AP])\.?M\.?)?\b\]?/gi;
+      let clauseClockStr = "";
+      let cm: RegExpExecArray | null;
+      while ((cm = clockRe.exec(seg))) {
+        const prefix = seg.slice(0, cm.index);
+        if (LOGISTIC_VERB_BEFORE_CLOCK_RE.test(prefix)) continue;
+        clauseClockStr = cm[0].replace(/^[@\[\s]+|[\]\s]+$/g, "").replace(/^at\s+/i, "");
+        break;
+      }
+      const rawTs = clauseClockStr || clean(noteTs);
+      const dateStr = formatObsDateLabel(rawTs);
       const timeStr = formatObsTimeOnly(rawTs);
       const epochMs = parseObsEpoch(rawTs, seq);
       const line = formatVitalEventLine(extracted);
       if (!line) continue;
-      const already = events.some((e) => e.line === line && e.timeStr === timeStr);
+      const already = events.some((e) => e.line === line && e.timeStr === timeStr && (!dateStr || !e.dateStr || e.dateStr === dateStr));
       if (!already) {
         events.push({
           obsId: `${source}-${seq++}`,
           source,
           timestampRaw: rawTs || undefined,
+          dateStr: dateStr || undefined,
           timeStr,
           epochMs,
           ...extracted,
@@ -1254,6 +1433,15 @@ export function extractLatestVitalsFromCase(opts: {
   const untimed = events.filter((e) => !Number.isFinite(e.epochMs));
   const ordered = [...untimed, ...timed];
 
+  const uniqueDates = new Set(ordered.map((e) => e.dateStr).filter(Boolean) as string[]);
+  const showDateLabel = uniqueDates.size > 1;
+  const formatEventLabel = (ev: VitalObservationEvent) => {
+    if (!ev.timeStr && !ev.dateStr) return "";
+    if (showDateLabel && ev.dateStr && ev.timeStr) return `${ev.dateStr} ${ev.timeStr}`;
+    if (showDateLabel && ev.dateStr) return ev.dateStr;
+    return ev.timeStr;
+  };
+
   // Determine latest respiratory support chronologically across events + fallbackO2
   const allO2 = [...ordered.map((e) => clean(e.o2Delivery)).filter(Boolean)];
   const resolvedO2 = allO2.length ? allO2[allO2.length - 1] : fallbackO2;
@@ -1261,13 +1449,13 @@ export function extractLatestVitalsFromCase(opts: {
   const latestEvent = timed.length ? timed[timed.length - 1] : (ordered.length ? ordered[ordered.length - 1] : null);
   const arrivalEvent = ordered.length > 1 ? ordered[0] : null;
 
-  // Format latest event WITHOUT absorbing older parameters under its timestamp
+  // Format latest event WITHOUT absorbing older parameters or expired O2 context from earlier events
   let latestLine = "";
   let latestTime = "";
   if (latestEvent) {
-    const latestO2 = clean(latestEvent.o2Delivery) || (latestEvent.spo2 ? resolvedO2 : "");
+    const latestO2 = clean(latestEvent.o2Delivery) || (latestEvent.spo2 && allO2.length === 0 ? fallbackO2 : "");
     latestLine = formatVitalEventLine(latestEvent, latestO2);
-    latestTime = latestEvent.timeStr;
+    latestTime = formatEventLabel(latestEvent);
   } else if (resolvedO2) {
     latestLine = `O2: ${resolvedO2}`;
   }
@@ -1292,7 +1480,7 @@ export function extractLatestVitalsFromCase(opts: {
         }
       });
       if (missingParts.length) {
-        const key = ev.timeStr || "time not documented";
+        const key = formatEventLabel(ev) || "time not documented";
         byTime.set(key, [...(byTime.get(key) || []), ...missingParts]);
       }
     }
@@ -1306,7 +1494,8 @@ export function extractLatestVitalsFromCase(opts: {
   if (ordered.length > 1) {
     for (const ev of ordered) {
       const evLine = formatVitalEventLine(ev);
-      if (evLine) trendLines.push(ev.timeStr ? `[${ev.timeStr}] ${evLine}` : `[time not documented] ${evLine}`);
+      const lbl = formatEventLabel(ev);
+      if (evLine) trendLines.push(lbl ? `[${lbl}] ${evLine}` : `[time not documented] ${evLine}`);
     }
   }
 
@@ -1315,9 +1504,10 @@ export function extractLatestVitalsFromCase(opts: {
         ? `@ ${latestTime} · ${latestLine}`
         : (latestEvent?.source === "vitalsHistory" ? `[time not documented] · ${latestLine}` : latestLine))
     : "Not documented";
+  const arrivalLbl = arrivalEvent ? formatEventLabel(arrivalEvent) : "";
   const arrivalText = arrivalEvent
-    ? (arrivalEvent.timeStr
-        ? `@ ${arrivalEvent.timeStr} · ${formatVitalEventLine(arrivalEvent)}`
+    ? (arrivalLbl
+        ? `@ ${arrivalLbl} · ${formatVitalEventLine(arrivalEvent)}`
         : (arrivalEvent.source === "vitalsHistory"
             ? `[time not documented] · ${formatVitalEventLine(arrivalEvent)}`
             : formatVitalEventLine(arrivalEvent)))
@@ -1420,8 +1610,39 @@ export function formatHandoverPlainText(
     add("Lines / Devices / O2", r.devices);
     add("Investigation Results", r.results);
     add("Investigations Listed / Ordered (Result Not Documented)", r.investigationsSent);
-    if (!clean(r.diagnosis) && !clean(r.results) && !clean(r.abcde)) {
-      add("Clinical Assessment", r.assessment);
+    const rawAssess = clean(r.assessment);
+    if (rawAssess && !/^(?:not\s+(?:yet\s+)?documented|under evaluation|none|—)$/i.test(rawAssess)) {
+      const hasStructured = Boolean(
+        clean(r.diagnosis) || clean(r.differentials) || clean(r.abcde) || clean(r.secondaryAssessment) ||
+        clean(r.devices) || clean(r.results) || clean(r.investigationsSent)
+      );
+      if (!hasStructured) {
+        add("Clinical Assessment", rawAssess);
+      } else {
+        const alreadyEmitted = [
+          r.diagnosis, r.differentials, r.abcde, r.secondaryAssessment,
+          r.devices, r.results, r.investigationsSent, r.progressNotes, r.disposition, r.checks,
+        ].map(clean).filter(Boolean).join("\n").toLowerCase();
+        const assessBlock = /(?:^|\n)ASSESSMENT\n([\s\S]*?)(?=\n(?:INVESTIGATION FINDINGS|INVESTIGATIONS LISTED|INITIAL ASSESSMENT|SECONDARY ASSESSMENT|LINES \/ DEVICES|PROGRESS NOTES|DISPOSITION|CHECK BEFORE ACTING|ADDENDUM|$))/i.exec(rawAssess);
+        const addendumBlock = /(?:^|\n)ADDENDUM\n([\s\S]*?)(?=\n[A-Z][A-Z /()-]{3,}\n|$)/.exec(rawAssess);
+        const candidates: Array<[string, string]> = [];
+        if (assessBlock && clean(assessBlock[1])) candidates.push(["Clinical Assessment", clean(assessBlock[1])]);
+        if (addendumBlock && clean(addendumBlock[1])) candidates.push(["Addendum", clean(addendumBlock[1])]);
+        if (!assessBlock && !addendumBlock) {
+          const filtered = rawAssess
+            .replace(/^\s*PROVISIONAL DIAGNOSIS:[^\n]*\n?/gim, "")
+            .replace(/^\s*Differentials:[^\n]*\n?/gim, "")
+            .trim();
+          if (filtered && !alreadyEmitted.includes(filtered.toLowerCase())) {
+            candidates.push(["Clinical Assessment", filtered]);
+          }
+        }
+        for (const [lbl, body] of candidates) {
+          if (!alreadyEmitted.includes(body.toLowerCase())) {
+            add(lbl, body);
+          }
+        }
+      }
     }
     add("Done / Treatment Given", r.planDone);
     add("To Be Done / Pending", r.planToBeDone);
@@ -1434,4 +1655,4 @@ export function formatHandoverPlainText(
   });
 
   return [header, ...blocks].join("\n\n----------------------------------------\n\n");
-}
+}

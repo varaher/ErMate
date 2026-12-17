@@ -6,6 +6,9 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 
+// Deterministic clinical timezone regardless of the invoking shell.
+process.env.TZ = "Asia/Kolkata";
+
 import { hasDocumentedResult, vitalTiles } from "./src/utils/handoverAssessment";
 import { hasAnyClinicalContent, isOnHandoverList } from "./src/utils/caseLifecycle";
 import {
@@ -37,6 +40,7 @@ import {
   canApplyAiSuggestionToSnapshot,
   clearExportedQuickPastePatients,
   clearScopedHandoverCache,
+  clearLegacyUnscopedHandoverCache,
   createEmptyHandoverSnapshot,
   createHandoverSnapshotFromRows,
   getActiveExportRows,
@@ -53,6 +57,7 @@ import {
 import { buildHandoverWordDocument, cleanAssessmentForPrint } from "./src/utils/handoverPrintHtml";
 import { formatHandoverWhatsApp } from "./src/utils/whatsappShare";
 import { toSafeHandoverAiInput } from "./server/handoverAiInput";
+import { assertReviewedForLog, buildVersionedHandoverRecord, buildHandoverAcknowledgment, canAcknowledgeHandover, newHandoverLogId, reviewedHandoverDigest, isVersionedHandoverLog } from "./src/utils/handoverLog";
 
 let passed = 0;
 let failed = 0;
@@ -937,5 +942,129 @@ test("B.7: Timezone local-time fidelity under TZ=Asia/Kolkata (+05:30 vs Z)", ()
   }
 });
 
+// R21: additive tests, including case-sensitive UID and mount-only legacy cleanup.
+test("R21: legacy mount scrub, scoped discharge/chat isolation, exact UID case, and logout cleanup", () => {
+  const items = new Map<string, string>();
+  const storage = { get length() { return items.size; }, key(i: number) { return [...items.keys()][i] ?? null; },
+    getItem(k: string) { return items.get(k) ?? null; }, setItem(k: string, v: string) { items.set(k, v); },
+    removeItem(k: string) { items.delete(k); }, clear() { items.clear(); } } as Storage;
+  const keys = ["ermate_quick_paste_list", "ermate_direct_discharge_list", "ermate_scribe_chat_messages",
+    "ermate_handover_snapshot_v3_registry", "ermate_refined_handover_rows_v2", "ermate_refined_handover_meta_v2"];
+  for (const key of keys) {
+    storage.setItem(key, JSON.stringify(["old unscoped synthetic PHI"]));
+    assert.equal(writeScopedHandoverCache(storage, key, "UserA", "HospitalA", ["A"]), true);
+    assert.equal(writeScopedHandoverCache(storage, key, "usera", "HospitalA", ["B"]), true);
+    assert.deepEqual(readScopedHandoverCache(storage, key, "UserA", "HospitalA"), ["A"]);
+    assert.deepEqual(readScopedHandoverCache(storage, key, "usera", "HospitalA"), ["B"]);
+    assert.equal(readScopedHandoverCache(storage, key, "UserA", "hospitala"), null);
+  }
+  storage.setItem("unrelated_setting", "keep");
+  clearLegacyUnscopedHandoverCache(storage);
+  for (const key of keys) {
+    assert.equal(storage.getItem(key), null, "Mount scrub deletes old unscoped PHI");
+    assert.deepEqual(readScopedHandoverCache(storage, key, "UserA", "HospitalA"), ["A"], "Mount scrub preserves scoped drafts");
+  }
+  const k = buildScopedHandoverStorageKey("ermate_direct_discharge_list", "UserA", "HospitalA")!;
+  storage.setItem(k, JSON.stringify({ v: 2, ownerUid: "usera", workspaceScope: "HospitalA", savedAt: 1, payload: ["wrong account"] }));
+  assert.equal(readScopedHandoverCache(storage, "ermate_direct_discharge_list", "UserA", "HospitalA"), null);
+  storage.setItem(k, JSON.stringify({ v: 1, ownerUid: "usera", workspaceScope: "hospitala", savedAt: 1, payload: ["old case-folded envelope"] }));
+  assert.equal(readScopedHandoverCache(storage, "ermate_direct_discharge_list", "UserA", "HospitalA"), null, "Ambiguous v1 scope is never adopted");
+  const snapKey = "ermate_handover_snapshot_v3_registry";
+  assert.equal(writeScopedHandoverCache(storage,snapKey,"UserA","HospitalA",{ ownerUid: "usera", workspaceScope: "HospitalA" }),true);
+  assert.equal(readScopedHandoverCache(storage,snapKey,"UserA","HospitalA"),null,"Foreign snapshot payload rejected");
+  clearScopedHandoverCache(storage);
+  for (const key of keys) assert.equal(readScopedHandoverCache(storage, key, "usera", "HospitalA"), null);
+  assert.equal(storage.getItem("unrelated_setting"), "keep");
+});
+test("R21: versioned snapshot hydration and merge reject foreign owner/workspace", () => {
+  const local = createEmptyHandoverSnapshot({ sourceType: "registry", ownerUid: "UserA", workspaceScope: "HospitalA" });
+  const foreign = { ...local, ownerUid: "usera", workspaceScope: "HospitalB", version: local.version + 1 };
+  assert.equal(mergeRemoteSnapshot(local, foreign).winner, "local");
+  assert.equal(hydrateSnapshotFromFirestoreDoc({ snapshots: { registry: foreign } }, "registry", "UserA", "HospitalA", "16/12/2026"), null);
+  assert.equal(hydrateSnapshotFromFirestoreDoc({ snapshots: { registry: { ...foreign, ownerUid: "UserA" } } }, "registry", "UserA", "HospitalA", "16/12/2026"), null);
+});
+test("R21 UI source wiring (not browser execution): mount scrub and all PHI caches scoped", () => {
+  const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
+  assert.match(hv, /useEffect\(\(\) => \{\s*clearLegacyUnscopedHandoverCache\(localStorage\)/);
+  for (const key of ["ermate_direct_discharge_list", "ermate_scribe_chat_messages"]) {
+    assert.doesNotMatch(hv, new RegExp(`localStorage\\.(?:getItem|setItem|removeItem)\\([^)]*${key}`));
+    assert.ok(hv.includes(`localStorage, "${key}", ownerUid, workspaceScope`));
+  }
+  assert.ok(hv.includes("key={JSON.stringify([uid, workspace])}"));
+  assert.ok(hv.includes('doc(db, "team_members", uid)'));
+  assert.ok(hv.includes('error.code === "permission-denied"'));
+});
+
+const logFixtureCase = makeBaseCase({ procedureNotes: [{ procedureName: "Central line", time: "09:15", performedBy: "Dr. Kiran", complications: "None documented explicitly" }],
+  infusions: [{ drugName: "Synthetic infusion A", startTime: "08:00", stopTime: "09:10", status: "stopped" }, { drugName: "Synthetic infusion B", startTime: "09:30", status: "running" }] });
+const logFixtureRow = buildCanonicalRegistryRow(logFixtureCase);
+const logFixtureSnap = createHandoverSnapshotFromRows({ sourceType: "registry", rows: [logFixtureRow], ownerUid: "sender", workspaceScope: "hospital", shiftMeta: { date: "16/12/2026", from: "Night", to: "Morning", time: "07:15" }, nowIso: "2026-12-16T06:00:00.000Z" });
+const logFixtureDigest = await reviewedHandoverDigest(logFixtureSnap, logFixtureSnap.rows);
+test("R25: procedure time, performer, explicit complications and infusion start/stop/status preserved in reviewed rows", () => {
+  const done = logFixtureRow.planDone || "";
+  const pending = logFixtureRow.planToBeDone || "";
+  assert.match(done, /Central line.*09:15.*Dr\. Kiran.*complications: None documented explicitly/);
+  assert.match(done, /Infusion \(running\): Synthetic infusion B.*start 09:30/);
+  assert.match(pending, /Infusion \(stopped\): Synthetic infusion A.*start 08:00.*stop 09:10/);
+  const nested = buildCanonicalRegistryRow(makeBaseCase({
+    procedureNotes: [{ procedureName: "Femoral line", status: "completed", metadata: {
+      date: "2026-12-16", time: "11:45", performedBy: "Dr. R", complications: "present", complicationDetails: "Small local hematoma"
+    }, data: { type: "central_line", fields: { side: "Right", site: "Femoral" } } }],
+    infusions: [{ fluidName: "Synthetic infusion C", startTime: "12:00", status: "ordered" }]
+  }));
+  assert.match(nested.planDone || "", /Femoral line.*Right Femoral.*2026-12-16.*11:45.*Dr\. R.*complications: present.*Small local hematoma/);
+  assert.match(nested.planToBeDone || "", /Infusion listed \(status: ordered\): Synthetic infusion C.*start 12:00/);
+  assert.doesNotMatch(nested.planDone || "", /Synthetic infusion C/);
+  assert.match(formatHandoverPlainText([nested]), /Small local hematoma/);
+});
+test("R25: high-entropy IDs, confirmed ISO input, reviewed snapshot identity and recipient-bound receipt", () => {
+  const ids = new Set(Array.from({ length: 1000 }, () => newHandoverLogId()));
+  assert.equal(ids.size, 1000);
+  const sender = { uid: "sender", name: "Sender", email: "sender@example.test" };
+  const recipient = { uid: "receiver", name: "Receiver", email: "receiver@example.test" };
+  const input = { id: newHandoverLogId(), serverIso: "2026-12-16T06:01:00.000Z", sender, recipient, hospital: "hospital",
+    snapshot: logFixtureSnap, rows: logFixtureSnap.rows, digest: logFixtureDigest, patientsText: "Synthetic bed 12" };
+  const record = buildVersionedHandoverRecord(input);
+  assert.equal(record.snapshotId, logFixtureSnap.snapshotId);
+  assert.equal(record.snapshotVersion, logFixtureSnap.version);
+  assert.equal(record.receivingClinicianUid, "receiver");
+  assert.equal(record.timestamp, input.serverIso);
+  assert.equal(record.acknowledgmentState, "pending");
+  assert.equal(record.acknowledgedTime, "");
+  assert.equal(record.acknowledgedUid, null);
+  assert.equal(isVersionedHandoverLog(record), true);
+  assert.equal(canAcknowledgeHandover(record, "sender"), false);
+  assert.equal(canAcknowledgeHandover(record, "other"), false);
+  assert.equal(canAcknowledgeHandover(record, "receiver"), true);
+  assert.throws(() => buildVersionedHandoverRecord({ ...input, serverIso: "7:15 AM | Today" }));
+  assert.throws(() => buildVersionedHandoverRecord({ ...input, recipient: sender }));
+  assert.throws(() => buildVersionedHandoverRecord({ ...input, snapshot: { ...logFixtureSnap, staleRowIds: [logFixtureRow.id] } }));
+  assert.throws(() => assertReviewedForLog({ ...logFixtureSnap, initialized: false }, [logFixtureRow], "sender"));
+  assert.throws(() => assertReviewedForLog(logFixtureSnap, [{ ...logFixtureRow, planDone: "unreviewed" }], "sender"));
+  const ackIso = "2026-12-16T06:03:00.000Z";
+  const ack = buildHandoverAcknowledgment(record, record, recipient, ackIso);
+  assert.equal(ack.acknowledgmentState, "acknowledged");
+  assert.equal(ack.acknowledgedUid, recipient.uid);
+  assert.equal(ack.acknowledgedTime, ackIso);
+  assert.throws(() => buildHandoverAcknowledgment(record, record, sender, ackIso));
+  assert.throws(() => buildHandoverAcknowledgment({ ...record, snapshotVersion: record.snapshotVersion + 1 }, record, recipient, ackIso));
+  assert.throws(() => buildHandoverAcknowledgment({ ...record, snapshotDigest: "a".repeat(64) }, record, recipient, ackIso));
+  assert.throws(() => buildHandoverAcknowledgment({ ...record, ...ack }, record, recipient, ackIso));
+});
+test("R25 persistence source wiring (not emulator execution): server clock, recipient lookup, transactional receipt", () => {
+  const hv = fs.readFileSync("src/components/HandoverView.tsx", "utf8");
+  const pers = fs.readFileSync("src/utils/handoverLogPersistence.ts", "utf8");
+  assert.ok(pers.includes("at: serverTimestamp()") && pers.includes("getDocFromServer(ref)") && pers.includes("clock.at.toDate().toISOString()"));
+  assert.ok(pers.includes("getDocsFromServer(query(") && pers.includes("runTransaction(db"));
+  assert.ok(pers.includes("createdAt: serverTimestamp()") && pers.includes("acknowledgedAt: serverTimestamp()"));
+  assert.ok(pers.includes("buildHandoverAcknowledgment(found.data()"));
+  assert.ok(hv.includes("await persistVersionedHandover(record)") && hv.includes("await persistHandoverAcknowledgment(record"));
+  assert.ok(hv.includes("canAcknowledgeHandover(hand, ownerUid)"));
+  const handler = hv.slice(hv.indexOf("const handleLogReviewedHandover"), hv.indexOf("const handleAcknowledgeHandover"));
+  assert.ok(handler.indexOf("await persistVersionedHandover(record)") < handler.indexOf("setHandoverLoggedSuccess(true)"));
+  assert.ok(!handler.includes("setHandovers("));
+});
+
 console.log(`\nverify_handover_stabilization_r01_r25: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);
+

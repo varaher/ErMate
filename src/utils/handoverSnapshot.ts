@@ -49,6 +49,10 @@ export interface HandoverSnapshotState {
   rowOrder: string[];
   /** Explicit clinician removals (tombstones) — never resurrected automatically. */
   removedIds: string[];
+  /** Monotonic snapshot version when each rowId was removed (prevents concurrent-edit resurrection). */
+  removedRowVersions?: Record<string, number>;
+  /** Monotonic snapshot version when a previously removed rowId was explicitly re-included. */
+  restoredRowVersions?: Record<string, number>;
   /** Source revision per rowId at the time it was loaded/accepted into this reviewed snapshot. */
   sourceCaseRevisions: Record<string, string>;
   /** Reviewed rows whose underlying source case changed clinically since review. */
@@ -65,16 +69,29 @@ export interface HandoverSnapshotState {
 const TRACKED_DIFF_FIELDS: Array<{ field: keyof HandoverTableRow; label: string }> = [
   { field: "vitals", label: "Latest vitals" },
   { field: "o2Delivery", label: "Oxygen delivery" },
+  { field: "allergies", label: "Allergies" },
+  { field: "allergyStatus", label: "Allergy status" },
+  { field: "complaints", label: "Presenting complaints" },
+  { field: "history", label: "History / SAMPLE" },
   { field: "diagnosis", label: "Diagnosis" },
+  { field: "differentials", label: "Differentials" },
   { field: "results", label: "Investigation results" },
   { field: "investigationsSent", label: "Investigations listed/ordered" },
   { field: "planDone", label: "Treatment given / done" },
   { field: "planToBeDone", label: "Pending tasks / orders" },
   { field: "abcde", label: "Initial assessment (ABCDE)" },
+  { field: "secondaryAssessment", label: "Secondary assessment" },
+  { field: "devices", label: "Lines / devices / O2" },
+  { field: "progressNotes", label: "Progress notes" },
   { field: "disposition", label: "Disposition" },
   { field: "bystander", label: "Bystander update" },
   { field: "alerts", label: "Alerts" },
   { field: "checks", label: "Checks before acting" },
+  { field: "weight", label: "Weight" },
+  { field: "triage", label: "Triage" },
+  { field: "treatingPhysician", label: "Treating physician" },
+  { field: "admittingConsultant", label: "Admitting consultant" },
+  { field: "reviewingConsultant", label: "Reviewing consultant" },
 ];
 
 const clean = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
@@ -292,6 +309,7 @@ export function getActiveExportRows(
   const reconciled = reconcileHandoverSnapshot(snapshot, freshRows, eligibleIds);
   const removedSet = new Set(reconciled.removedIds);
   const departedSet = new Set(reconciled.departedRowIds);
+  const staleSet = new Set(reconciled.staleRowIds);
   const eligibleSet = new Set(eligibleIds);
 
   if (!reconciled.initialized) {
@@ -308,7 +326,8 @@ export function getActiveExportRows(
     (r) =>
       (!r.sourceType || r.sourceType === reconciled.sourceType || r.sourceType === "manual") &&
       !removedSet.has(r.id) &&
-      !departedSet.has(r.id)
+      !departedSet.has(r.id) &&
+      !staleSet.has(r.id)
   );
   return sortRowsByBedNumber(active);
 }
@@ -320,15 +339,20 @@ export function removeRowFromSnapshot(
   nowIso?: string
 ): HandoverSnapshotState {
   const now = nowIso || new Date().toISOString();
+  const nextVersion = snapshot.version + 1;
   const nextRows = snapshot.rows.filter((r) => r.id !== rowId);
   const nextRemoved = dedupIds([...snapshot.removedIds, rowId]);
+  const nextRestoredVersions = { ...(snapshot.restoredRowVersions || {}) };
+  delete nextRestoredVersions[rowId];
   return {
     ...snapshot,
     initialized: true,
-    version: snapshot.version + 1,
+    version: nextVersion,
     rows: nextRows,
     rowOrder: nextRows.map((r) => r.id),
     removedIds: nextRemoved,
+    removedRowVersions: { ...(snapshot.removedRowVersions || {}), [rowId]: nextVersion },
+    restoredRowVersions: nextRestoredVersions,
     staleRowIds: snapshot.staleRowIds.filter((id) => id !== rowId),
     staleDiffs: snapshot.staleDiffs.filter((d) => d.rowId !== rowId),
     departedRowIds: snapshot.departedRowIds.filter((id) => id !== rowId),
@@ -367,6 +391,7 @@ export function addManualRowToSnapshot(
   nowIso?: string
 ): HandoverSnapshotState {
   const now = nowIso || new Date().toISOString();
+  const nextVersion = snapshot.version + 1;
   const manualRow: HandoverTableRow = {
     ...row,
     sourceType: "manual",
@@ -376,10 +401,11 @@ export function addManualRowToSnapshot(
   return {
     ...snapshot,
     initialized: true,
-    version: snapshot.version + 1,
+    version: nextVersion,
     rows: nextRows,
     rowOrder: nextRows.map((r) => r.id),
     removedIds: snapshot.removedIds.filter((id) => id !== manualRow.id),
+    restoredRowVersions: { ...(snapshot.restoredRowVersions || {}), [manualRow.id]: nextVersion },
     lastReviewedAt: now,
     updatedAt: now,
   };
@@ -443,6 +469,7 @@ export function includeNewRowInSnapshot(
 ): HandoverSnapshotState {
   const now = nowIso || new Date().toISOString();
   if (snapshot.rows.some((r) => r.id === freshRow.id)) return snapshot;
+  const nextVersion = snapshot.version + 1;
   const nextRows = sortRowsByBedNumber([
     ...snapshot.rows,
     { ...freshRow, sourceType: freshRow.sourceType || snapshot.sourceType, lastReviewedAt: now },
@@ -452,10 +479,11 @@ export function includeNewRowInSnapshot(
   return {
     ...snapshot,
     initialized: true,
-    version: snapshot.version + 1,
+    version: nextVersion,
     rows: nextRows,
     rowOrder: nextRows.map((r) => r.id),
     removedIds: snapshot.removedIds.filter((id) => id !== freshRow.id),
+    restoredRowVersions: { ...(snapshot.restoredRowVersions || {}), [freshRow.id]: nextVersion },
     sourceCaseRevisions: nextRevs,
     newAvailableIds: snapshot.newAvailableIds.filter((id) => id !== freshRow.id),
     lastReviewedAt: now,
@@ -465,38 +493,88 @@ export function includeNewRowInSnapshot(
 
 /**
  * Optimistic concurrency merge for two tabs / devices reading & writing `handover_sheets/{uid}`.
- * Higher `version` wins (tie-break by `updatedAt` ISO timestamp). Never lets an older snapshot
- * overwrite a newer local edit, and preserves explicit historical shift dates when flagged.
+ * Higher `version` wins (tie-break by `updatedAt` ISO timestamp). Concurrent deletions (same-base
+ * or un-restored tombstones) never resurrect removed patients on tie-break or edit merge.
  */
 export function mergeRemoteSnapshot(
   local: HandoverSnapshotState,
   remote: HandoverSnapshotState
 ): { winner: "local" | "remote"; snapshot: HandoverSnapshotState; conflict: boolean } {
-  if (remote.sourceType !== local.sourceType) {
+  if (remote.sourceType !== local.sourceType || remote.ownerUid !== local.ownerUid || remote.workspaceScope !== local.workspaceScope) {
     return { winner: "local", snapshot: local, conflict: false };
   }
   const remoteNewer =
     remote.version > local.version ||
     (remote.version === local.version && clean(remote.updatedAt) > clean(local.updatedAt));
 
-  if (!remoteNewer) {
-    return {
-      winner: "local",
-      snapshot: local,
-      conflict: remote.version === local.version && remote.snapshotId !== local.snapshotId && remote.version > 0,
-    };
+  const winner: "local" | "remote" = remoteNewer ? "remote" : "local";
+  const base = remoteNewer ? remote : local;
+
+  // Enforce deletion tombstones: a concurrent deletion on either side wins over edits
+  // unless the higher-versioned snapshot explicitly recorded an intentional restore at a newer version.
+  const localRemovedSet = new Set(local.removedIds || []);
+  const remoteRemovedSet = new Set(remote.removedIds || []);
+  const mergedRemovedIds: string[] = [];
+  const nextRemovedVersions: Record<string, number> = {
+    ...(local.removedRowVersions || {}),
+    ...(remote.removedRowVersions || {}),
+  };
+  const nextRestoredVersions: Record<string, number> = {
+    ...(local.restoredRowVersions || {}),
+    ...(remote.restoredRowVersions || {}),
+  };
+
+  for (const id of dedupIds([...(local.removedIds || []), ...(remote.removedIds || [])])) {
+    const inLocal = localRemovedSet.has(id);
+    const inRemote = remoteRemovedSet.has(id);
+    if (inLocal && inRemote) {
+      mergedRemovedIds.push(id);
+      continue;
+    }
+    if (inLocal && !inRemote) {
+      const removedVer = local.removedRowVersions?.[id] ?? local.version;
+      const restoredVer = remote.restoredRowVersions?.[id] ?? 0;
+      const intentionallyRestoredLater = remote.version > local.version && restoredVer > removedVer;
+      if (!intentionallyRestoredLater) {
+        mergedRemovedIds.push(id);
+        nextRemovedVersions[id] = removedVer;
+      }
+    } else if (inRemote && !inLocal) {
+      const removedVer = remote.removedRowVersions?.[id] ?? remote.version;
+      const restoredVer = local.restoredRowVersions?.[id] ?? 0;
+      const intentionallyRestoredLater = local.version > remote.version && restoredVer > removedVer;
+      if (!intentionallyRestoredLater) {
+        mergedRemovedIds.push(id);
+        nextRemovedVersions[id] = removedVer;
+      }
+    }
   }
 
+  const mergedRemovedSet = new Set(mergedRemovedIds);
+  const filteredRows = base.rows.filter((r) => !mergedRemovedSet.has(r.id));
+  const tombstoneConflict = filteredRows.length !== base.rows.length;
+
+  const baseConflict = remoteNewer
+    ? local.version > 0 && local.snapshotId !== remote.snapshotId && local.updatedAt > remote.updatedAt
+    : remote.version === local.version && remote.snapshotId !== local.snapshotId && remote.version > 0;
+
+  const mergedSnapshot: HandoverSnapshotState = {
+    ...base,
+    rows: filteredRows,
+    rowOrder: filteredRows.map((r) => r.id),
+    removedIds: mergedRemovedIds,
+    removedRowVersions: Object.keys(nextRemovedVersions).length ? nextRemovedVersions : undefined,
+    restoredRowVersions: Object.keys(nextRestoredVersions).length ? nextRestoredVersions : undefined,
+    staleRowIds: local.staleRowIds.filter((id) => !mergedRemovedSet.has(id)),
+    staleDiffs: local.staleDiffs.filter((d) => !mergedRemovedSet.has(d.rowId)),
+    departedRowIds: local.departedRowIds.filter((id) => !mergedRemovedSet.has(id)),
+    newAvailableIds: local.newAvailableIds.filter((id) => !mergedRemovedSet.has(id)),
+  };
+
   return {
-    winner: "remote",
-    snapshot: {
-      ...remote,
-      staleRowIds: local.staleRowIds,
-      staleDiffs: local.staleDiffs,
-      departedRowIds: local.departedRowIds,
-      newAvailableIds: local.newAvailableIds,
-    },
-    conflict: local.version > 0 && local.snapshotId !== remote.snapshotId && local.updatedAt > remote.updatedAt,
+    winner,
+    snapshot: mergedSnapshot,
+    conflict: baseConflict || tombstoneConflict,
   };
 }
 
@@ -516,6 +594,9 @@ export function canApplyAiSuggestionToSnapshot(
   if (suggestionMeta.snapshotId && suggestionMeta.snapshotId !== snapshot.snapshotId) {
     return { allowed: false, reason: "Snapshot changed since AI suggestion was generated." };
   }
+  if (suggestionMeta.snapshotVersion !== undefined && suggestionMeta.snapshotVersion !== snapshot.version) {
+    return { allowed: false, reason: "Snapshot version changed since AI suggestion was generated." };
+  }
   const row = snapshot.rows.find((r) => String(r.id).trim() === String(suggestionMeta.rowId).trim());
   if (!row) {
     return { allowed: false, reason: "Patient row is no longer on this handover sheet." };
@@ -523,10 +604,14 @@ export function canApplyAiSuggestionToSnapshot(
   if (snapshot.departedRowIds.includes(row.id)) {
     return { allowed: false, reason: "Patient has departed the ER." };
   }
+  if (snapshot.staleRowIds.includes(row.id)) {
+    return { allowed: false, reason: "Patient source record changed since AI suggestion was generated." };
+  }
+  const currentRevision = snapshot.sourceCaseRevisions[row.id] || row.sourceRevision;
   if (
     suggestionMeta.expectedSourceRevision &&
-    row.sourceRevision &&
-    row.sourceRevision !== suggestionMeta.expectedSourceRevision
+    currentRevision &&
+    currentRevision !== suggestionMeta.expectedSourceRevision
   ) {
     return { allowed: false, reason: "Patient record was updated after this suggestion was generated." };
   }
@@ -553,6 +638,9 @@ export function hydrateSnapshotFromFirestoreDoc(
   // Preferred v2 per-source snapshot format
   const perSource = data.snapshots?.[sourceType];
   if (perSource && typeof perSource === "object") {
+    // A versioned snapshot is never re-owned when switching identity or workspace.
+    if (perSource.ownerUid !== ownerUid || perSource.workspaceScope !== workspaceScope ||
+        (perSource.sourceType && perSource.sourceType !== sourceType)) return null;
     const rawRows: HandoverTableRow[] = Array.isArray(perSource.rows)
       ? perSource.rows
       : perSource.rows && Array.isArray(perSource.rowOrder)
@@ -651,12 +739,14 @@ export const HANDOVER_SCOPED_KEY_PREFIXES = [
   "ermate_refined_handover_rows_v2",
   "ermate_refined_handover_meta_v2",
   "ermate_quick_paste_list",
+  "ermate_direct_discharge_list",
+  "ermate_scribe_chat_messages",
 ] as const;
 
 const sanitizeScopeToken = (raw: string | null | undefined): string => {
   const s = clean(raw);
   if (!s) return "";
-  return encodeURIComponent(s.toLowerCase());
+  return encodeURIComponent(s);
 };
 
 /**
@@ -676,7 +766,7 @@ export function buildScopedHandoverStorageKey(
 }
 
 interface ScopedCacheEnvelope<T> {
-  v: 1;
+  v: 2;
   ownerUid: string;
   workspaceScope: string;
   savedAt: number;
@@ -697,11 +787,11 @@ export function writeScopedHandoverCache<T>(
   if (!storage) return false;
   const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
   if (!scopedKey) return false;
-  const uid = clean(ownerUid).toLowerCase();
-  const ws = clean(workspaceScope).toLowerCase();
+  const uid = clean(ownerUid);
+  const ws = clean(workspaceScope);
   try {
     const env: ScopedCacheEnvelope<T> = {
-      v: 1,
+      v: 2,
       ownerUid: uid,
       workspaceScope: ws,
       savedAt: Date.now(),
@@ -727,20 +817,40 @@ export function readScopedHandoverCache<T>(
   if (!storage) return null;
   const scopedKey = buildScopedHandoverStorageKey(baseKey, ownerUid, workspaceScope);
   if (!scopedKey) return null;
-  const uid = clean(ownerUid).toLowerCase();
-  const ws = clean(workspaceScope).toLowerCase();
+  const uid = clean(ownerUid);
+  const ws = clean(workspaceScope);
   try {
     const raw = storage.getItem(scopedKey);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<ScopedCacheEnvelope<T>> | null;
-    if (!parsed || typeof parsed !== "object" || parsed.v !== 1) return null;
-    if (clean(parsed.ownerUid).toLowerCase() !== uid) return null;
-    if (clean(parsed.workspaceScope).toLowerCase() !== ws) return null;
+    if (!parsed || typeof parsed !== "object" || parsed.v !== 2) return null;
+    if (clean(parsed.ownerUid) !== uid) return null;
+    if (clean(parsed.workspaceScope) !== ws) return null;
     if (!("payload" in parsed)) return null;
+    if (baseKey.startsWith("ermate_handover_snapshot_v3_") && parsed.payload && typeof parsed.payload === "object") {
+      const snapshot = parsed.payload as Partial<HandoverSnapshotState>;
+      if (snapshot.ownerUid !== undefined && snapshot.ownerUid !== uid) return null;
+      if (snapshot.workspaceScope !== undefined && snapshot.workspaceScope !== ws) return null;
+    }
     return parsed.payload as T;
   } catch {
     return null;
   }
+}
+
+/** Scrub unsafe legacy keys on every mount, without deleting any scoped draft. */
+export function clearLegacyUnscopedHandoverCache(storage: Storage | null | undefined): void {
+  if (!storage) return;
+  try {
+    const unscoped: string[] = [];
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i);
+      if (key && HANDOVER_SCOPED_KEY_PREFIXES.some(p => key === p || key.startsWith(p)) && !key.includes("::u=")) unscoped.push(key);
+    }
+    // Historical versions also used these generic key names.
+    for (const key of ["ermate_refined_handover_rows", "ermate_refined_handover_meta", "ermate_uncleared_shift_warning"]) unscoped.push(key);
+    unscoped.forEach(k => { try { storage.removeItem(k); } catch { /* storage unavailable */ } });
+  } catch { /* storage unavailable */ }
 }
 
 /**
@@ -768,7 +878,7 @@ export function clearScopedHandoverCache(
       } else if (!k.includes("::u=")) {
         // Also remove any lingering legacy unscoped handover key so it can never leak
         toRemove.push(k);
-      } else if ((!uidTok || k.includes(uidTok)) && (!wsTok || k.includes(wsTok))) {
+      } else if ((!uidTok || k.split("::w=")[0].endsWith(uidTok)) && (!wsTok || k.endsWith(wsTok))) {
         toRemove.push(k);
       }
     }
@@ -796,3 +906,4 @@ export function clearExportedQuickPastePatients<T extends { id: string }>(
   if (exportedSet.size === 0) return list;
   return list.filter((p) => !exportedSet.has(String(p?.id || "").trim()));
 }
+

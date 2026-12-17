@@ -75,7 +75,9 @@ export function formatHandoverWhatsApp(rows: HandoverShareRow[], opts: HandoverS
     if (r.results) out.push(`Results: ${clip(r.results, 160)}`);
     if (r.given && r.given.length) out.push(`Given/Done: ${clip(r.given.join("; "), 160)}`);
     if (r.pending) out.push(`To do: ${clip(r.pending, 180)}`);
-    else if (r.plan) out.push(`Plan: ${clip(r.plan, 200)}`);
+    if (r.plan && (!r.pending || clip(r.plan, 200).toLowerCase() !== clip(r.pending, 180).toLowerCase())) {
+      out.push(`Plan: ${clip(r.plan, 200)}`);
+    }
     if (r.checks) out.push(`Verify: ${clip(r.checks, 140)}`);
   });
 

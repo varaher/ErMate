@@ -2779,7 +2779,7 @@ YOUR CRITICAL GUIDELINES:
 // 5c-3. Handover PDF Generation Endpoint
 app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
   try {
-    const { date, facility, clinician, patients } = req.body;
+    const { date, from, to, time, facility, clinician, patients } = req.body;
 
     const doc = new PDFDocument({ layout: "portrait", size: "A4", margin: 30, bufferPages: true });
 
@@ -2800,8 +2800,16 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
     // Document Header
     doc.fillColor("#0f172a").fontSize(15).font("Helvetica-Bold").text(`${(facility || "EMERGENCY DEPARTMENT").toUpperCase()} - CLINICAL HANDOVER REPORT`, { align: "center" });
     doc.moveDown(0.2);
+    const shiftHeaderParts = [
+      `Facility: ${facility || "Emergency Department"}`,
+      `Handover Author: ${clinician || "Duty Officer"}`,
+      `Date: ${date || new Date().toLocaleDateString()}`,
+      from ? `From: ${from}` : "",
+      to ? `To: ${to}` : "",
+      time ? `Time: ${time}` : "",
+    ].filter(Boolean);
     doc.fillColor("#475569").fontSize(9).font("Helvetica").text(
-      `Facility: ${facility || "Emergency Department"}  |  Handover Author: ${clinician || "Duty Officer"}  |  Date: ${date || new Date().toLocaleDateString()}`,
+      shiftHeaderParts.join("  |  "),
       { align: "center" }
     );
     doc.moveDown(0.3);
@@ -2840,12 +2848,14 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
           : o2Deliv && /not documented/i.test(vitalsBase)
           ? `O2: ${o2Deliv}`
           : vitalsBase;
+        const arrivalVitalsStr = cleanStr(p.arrivalVitals);
         const subheaderStr = [
           erNoStr ? `ER No: ${erNoStr}` : "",
           `Treating Dr: ${treatingDoctor}`,
           `Admitting Cons: ${admittingConsultant}`,
           isPresent(reviewingConsultant) ? `Reviewing Cons: ${reviewingConsultant}` : "",
           `Latest Vitals: ${vitalsWithO2}`,
+          isPresent(arrivalVitalsStr) && arrivalVitalsStr !== vitalsBase ? `Arrival: ${arrivalVitalsStr}` : "",
           isPresent(p.earlierVitals) ? `Earlier: ${cleanStr(p.earlierVitals)}` : "",
         ].filter(Boolean).join("  |  ");
 
@@ -2867,15 +2877,42 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         const invSentText = cleanStr(p.investigationsSent);
         const rawAssess = cleanStr(p.assessment);
         const hasStructuredClinical = Boolean(diagnosisText || differentialsText || abcdeText || secondaryText || devicesText || resultsText || invSentText);
-        const legacyAssessmentText = !hasStructuredClinical && rawAssess && rawAssess !== "Under evaluation" ? rawAssess : "";
-        const doneText = cleanStr(p.planDone) || "None documented";
-        // Never substitute assessment or diagnosis for a pending action
-        const todoText = cleanStr(p.planToBeDone) || "No pending actions documented";
         const progressNotesText = cleanStr(p.progressNotes);
         const dispositionText = cleanStr(p.disposition);
         const bystanderText = cleanStr(p.bystander);
         const alertsText = cleanStr(p.alerts);
         const checksTextVal = cleanStr(p.checks);
+        let distinctAssessmentText = "";
+        let distinctAddendumText = "";
+        if (rawAssess && !/^(?:not\s+(?:yet\s+)?documented|under evaluation|none|—)$/i.test(rawAssess)) {
+          if (!hasStructuredClinical) {
+            distinctAssessmentText = rawAssess;
+          } else {
+            const alreadyEmitted = [
+              diagnosisText, differentialsText, abcdeText, secondaryText,
+              devicesText, resultsText, invSentText, progressNotesText, dispositionText, checksTextVal,
+            ].filter(Boolean).join("\n").toLowerCase();
+            const assessBlock = /(?:^|\n)ASSESSMENT\n([\s\S]*?)(?=\n(?:INVESTIGATION FINDINGS|INVESTIGATIONS LISTED|INITIAL ASSESSMENT|SECONDARY ASSESSMENT|LINES \/ DEVICES|PROGRESS NOTES|DISPOSITION|CHECK BEFORE ACTING|ADDENDUM|$))/i.exec(rawAssess);
+            const addendumBlock = /(?:^|\n)ADDENDUM\n([\s\S]*?)(?=\n[A-Z][A-Z /()-]{3,}\n|$)/.exec(rawAssess);
+            if (assessBlock && cleanStr(assessBlock[1]) && !alreadyEmitted.includes(cleanStr(assessBlock[1]).toLowerCase())) {
+              distinctAssessmentText = cleanStr(assessBlock[1]);
+            } else if (!assessBlock && !addendumBlock) {
+              const filtered = rawAssess
+                .replace(/^\s*PROVISIONAL DIAGNOSIS:[^\n]*\n?/gim, "")
+                .replace(/^\s*Differentials:[^\n]*\n?/gim, "")
+                .trim();
+              if (filtered && !alreadyEmitted.includes(filtered.toLowerCase())) {
+                distinctAssessmentText = filtered;
+              }
+            }
+            if (addendumBlock && cleanStr(addendumBlock[1]) && !alreadyEmitted.includes(cleanStr(addendumBlock[1]).toLowerCase())) {
+              distinctAddendumText = cleanStr(addendumBlock[1]);
+            }
+          }
+        }
+        const doneText = cleanStr(p.planDone) || "None documented";
+        // Never substitute assessment or diagnosis for a pending action
+        const todoText = cleanStr(p.planToBeDone) || "No pending actions documented";
 
         const sections: Array<{ title: string; body: string; titleColor: string; bodyColor?: string }> = [];
         if (isPresent(vitalsTrendText)) sections.push({ title: "Serial Vitals Trend:", body: vitalsTrendText, titleColor: "#334155" });
@@ -2888,7 +2925,8 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         if (isPresent(devicesText)) sections.push({ title: "Lines / Devices / O2:", body: devicesText, titleColor: "#334155" });
         if (isPresent(resultsText)) sections.push({ title: "Investigation Results:", body: resultsText, titleColor: "#0369a1" });
         if (isPresent(invSentText)) sections.push({ title: "Investigations Listed (Result Not Documented):", body: invSentText, titleColor: "#475569" });
-        if (legacyAssessmentText) sections.push({ title: "Clinical Assessment:", body: legacyAssessmentText, titleColor: "#1e293b" });
+        if (distinctAssessmentText) sections.push({ title: "Clinical Assessment:", body: distinctAssessmentText, titleColor: "#1e293b" });
+        if (distinctAddendumText) sections.push({ title: "Addendum:", body: distinctAddendumText, titleColor: "#1e293b" });
         sections.push({ title: "Plan (Done / Treatment Given):", body: doneText, titleColor: "#065f46" });
         sections.push({ title: "Plan (Pending / Action Needed):", body: todoText, titleColor: "#1e40af" });
         if (isPresent(progressNotesText)) sections.push({ title: "Progress Notes / Reassessment:", body: progressNotesText, titleColor: "#334155" });
