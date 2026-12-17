@@ -59,7 +59,7 @@ t("Print as Book opens the booklet dialog", /if \(asBook\) \{ setBookletNotice\(
 t("dialog says: fold each sheet, stack in order, A4 landscape, flip on SHORT edge, no printer Booklet option, 100%", /Fold every sheet in half with its first page outside/.test(view) && /stack the folded sheets in order/.test(view) && /Flip on SHORT edge/.test(view) && /Landscape/.test(view) && /not<\/strong> choose the printer/.test(view) && /100% \/ Actual size/.test(view));
 t("upside-down back option is remembered", /readRotateBack\(\)/.test(view) && /saveRotateBack\(bookletRotateBack\)/.test(view));
 t("booklet uses the on-screen handover cards", /#landscape-handover-sheet-workspace \.print-page \.print-card/.test(view));
-t("post-print clean-up prompt kept for both prints", /afterPrintCleanupPrompt\(\)/.test(view) && /const afterPrintCleanupPrompt[\s\S]{0,500}setShowPostPrintCleanPrompt\(true\)/.test(view));
+t("post-print clean-up prompt kept for both prints", (view.match(/afterPrintCleanupPrompt\(rows\)/g) || []).length === 2 && /const afterPrintCleanupPrompt[\s\S]{0,500}setShowPostPrintCleanPrompt\(true\)/.test(view));
 t("Print as Book button next to the normal one", /id="print-handover-book-btn"/.test(view) && /handlePrintSheet\(true\)/.test(view) && /handlePrintSheet\(false\)/.test(view));
 t("walkthrough tip for the booklet", /feature: "handover-booklet"/.test(tours) && /data-coach="handover-booklet"/.test(view));
 t("normal print CSS unchanged (A4 portrait, binding margins)", /size: A4 portrait;\s*margin: 10mm 12mm;/.test(css) && /@page :left/.test(css));

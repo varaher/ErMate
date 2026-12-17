@@ -2,7 +2,7 @@
  * Triggers browser print with an on-screen toast tip reminding doctors
  * to set 'Flip on Long Edge' for double-sided printing.
  */
-export function triggerPrintWithTip(customTip?: string): void {
+export function triggerPrintWithTip(customTip?: string, beforePrint?: () => boolean): void {
   const tipText = customTip || "Tip: For double-sided printing, select 'Flip on Long Edge' in printer settings";
 
   // Remove any existing print tip toast
@@ -47,6 +47,7 @@ export function triggerPrintWithTip(customTip?: string): void {
 
   // Allow DOM to render the toast before opening the blocking browser print dialog
   setTimeout(() => {
+    if (beforePrint && !beforePrint()) { toast.remove(); return; }
     window.print();
     // Keep visible for ~3.5 seconds total
     setTimeout(() => {

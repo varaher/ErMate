@@ -21,7 +21,7 @@ export interface PrintRow {
   complaints?: string; history?: string; allergies?: string;
   diagnosis?: string; differentials?: string; abcde?: string; secondaryAssessment?: string;
   devices?: string; results?: string; investigationsSent?: string; progressNotes?: string;
-  disposition?: string; checks?: string; alerts?: string;
+  disposition?: string; checks?: string; alerts?: string; reviewWarning?: string;
   assessment?: string; planDone?: string; planToBeDone?: string; bystander?: string;
 }
 export interface PrintMeta { date: string; from: string; to: string; time: string; }
@@ -278,7 +278,7 @@ export function estimateHybridHeight(r: PrintRow): number {
   const [bl, br] = twoColumnBlocks(buildUnifiedBandText(r));
   const halfChars = Math.floor(((CONTENT_PX - 16) / 2 - 16) / CHAR_PX);
   const band = Math.max(lineCount(bl, halfChars), lineCount(br, halfChars));
-  return Math.ceil(max * LINE_PX + PAD_PX + band * LINE_PX + PAD_PX + 16);
+  return Math.ceil(max * LINE_PX + PAD_PX + band * LINE_PX + PAD_PX + 16 + (r.reviewWarning ? LINE_PX * 2 : 0));
 }
 
 /** Packs patients onto sheets by estimated height. A patient taller than a sheet gets its own sheet and flows over. Order never changes. */
@@ -342,6 +342,7 @@ export function patientRowsHtml(r: PrintRow): string {
             <tr>
               <td colspan="6" style="${TD}background-color:#fcfcfd;border-top:1px dashed #6b7280;">
                 <div style="font-size:7.5pt;font-weight:bold;text-transform:uppercase;letter-spacing:1px;color:#4f46e5;margin-bottom:3px;">Provisional diagnosis / Initial assessment note &mdash; ${esc(r.bed || "Bed not set")}</div>
+                ${r.reviewWarning ? paragraphsHtml(r.reviewWarning) : ""}
                 ${bandColumnsHtml(bandText)}
               </td>
             </tr>`;

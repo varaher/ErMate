@@ -9,12 +9,14 @@ interface Props {
   /** The message that will be sent, as the doctor will see it in WhatsApp. */
   text: string;
   onClose: () => void;
+  /** Optional per-consumer approval gate before the actual handoff. */
+  onRequestOpen?: (send: (text: string) => Promise<void>) => void;
   /** Optional controls (for example the hide-names switch). */
   children?: React.ReactNode;
 }
 
 /** Preview and hand-off to the doctor's own WhatsApp. ErMate sends nothing itself. */
-export default function ShareWhatsAppDialog({ title, reminder, text, onClose, children }: Props) {
+export default function ShareWhatsAppDialog({ title, reminder, text, onClose, onRequestOpen, children }: Props) {
   const [result, setResult] = useState<"link" | "copied" | "failed" | null>(null);
 
   useEffect(() => {
@@ -42,7 +44,11 @@ export default function ShareWhatsAppDialog({ title, reminder, text, onClose, ch
         <div className="flex gap-2">
           <button
             type="button"
-            onClick={async () => setResult(await openWhatsApp(text))}
+            onClick={() => {
+              const send = async (message: string) => setResult(await openWhatsApp(message));
+              if (onRequestOpen) onRequestOpen(send);
+              else void send(text);
+            }}
             className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
             data-testid="share-whatsapp-open"
           >

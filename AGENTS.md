@@ -45,6 +45,17 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-16] — ErMate: Handover Stale-Export Warning Retention & WhatsApp Default Restoration (`6aafc04` cherry-picked onto `df590e9`)
+- **Cherry-picked `varaher/ErMate` branch `handover-stale-export-whatsapp-2d8a1af` (`6aafc043105f3a027b1b70a8cd7b2e1abe44d49f`) cleanly onto `df590e93a4e7f5073c353d43aa06fd3e0a9c13fd` (cherry-pick SHA `37f416ec44bcddc494931d47e7e817e75dbbeaa9`, 13 files, zero conflicts)**:
+- **Stale-Patient Export Retention & Confirmation Gate (`src/utils/handoverSnapshot.ts`, `src/components/HandoverView.tsx`, `src/utils/handoverCanonical.ts`, `src/utils/handoverModel.ts`, `src/utils/handoverPrintHtml.ts`, `src/utils/handoverLog.ts`, `src/utils/printWithTip.ts`, `server.ts`)**:
+  - Updated `H4-03` stale-export policy: `getActiveExportRows` retains all eligible reviewed rows (never dropping updated records) and marks derived export copies with `STALE_HANDOVER_WARNING` (`"⚠ Record updated after this sheet was reviewed — verify"`) without mutating reviewed snapshot data.
+  - `requestHandoverExport` gates PDF, Word, Print, Booklet, Copy, WhatsApp, and Log Handover outputs: lists affected beds in `data-testid="handover-stale-export-beds"` with `"Refresh these patients now"` or `"Export with warning marks"`, and prompts `"No patients to export..."` when empty.
+  - Propagated `reviewWarning` cleanly through PDF (`server.ts` vector warning + text), Word/Print/Booklet (`handoverPrintHtml.ts`), Plain Text (`handoverModel.ts`), WhatsApp (`whatsappShare.ts`), and versioned handoff logging (`handoverLog.ts`).
+- **WhatsApp Formatter Default Compatibility (`src/utils/whatsappShare.ts`, `src/components/HandoverView.tsx`, `src/components/ShareWhatsAppDialog.tsx`)**:
+  - Restored `Given:` label and comma separator as the shared default in `formatHandoverWhatsApp`; enabled `Given/Done:` with semicolon separator via ER Handover-only `givenDoneLabel: true`.
+- **Verification (`TZ=Asia/Kolkata`)**:
+  - Verified `verify_handover_stale_export.ts` (3 patients retained across registry & quickpaste, exactly 1 marked stale, WhatsApp default + ER opt-in, source wiring), all **13/13** `verify_handover_*.ts` suites, unchanged `verify_whatsapp_share.ts` (`ALL PASS`), `npx tsc --noEmit -p .`, and `npx vite build` (exit 0). Release decision remains **HOLD** with Firebase emulator, two-account isolation, multi-device concurrency, browser print cancellation, physical printing, and actual export artifact verification marked **NOT RUN**.
+
 ### [2026-12-16] — ErMate: Handover `d7cae52` Integration & H4-03–H4-10 Residual Clinical Gate Closure
 - **Integrated `varaher/ErMate` commit `d7cae52` (`handover-r21-r25-860ee2d`) cleanly against `860ee2d`**:
   - Zero merge conflicts; preserved original `R01–R25` and `H4-01–H4-11` audit numbering in `HANDOVER_STABILIZATION_LOG.md`, leaving unrelated modules, `firestore.rules`, and `src/types.ts` untouched.

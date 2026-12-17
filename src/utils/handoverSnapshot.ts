@@ -66,8 +66,32 @@ export interface HandoverSnapshotState {
   updatedAt: string;
 }
 
+export const STALE_HANDOVER_WARNING = "⚠ Record updated after this sheet was reviewed — verify";
+
+/** Mark the export copy, never mutate the stored reviewed row. */
+export function markHandoverRowForExport(row: HandoverTableRow, stale: boolean): HandoverTableRow {
+  if (stale) return { ...row, reviewWarning: STALE_HANDOVER_WARNING };
+  if (row.reviewWarning === undefined) return row;
+  const { reviewWarning: _warning, ...reviewed } = row;
+  return reviewed;
+}
+
 const TRACKED_DIFF_FIELDS: Array<{ field: keyof HandoverTableRow; label: string }> = [
+  { field: "bed", label: "Bed" },
+  { field: "name", label: "Patient name" },
+  { field: "ageGender", label: "Age / sex" },
+  { field: "erNo", label: "ER number" },
+  { field: "arrivalTime", label: "Arrival time" },
+  { field: "stayDuration", label: "Stay duration" },
   { field: "vitals", label: "Latest vitals" },
+  { field: "arrivalVitals", label: "Arrival vitals" },
+  { field: "earlierVitals", label: "Earlier vitals" },
+  { field: "vitalsTrend", label: "Vital trends" },
+  { field: "assessment", label: "Assessment narrative" },
+  { field: "chronologicalNotes", label: "Chronological notes" },
+  { field: "sampleHomeMeds", label: "Home medications" },
+  { field: "sampleLastMeal", label: "Last meal" },
+  { field: "doctor", label: "Doctor" },
   { field: "o2Delivery", label: "Oxygen delivery" },
   { field: "allergies", label: "Allergies" },
   { field: "allergyStatus", label: "Allergy status" },
@@ -265,16 +289,19 @@ export function reconcileHandoverSnapshot(
     const curRev = fresh?.sourceRevision || "";
     if (fresh && curRev && prevRev && curRev !== prevRev) {
       const changedFields = computeRowDiffs(row, fresh);
-      if (changedFields.length > 0) {
-        staleRowIds.push(row.id);
-        staleDiffs.push({
-          rowId: row.id,
-          bed: row.bed || fresh.bed || "Bed not set",
-          previousRevision: prevRev,
-          currentRevision: curRev,
-          changedFields,
-        });
-      }
+      // A source revision can change without a displayed field changing. Never
+      // silently treat that source as reviewed; the clinician can refresh or keep it.
+      if (!changedFields.length) changedFields.push({
+        field: "sourceRevision", label: "Source record", reviewedValue: "Previously reviewed", freshValue: "Updated since review",
+      });
+      staleRowIds.push(row.id);
+      staleDiffs.push({
+        rowId: row.id,
+        bed: row.bed || fresh.bed || "Bed not set",
+        previousRevision: prevRev,
+        currentRevision: curRev,
+        changedFields,
+      });
     }
   }
 
@@ -297,6 +324,7 @@ export function reconcileHandoverSnapshot(
 /**
  * Resolves the authoritative rows for active final outputs (Word, PDF, Print, Booklet, Plain Text, Clipboard, WhatsApp).
  *  - If snapshot is initialized: strictly uses `snapshot.rows`, EXCLUDING `removedIds` AND `departedRowIds`.
+ *    Stale reviewed rows are retained and carry the mandatory export warning.
  *    Intentionally empty (`rows: []`) returns `[]` — never resurrects fresh rows!
  *  - If snapshot is NOT yet initialized: uses `freshRows` filtered to `eligibleIds` and excluding `removedIds`.
  *  - Strict source isolation: never leaks another source's rows.
@@ -319,17 +347,16 @@ export function getActiveExportRows(
         eligibleSet.has(r.id) &&
         !removedSet.has(r.id)
     );
-    return sortRowsByBedNumber(cleanFresh);
+    return sortRowsByBedNumber(cleanFresh.map(r => markHandoverRowForExport(r, false)));
   }
 
   const active = reconciled.rows.filter(
     (r) =>
       (!r.sourceType || r.sourceType === reconciled.sourceType || r.sourceType === "manual") &&
       !removedSet.has(r.id) &&
-      !departedSet.has(r.id) &&
-      !staleSet.has(r.id)
+      !departedSet.has(r.id)
   );
-  return sortRowsByBedNumber(active);
+  return sortRowsByBedNumber(active.map(r => markHandoverRowForExport(r, staleSet.has(r.id))));
 }
 
 /** Removes a patient card from the reviewed snapshot and records a tombstone in `removedIds`. */

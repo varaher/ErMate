@@ -1557,6 +1557,7 @@ export function formatHandoverPlainText(
     bystander?: string;
     checks?: string;
     alerts?: string;
+    reviewWarning?: string;
     treatingPhysician?: string;
     admittingConsultant?: string;
     reviewingConsultant?: string;
@@ -1580,6 +1581,7 @@ export function formatHandoverPlainText(
     ].filter(Boolean).join(" · ");
 
     const linesOut: string[] = [identity];
+    if (r.reviewWarning) linesOut.push(r.reviewWarning);
     const add = (label: string, val: unknown) => {
       const t = clean(val);
       if (t && !/^(?:not\s+(?:yet\s+)?documented|none|—)$/i.test(t)) linesOut.push(`  ${label}: ${t.replace(/\n+/g, "\n    ")}`);
