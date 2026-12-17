@@ -91,11 +91,25 @@ export default defineConfig(() => {
     },
     server: {
       hmr: process.env.DISABLE_HMR !== 'true',
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              ignored: [
+                '**/dist/**',
+                '**/build/**',
+                '**/verify_*.ts',
+                '**/.aistudio/**',
+                '**/node_modules/**',
+                '**/.git/**',
+              ],
+            },
     },
     build: {
       outDir: 'dist',
       emptyOutDir: true,
+      reportCompressedSize: false,
+      chunkSizeWarningLimit: 2000,
       rollupOptions: {
         // Two bundled app entries: the doctors' app (served at /app/) and the admin portal (served at /admin).
         // The public landing page at / is served verbatim from public/index.html -> dist/index.html.
@@ -111,6 +125,8 @@ export default defineConfig(() => {
               if (id.includes('firebase')) return 'vendor_firebase';
               if (id.includes('docx')) return 'vendor_docx';
               if (id.includes('pdfkit')) return 'vendor_pdf';
+              if (id.includes('pptxgenjs') || id.includes('jszip')) return 'vendor_pptx';
+              if (id.includes('react-dom') || id.includes('/react/') || id.includes('scheduler')) return 'vendor_react';
               return 'vendor';
             }
           }
