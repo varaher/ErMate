@@ -20,6 +20,7 @@ export interface HandoverShareRow {
   pending?: string;
   plan?: string;
   checks?: string;
+  reviewWarning?: string;
 }
 
 export interface HandoverShareOptions {
@@ -27,6 +28,8 @@ export interface HandoverShareOptions {
   clinician?: string;
   hideNames: boolean;
   when?: Date;
+  /** ER HandoverView only; other consumers keep the original Given: label and comma separator. */
+  givenDoneLabel?: boolean;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -63,6 +66,7 @@ export function formatHandoverWhatsApp(rows: HandoverShareRow[], opts: HandoverS
       cleanName,
     ].filter(Boolean).join(" · ");
     out.push(title);
+    if (r.reviewWarning) out.push(r.reviewWarning);
     if (r.critical && r.critical.length) out.push(`*CRITICAL:* ${r.critical.map((c) => clip(c, 60)).join("; ")}`);
     if (r.headline) out.push(clip(r.headline, 160));
     if (r.differentials) out.push(`Diff: ${clip(r.differentials, 120)}`);
@@ -73,7 +77,7 @@ export function formatHandoverWhatsApp(rows: HandoverShareRow[], opts: HandoverS
       out.push(`O2: ${clip(r.o2Delivery, 60)}`);
     }
     if (r.results) out.push(`Results: ${clip(r.results, 160)}`);
-    if (r.given && r.given.length) out.push(`Given/Done: ${clip(r.given.join("; "), 160)}`);
+    if (r.given && r.given.length) out.push(`${opts.givenDoneLabel ? "Given/Done:" : "Given:"} ${clip(r.given.join(opts.givenDoneLabel ? "; " : ", "), 160)}`);
     if (r.pending) out.push(`To do: ${clip(r.pending, 180)}`);
     if (r.plan && (!r.pending || clip(r.plan, 200).toLowerCase() !== clip(r.pending, 180).toLowerCase())) {
       out.push(`Plan: ${clip(r.plan, 200)}`);

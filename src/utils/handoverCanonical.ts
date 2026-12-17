@@ -91,6 +91,8 @@ export interface HandoverTableRow {
   sourceType?: "registry" | "quickpaste" | "manual";
   sourceCaseId?: string;
   sourceRevision?: string;
+  /** Derived for export only; never written into the reviewed clinical record. */
+  reviewWarning?: string;
   clinicianEditedFields?: string[];
   lastReviewedAt?: string;
 }

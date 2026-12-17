@@ -1,8 +1,9 @@
 // R25: a clinical receipt is bound to a reviewed snapshot and designated recipient.
 // This is a handover-specific extension of the legacy App HandoverRecord contract.
 import type { HandoverRecord } from "../types";
-import type { HandoverSnapshotState } from "./handoverSnapshot";
+import { markHandoverRowForExport, type HandoverSnapshotState } from "./handoverSnapshot";
 import type { HandoverTableRow } from "./handoverCanonical";
+import { isBedOnlyName } from "./handoverModel";
 
 export interface HandoverClinician {
   uid: string;
@@ -48,10 +49,12 @@ export function isVersionedHandoverLog(record: HandoverRecord): record is Versio
 export function assertReviewedForLog(snapshot: HandoverSnapshotState, rows: HandoverTableRow[], senderUid: string): void {
   if (!senderUid || snapshot.ownerUid !== senderUid || snapshot.sourceType !== "registry" ||
       !snapshot.initialized || !snapshot.snapshotId || /-(?:legacy|remote)$/.test(snapshot.snapshotId) || !Number.isInteger(snapshot.version) || snapshot.version < 1 ||
-      snapshot.staleRowIds.length || snapshot.departedRowIds.length || !rows.length ||
+      snapshot.departedRowIds.length || !rows.length ||
       rows.length !== snapshot.rows.length ||
-      rows.some(row => !snapshot.rows.some(reviewed => reviewed.id === row.id && JSON.stringify(reviewed) === JSON.stringify(row)))) {
-    throw new Error("Generate and review the current handover sheet before logging it. Resolve changed or departed patients first.");
+      new Set(rows.map(row => row.id)).size !== rows.length ||
+      rows.some(row => !snapshot.rows.some(reviewed => reviewed.id === row.id &&
+        JSON.stringify(markHandoverRowForExport(reviewed, snapshot.staleRowIds.includes(row.id))) === JSON.stringify(row)))) {
+    throw new Error("Generate and review the current handover sheet before logging it. Changed patients must carry warning marks; resolve departed patients first.");
   }
 }
 
@@ -59,6 +62,10 @@ export async function reviewedHandoverDigest(snapshot: HandoverSnapshotState, ro
   const payload = JSON.stringify({ snapshotId: snapshot.snapshotId, version: snapshot.version, source: snapshot.sourceType, shiftMeta: snapshot.shiftMeta, rows });
   const hash = await globalThis.crypto.subtle.digest("SHA-256", new TextEncoder().encode(payload));
   return Array.from(new Uint8Array(hash), n => n.toString(16).padStart(2, "0")).join("");
+}
+
+export function formatHandoverLogPatientsText(rows: HandoverTableRow[]): string {
+  return rows.map(r => `${r.bed}${!isBedOnlyName(r.name) ? ` ${r.name}` : ""} (${r.triage ? String(r.triage).split(" ")[0] : "Active"} - ${r.diagnosis && !/^not documented$/i.test(r.diagnosis) ? r.diagnosis : r.complaints})${r.reviewWarning ? ` ${r.reviewWarning}` : ""}`).join(", ");
 }
 
 export function buildVersionedHandoverRecord(input: {
@@ -76,7 +83,10 @@ export function buildVersionedHandoverRecord(input: {
   return {
     id, senderUid: sender.uid, senderName: sender.name, senderEmail: sender.email,
     receivingClinicianUid: recipient.uid, receivingClinicianName: recipient.name, receivingClinicianEmail: recipient.email,
-    timestamp: iso(serverIso), hospital, caseCount: rows.length, patientsText,
+    timestamp: iso(serverIso), hospital, caseCount: rows.length,
+    // A stale receipt always carries the per-patient marks, even if a caller
+    // supplies an old summary string. The digest also binds the marked rows.
+    patientsText: rows.some(row => row.reviewWarning) ? formatHandoverLogPatientsText(rows) : patientsText,
     snapshotId: snapshot.snapshotId, snapshotVersion: snapshot.version, snapshotDigest: digest,
     reviewedPatientIds: rows.map(row => row.id),
     acknowledgmentState: "pending", acknowledgedUid: null, acknowledgedTime: "",

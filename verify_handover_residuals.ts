@@ -2,7 +2,7 @@
 // These assert the desired safe behavior, not the currently observed defects.
 // Failing checks deliberately block clinical release; no test is skipped or inverted.
 import assert from "node:assert/strict";
-import { createHandoverSnapshotFromRows, reconcileHandoverSnapshot, getActiveExportRows, mergeRemoteSnapshot, canApplyAiSuggestionToSnapshot, hydrateSnapshotFromFirestoreDoc, updateRowFieldInSnapshot, removeRowFromSnapshot } from "./src/utils/handoverSnapshot";
+import { createHandoverSnapshotFromRows, reconcileHandoverSnapshot, getActiveExportRows, STALE_HANDOVER_WARNING, mergeRemoteSnapshot, canApplyAiSuggestionToSnapshot, hydrateSnapshotFromFirestoreDoc, updateRowFieldInSnapshot, removeRowFromSnapshot } from "./src/utils/handoverSnapshot";
 import { classifyMedications, buildCanonicalInvestigations, extractLatestVitalsFromCase, formatHandoverPlainText } from "./src/utils/handoverModel";
 import { buildCanonicalQuickPasteRow } from "./src/utils/handoverCanonical";
 import { formatHandoverWhatsApp } from "./src/utils/whatsappShare";
@@ -22,9 +22,14 @@ test("H4-01: foreign versioned merge/hydration rejected", () => {
   assert.equal(mergeRemoteSnapshot(snapshot, foreign).winner, "local");
   assert.equal(hydrateSnapshotFromFirestoreDoc({ snapshots: { registry: foreign } }, "registry", "user-A", "hospital-A", "16/12/2026"), null);
 });
-test("H4-03: stale reviewed row must not silently export", () => {
+test("H4-03: stale reviewed row remains in export with an explicit verification warning", () => {
   assert.deepEqual(rec.staleRowIds, ["A"]);
-  assert.ok(!getActiveExportRows(rec, [fresh], ["A"]).some(r => r.id === "A" && r.vitals === "HR 110"));
+  const exported = getActiveExportRows(rec, [fresh], ["A"]);
+  assert.equal(exported.length, 1);
+  assert.equal(exported[0].id, "A");
+  assert.equal(exported[0].vitals, "HR 110");
+  assert.equal(exported[0].reviewWarning, STALE_HANDOVER_WARNING);
+  assert.equal(rec.rows[0].reviewWarning, undefined, "Warning must not mutate reviewed clinical data");
 });
 test("H4-03: allergy-only change flagged", () => {
   assert.deepEqual(reconcileHandoverSnapshot(snapshot, [{ ...row, allergies: "Penicillin", sourceRevision: "r2" }], ["A"]).staleRowIds, ["A"]);

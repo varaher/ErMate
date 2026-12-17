@@ -13,6 +13,7 @@ import {
   createHandoverSnapshotFromRows,
   reconcileHandoverSnapshot,
   getActiveExportRows,
+  STALE_HANDOVER_WARNING,
   removeRowFromSnapshot,
   updateRowFieldInSnapshot,
   addManualRowToSnapshot,
@@ -28,7 +29,7 @@ import {
   clearLegacyUnscopedHandoverCache,
   clearExportedQuickPastePatients,
 } from "../utils/handoverSnapshot";
-import { assertReviewedForLog, buildVersionedHandoverRecord, canAcknowledgeHandover, isVersionedHandoverLog, newHandoverLogId, reviewedHandoverDigest, type VersionedHandoverRecord } from "../utils/handoverLog";
+import { assertReviewedForLog, formatHandoverLogPatientsText, buildVersionedHandoverRecord, canAcknowledgeHandover, isVersionedHandoverLog, newHandoverLogId, reviewedHandoverDigest, type VersionedHandoverRecord } from "../utils/handoverLog";
 import { getHandoverServerIso, persistHandoverAcknowledgment, persistVersionedHandover, resolveHandoverRecipient } from "../utils/handoverLogPersistence";
 import { paginateHybrid, buildHandoverWordDocument } from "../utils/handoverPrintHtml";
 import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, formatAssessmentBlocks, parseAssessmentBlocks, isExamFragment, isNarrativeFragment, isPlanInstruction, vitalsOnly, extractBystanderUpdate, extractBystanderUpdates, collectRefinementSuggestions, acceptSuggestion, extractHandoverIdentity, isFeverTemperature, documentedDiagnosisFrom, isAssessmentFragment, isDurationHistory, applyRefinedRows, labResultsFrom, doneToDoText, isEmptyDoneToDo, detectHandoverChecks, checksText, buildHandoverFacts, abcdeFrom, allergyFrom, splitLegacyAssessment, vitalTiles, withImplausibleVitals } from "../utils/handoverAssessment";
@@ -1643,8 +1644,9 @@ function extractLatestVitalsWithTime(
     return { formattedAssessment, alertsList, planDoneLabsText, pendingLabsList, fullInvText };
   }
 
-  const getRegistryRows = (): HandoverTableRow[] => {
-    const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id));
+  const getRegistryRows = (includeReviewed = false): HandoverTableRow[] => {
+    const reviewed = includeReviewed ? new Set(snapshotsBySource.registry.rows.map(r => r.id)) : new Set<string>();
+    const selectedCases = handoverCases.filter(c => selectedRegistryIds.includes(c.id) || reviewed.has(c.id));
     const rows = selectedCases.map((c) => {
       // Canonical pure builder guarantees identical Registry data across screen, Word, PDF, Booklet, Text & WhatsApp
       // (delegating readCasePlan(c), readInitialAssessment(c), classifyMedications(c.treatments, c.notes), c.investigationResults, c.investigationsOrdered, vitalsHistory, o2Delivery, HOPI, Events (SAMPLE E), INITIAL ASSESSMENT, LINES / DEVICES / O2, PROGRESS NOTES / REASSESSMENT, Secondary assessment, ADDENDUM).
@@ -1664,8 +1666,9 @@ function extractLatestVitalsWithTime(
     return sortRowsByBedNumber(rows);
   };
 
-  const getQuickPasteRows = (): HandoverTableRow[] => {
-    const selected = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id));
+  const getQuickPasteRows = (includeReviewed = false): HandoverTableRow[] => {
+    const reviewed = includeReviewed ? new Set(snapshotsBySource.quickpaste.rows.map(r => r.id)) : new Set<string>();
+    const selected = quickPasteList.filter(qp => selectedQuickPasteIds.includes(qp.id) || reviewed.has(qp.id));
     const rows = selected.map((qp) => {
       // Canonical Quick Paste builder enforces positive completion evidence, full pending merge, and all bystander updates.
       const built = buildCanonicalQuickPasteRow(qp);
@@ -1682,9 +1685,9 @@ function extractLatestVitalsWithTime(
 
   /** Reconciled authoritative snapshot for each source (detects stale source updates & departed patients without silent overwrite). */
   const reconciledSnapshots = useMemo(() => {
-    const regFresh = getRegistryRows();
+    const regFresh = getRegistryRows(true);
     const regEligibleIds = handoverCases.map((c) => c.id);
-    const qpFresh = getQuickPasteRows();
+    const qpFresh = getQuickPasteRows(true);
     const qpEligibleIds = quickPasteList.map((qp) => qp.id);
     return {
       registry: reconcileHandoverSnapshot(snapshotsBySource.registry, regFresh, regEligibleIds, { externalRemovedIds: removedHandoverIds }),
@@ -1704,12 +1707,76 @@ function extractLatestVitalsWithTime(
     return getActiveExportRows(reconciledSnapshots.quickpaste, reconciledSnapshots.qpFresh, reconciledSnapshots.qpEligibleIds);
   };
 
+  // Every final output shares one gate. A warning is a derived export annotation,
+  // not a change to the reviewed record. The modal reads current rows, so it
+  // cannot approve a different set of beds from the ones the doctor sees.
+  type ApprovedExport = (rows: HandoverTableRow[], snapshot: HandoverSnapshotState) => void | Promise<void>;
+  const [pendingExport, setPendingExport] = useState<{ type: HandoverSourceType; run: ApprovedExport } | null>(null);
+  const noExportRows = () => window.alert("No patients to export. Add or select patients on the handover sheet.");
+  const requestHandoverExport = (type: HandoverSourceType, run: ApprovedExport) => {
+    const rows = getResolvedHandoverRows(type);
+    if (!rows.length) { noExportRows(); return; }
+    if (rows.some(row => row.reviewWarning)) {
+      setPendingExport({ type, run });
+      return;
+    }
+    void run(rows, reconciledSnapshots[type]);
+  };
+
+  const renderHandoverExportConfirmation = () => {
+    if (!pendingExport) return null;
+    const { type, run } = pendingExport;
+    const rows = getResolvedHandoverRows(type);
+    const staleRows = rows.filter(row => row.reviewWarning);
+    return (
+      <div className="fixed inset-0 z-[10001] bg-slate-950/70 flex items-center justify-center p-4 no-print"
+           role="dialog" aria-modal="true" aria-labelledby="stale-export-title" data-testid="handover-export-confirm">
+        <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 p-5 shadow-xl space-y-3">
+          <h3 id="stale-export-title" className="font-bold text-amber-800 dark:text-amber-200">Records updated after review</h3>
+          {staleRows.length > 0 ? <>
+            <p className="text-sm">These patients' records changed after review. All patients remain in the export, with a warning on the changed records.</p>
+            <ul className="list-disc pl-5 text-sm font-semibold" data-testid="handover-stale-export-beds">
+              {staleRows.map(row => <li key={row.id}>{row.bed || "Bed not set"}</li>)}
+            </ul>
+            <p className="text-xs text-slate-600 dark:text-slate-300">Refreshing replaces these reviewed rows with the current source records. Review them before exporting again.</p>
+          </> : <p className="text-sm">{rows.length ? "No changed patients remain. You can export the current sheet." : "No patients to export."}</p>}
+          <button type="button" disabled={!staleRows.length}
+            className="w-full p-2 rounded-lg bg-indigo-600 text-white text-sm font-bold disabled:opacity-50"
+            onClick={() => {
+              const fresh = type === "registry" ? reconciledSnapshots.regFresh : reconciledSnapshots.qpFresh;
+              const freshById = new Map(fresh.map(row => [row.id, row]));
+              commitSnapshotUpdate(type, prev => staleRows.reduce((next, row) => {
+                const updated = freshById.get(row.id);
+                return updated ? acceptSourceUpdateForRow(next, row.id, updated) : next;
+              }, prev));
+              setPendingExport(null);
+              setWaShare(null);
+              setShowBookletDialog(false);
+              setShowPrintReport(false);
+              setActiveSheetSource(type);
+              setIsViewingSheet(true);
+            }}>Refresh these patients now</button>
+          <button type="button" disabled={!rows.length}
+            className="w-full p-2 rounded-lg bg-amber-600 text-white text-sm font-bold disabled:opacity-50"
+            onClick={() => {
+              setPendingExport(null);
+              if (!rows.length) { noExportRows(); return; }
+              void run(rows, reconciledSnapshots[type]);
+            }}>{staleRows.length ? "Export with warning marks" : "Export current sheet"}</button>
+          <button type="button" className="w-full p-2 rounded-lg border text-sm font-bold" onClick={() => setPendingExport(null)}>Cancel</button>
+        </div>
+      </div>
+    );
+  };
+
+  const latestExportState = useRef({ reconciledSnapshots, getResolvedHandoverRows, isViewingSheet, activeSheetSource });
+  latestExportState.current = { reconciledSnapshots, getResolvedHandoverRows, isViewingSheet, activeSheetSource };
   const currentRegistryForLog = useRef(reconciledSnapshots.registry);
   currentRegistryForLog.current = reconciledSnapshots.registry;
   const assertLogSession = () => {
     if (!mountedForLogRef.current || auth.currentUser?.uid !== ownerUid) throw new Error("Your Handover session changed.");
   };
-  const handleLogReviewedHandover = async () => {
+  const handleLogReviewedHandover = () => requestHandoverExport("registry", async (rows, snapshot) => {
     if (logBusyRef.current) return;
     logBusyRef.current = true;
     setHandoverLogBusy(true);
@@ -1717,8 +1784,6 @@ function extractLatestVitalsWithTime(
     setHandoverLoggedSuccess(false);
     try {
       assertLogSession();
-      const snapshot = currentRegistryForLog.current;
-      const rows = getResolvedHandoverRows("registry");
       assertReviewedForLog(snapshot, rows, ownerUid);
       const { hospital, recipient } = await resolveHandoverRecipient(ownerUid, handoverRecipientEmail);
       if (hospital !== workspaceScope || snapshot.workspaceScope !== workspaceScope) throw new Error("The handover belongs to a different workspace.");
@@ -1727,10 +1792,12 @@ function extractLatestVitalsWithTime(
       assertLogSession();
       const latest = currentRegistryForLog.current;
       assertReviewedForLog(latest, rows, ownerUid);
-      if (latest.snapshotId !== snapshot.snapshotId || latest.version !== snapshot.version || JSON.stringify(latest.shiftMeta) !== JSON.stringify(snapshot.shiftMeta)) throw new Error("The reviewed sheet changed. Review it and retry.");
+      if (latest.snapshotId !== snapshot.snapshotId || latest.version !== snapshot.version ||
+          JSON.stringify(latest.shiftMeta) !== JSON.stringify(snapshot.shiftMeta) ||
+          JSON.stringify(latest.staleDiffs) !== JSON.stringify(snapshot.staleDiffs)) throw new Error("The reviewed sheet changed. Review it and retry.");
       const user = auth.currentUser!;
       const sender = { uid: user.uid, name: profile.name.startsWith("Dr.") ? profile.name : "Dr. " + profile.name, email: user.email || "" };
-      const patientsText = rows.map(r => `${r.bed}${!isBedOnlyName(r.name) ? ` ${r.name}` : ""} (${r.triage ? String(r.triage).split(" ")[0] : "Active"} - ${r.diagnosis && !/^not documented$/i.test(r.diagnosis) ? r.diagnosis : r.complaints})`).join(", ");
+      const patientsText = formatHandoverLogPatientsText(rows);
       const record = buildVersionedHandoverRecord({ id: newHandoverLogId(), serverIso: timestamp, sender, recipient, hospital, snapshot, rows, digest, patientsText });
       // The parent Firestore listener receives the saved record. Do not use the
       // generic optimistic array setter or show success before persistence.
@@ -1744,7 +1811,7 @@ function extractLatestVitalsWithTime(
       logBusyRef.current = false;
       if (mountedForLogRef.current) setHandoverLogBusy(false);
     }
-  };
+  });
   const handleAcknowledgeHandover = async (record: VersionedHandoverRecord) => {
     if (logBusyRef.current) return;
     logBusyRef.current = true;
@@ -1935,11 +2002,10 @@ function extractLatestVitalsWithTime(
     setIsViewingSheet(true);
   };
 
-  const handleDownloadWordDirect = async (type: "registry" | "quickpaste") => {
-    const resolvedRows = sortRowsByBedNumber(getResolvedHandoverRows(type));
-    if (resolvedRows.length === 0) return;
+  const handleDownloadWordDirect = (type: "registry" | "quickpaste") => requestHandoverExport(type, rows => {
+    const resolvedRows = sortRowsByBedNumber(rows);
     const pages = paginateHybrid(resolvedRows);
-    if (pages.length === 0) return;
+    if (pages.length === 0) { noExportRows(); return; }
     void paginateLegacyTableRows;
     const fullHtml = buildHandoverWordDocument(pages, hospitalName, handoverMeta);
     const blob = new Blob(['\ufeff' + fullHtml], { type: "application/msword;charset=utf-8" });
@@ -1951,7 +2017,7 @@ function extractLatestVitalsWithTime(
     link.click();
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
-  };
+  });
 
 
   // Card V3: one header + edit toggle per section, and one editable text cell.
@@ -2378,18 +2444,20 @@ function extractLatestVitalsWithTime(
   };
 
   const handleCopyText = (key: string, text: string) => {
-    navigator.clipboard.writeText(styledCopy(text)).then(() => {
+    // Preserve the exact marker even when the clinician uses a different writing style.
+    const copyText = text.split(STALE_HANDOVER_WARNING).map(styledCopy).join(STALE_HANDOVER_WARNING);
+    navigator.clipboard.writeText(copyText).then(() => {
       setCopiedState(prev => ({ ...prev, [key]: true }));
       setTimeout(() => {
         setCopiedState(prev => ({ ...prev, [key]: false }));
       }, 2000);
-    });
+    }).catch(() => window.alert("Could not copy the handover. Please retry."));
   };
 
-  const handleDownloadHandoverPdf = async (type: "registry" | "quickpaste") => {
+  const handleDownloadHandoverPdf = async (type: "registry" | "quickpaste", approvedRows: HandoverTableRow[]) => {
     try {
-      const resolvedRows = sortRowsByBedNumber(getResolvedHandoverRows(type));
-      if (resolvedRows.length === 0) return;
+      const resolvedRows = sortRowsByBedNumber(approvedRows);
+      if (resolvedRows.length === 0) { noExportRows(); return; }
       const exportedIds = resolvedRows.map((r) => r.id);
       const patientList = resolvedRows.map((r) => ({
         id: r.id,
@@ -2426,6 +2494,7 @@ function extractLatestVitalsWithTime(
         bystander: r.bystander || "",
         checks: r.checks || "",
         alerts: r.alerts || "",
+        reviewWarning: r.reviewWarning || "",
       }));
 
       const response = await authenticatedFetch("/api/handover/pdf", {
@@ -2464,16 +2533,16 @@ function extractLatestVitalsWithTime(
       setShowPostPrintCleanPrompt(true);
     } catch (err) {
       console.error("[Handover PDF Download Error]", err);
-      triggerPrintWithTip();
+      window.alert("Could not export the handover PDF. Please retry or use the print option.");
     }
   };
 
   const handlePrint = (type: "registry" | "quickpaste") => {
-    handleDownloadHandoverPdf(type);
+    requestHandoverExport(type, rows => handleDownloadHandoverPdf(type, rows));
   };
 
-  const getRegistryPrintText = (): string =>
-    formatHandoverPlainText(getResolvedHandoverRows("registry"), {
+  const getRegistryPrintText = (rows: HandoverTableRow[]): string =>
+    formatHandoverPlainText(rows, {
       hospitalName: profile.hospital || "Emergency Department",
       date: handoverMeta.date,
       from: handoverMeta.from,
@@ -2482,8 +2551,8 @@ function extractLatestVitalsWithTime(
       title: "ACTIVE SHIFT HANDOVER",
     });
 
-  const getQuickPastePrintText = (): string =>
-    formatHandoverPlainText(getResolvedHandoverRows("quickpaste"), {
+  const getQuickPastePrintText = (rows: HandoverTableRow[]): string =>
+    formatHandoverPlainText(rows, {
       hospitalName: profile.hospital || "Emergency Department",
       date: handoverMeta.date,
       from: handoverMeta.from,
@@ -2492,8 +2561,7 @@ function extractLatestVitalsWithTime(
       title: "EMR SHIFT HANDOVER",
     });
 
-  const buildShareRowsFromResolved = (type: "registry" | "quickpaste"): HandoverShareRow[] => {
-    const resolved = getResolvedHandoverRows(type);
+  const buildShareRowsFromResolved = (type: "registry" | "quickpaste", resolved: HandoverTableRow[]): HandoverShareRow[] => {
     const caseById = new Map(handoverCases.map((c) => [c.id, c]));
     return resolved.map((r) => {
       const c = type === "registry" ? caseById.get(r.id) : undefined;
@@ -2522,22 +2590,25 @@ function extractLatestVitalsWithTime(
           r.progressNotes && r.progressNotes !== r.disposition ? r.progressNotes : "",
         ].filter(Boolean).join(" · "),
         checks: r.checks || "",
+        reviewWarning: r.reviewWarning,
       };
     });
   };
 
-  const getRegistryShareText = (): string =>
-    formatHandoverWhatsApp(buildShareRowsFromResolved("registry"), {
+  const getRegistryShareText = (rows = getResolvedHandoverRows("registry")): string =>
+    formatHandoverWhatsApp(buildShareRowsFromResolved("registry", rows), {
       hospital: profile.hospital,
       clinician: profile.name ? `Dr. ${profile.name}` : undefined,
       hideNames: waHideNames,
+      givenDoneLabel: true,
     });
 
-  const getQuickPasteShareText = (): string =>
-    formatHandoverWhatsApp(buildShareRowsFromResolved("quickpaste"), {
+  const getQuickPasteShareText = (rows = getResolvedHandoverRows("quickpaste")): string =>
+    formatHandoverWhatsApp(buildShareRowsFromResolved("quickpaste", rows), {
       hospital: profile.hospital,
       clinician: profile.name ? `Dr. ${profile.name}` : undefined,
       hideNames: waHideNames,
+      givenDoneLabel: true,
     });
 
   const waHideNamesSwitch = (
@@ -2671,11 +2742,8 @@ function extractLatestVitalsWithTime(
     );
     // Authoritative active export rows NEVER include physically departed or removed patients
     const activeExportRows = getResolvedHandoverRows(activeSheetSource);
-    const pageChunks = paginateHybrid(activeExportRows);
-
-    const handleDownloadDoc = () => {
-      if (activeExportRows.length === 0) return;
-      const fullHtml = buildHandoverWordDocument(pageChunks, hospitalName, handoverMeta);
+    const handleDownloadDoc = () => requestHandoverExport(activeSheetSource, rows => {
+      const fullHtml = buildHandoverWordDocument(paginateHybrid(rows), hospitalName, handoverMeta);
       const blob = new Blob(['\ufeff' + fullHtml], { type: "application/msword;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const link = document.createElement("a");
@@ -2684,24 +2752,40 @@ function extractLatestVitalsWithTime(
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-    };
+    });
 
     // Print the sheet normally (A4) or as a book (A5 pages for the printer's Booklet mode).
     const handlePrintSheet = (asBook: boolean) => {
+      if (asBook && !getResolvedHandoverRows(activeSheetSource).length) { noExportRows(); return; }
       if (asBook) { setBookletNotice(null); setShowBookletDialog(true); return; }
-      triggerPrintWithTip();
-      afterPrintCleanupPrompt();
+      requestHandoverExport(activeSheetSource, (rows, snapshot) => {
+        triggerPrintWithTip(undefined, () => {
+          // The print-tip utility waits briefly before window.print(). Do not
+          // print a newly changed roster that the clinician did not approve.
+          const current = latestExportState.current;
+          if (!mountedForLogRef.current || auth.currentUser?.uid !== ownerUid || !current.isViewingSheet ||
+              current.activeSheetSource !== activeSheetSource || current.reconciledSnapshots[activeSheetSource].snapshotId !== snapshot.snapshotId ||
+              current.reconciledSnapshots[activeSheetSource].version !== snapshot.version ||
+              JSON.stringify(current.reconciledSnapshots[activeSheetSource].staleDiffs) !== JSON.stringify(snapshot.staleDiffs) ||
+              JSON.stringify(current.getResolvedHandoverRows(activeSheetSource)) !== JSON.stringify(rows)) {
+            window.alert("The handover changed before printing. Please review and print again.");
+            return false;
+          }
+          afterPrintCleanupPrompt(rows);
+          return true;
+        });
+      });
     };
 
-    const afterPrintCleanupPrompt = () => {
-      if (activeExportRows.length === 0) return;
+    const afterPrintCleanupPrompt = (activeExportRows: HandoverTableRow[]) => {
+      if (activeExportRows.length === 0) { noExportRows(); return; }
       setPostPrintDataType(activeSheetSource);
       setIdsToCleanup(activeExportRows.map((r) => r.id));
       setConfirmClearQuickPaste(false);
       setShowPostPrintCleanPrompt(true);
     };
 
-    const runBookletPrint = () => {
+    const runBookletPrint = () => requestHandoverExport(activeSheetSource, rows => {
       saveRotateBack(bookletRotateBack);
       const cards = Array.from(document.querySelectorAll<HTMLElement>("#landscape-handover-sheet-workspace .print-page .print-card"));
       if (!cards.length) { setBookletNotice("Nothing to print yet: add patients to the handover sheet first."); return; }
@@ -2710,8 +2794,9 @@ function extractLatestVitalsWithTime(
         date: handoverMeta.date, from: handoverMeta.from, to: handoverMeta.to, time: handoverMeta.time,
       }, { rotateBack: bookletRotateBack });
       setShowBookletDialog(false);
-      if (pages > 0) afterPrintCleanupPrompt();
-    };
+      if (pages > 0) afterPrintCleanupPrompt(rows);
+      else window.alert("Could not print the booklet. Please retry.");
+    });
 
     return (
       <div className="max-w-7xl mx-auto px-4 py-6 space-y-6 font-sans" id="landscape-handover-sheet-workspace">
@@ -2917,8 +3002,8 @@ function extractLatestVitalsWithTime(
               Download MS Word (.doc)
             </button>
             <button
-              onClick={() => {
-                const text = formatHandoverPlainText(activeExportRows, {
+              onClick={() => requestHandoverExport(activeSheetSource, rows => {
+                const text = formatHandoverPlainText(rows, {
                   hospitalName,
                   date: handoverMeta.date,
                   from: handoverMeta.from,
@@ -2934,15 +3019,15 @@ function extractLatestVitalsWithTime(
                 document.body.appendChild(link);
                 link.click();
                 document.body.removeChild(link);
-              }}
+              })}
               className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-850 rounded-lg text-xs font-bold text-slate-700 dark:text-slate-300 transition-all flex items-center gap-1 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               Download Plain Text
             </button>
             <button
-              onClick={() => {
-                const text = formatHandoverPlainText(activeExportRows, {
+              onClick={() => requestHandoverExport(activeSheetSource, rows => {
+                const text = formatHandoverPlainText(rows, {
                   hospitalName,
                   date: handoverMeta.date,
                   from: handoverMeta.from,
@@ -2950,11 +3035,8 @@ function extractLatestVitalsWithTime(
                   time: handoverMeta.time,
                   title: "CLINICAL SHIFT HANDOVER",
                 });
-                navigator.clipboard.writeText(styledCopy(text)).then(() => {
-                  setCopiedState(prev => ({ ...prev, "sheet_copy": true }));
-                  setTimeout(() => setCopiedState(prev => ({ ...prev, "sheet_copy": false })), 2000);
-                });
-              }}
+                handleCopyText("sheet_copy", text);
+              })}
               className={`px-3 py-1.5 border border-slate-200 dark:border-slate-850 rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
                 copiedState["sheet_copy"]
                   ? "bg-emerald-500 text-white border-emerald-500"
@@ -3031,7 +3113,7 @@ function extractLatestVitalsWithTime(
         {activeReconciled.staleDiffs.length > 0 && (
           <div className="no-print bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 p-3.5 rounded-2xl text-xs space-y-2" data-testid="handover-stale-banner">
             <p className="font-extrabold text-amber-900 dark:text-amber-200">
-              Underlying patient records changed since this sheet was opened ({activeReconciled.staleDiffs.length}). Changed patients are held out of exports until you review each update ("Refresh from Source" or "Keep My Edit"):
+              Underlying patient records changed since this sheet was opened ({activeReconciled.staleDiffs.length}). Changed patients stay in exports with warning marks unless you review each update ("Refresh from Source" or "Keep My Edit"):
             </p>
             <div className="space-y-2">
               {activeReconciled.staleDiffs.map((diff) => {
@@ -3187,6 +3269,7 @@ function extractLatestVitalsWithTime(
                   key={row.id} 
                   className="print-card border-2 border-slate-900 dark:border-slate-700 rounded-xl overflow-hidden bg-white dark:bg-slate-950 shadow-xs print:shadow-none print:border-slate-900 font-sans"
                 >
+                  {row.reviewWarning && <div className="bg-amber-100 text-amber-950 font-bold text-xs p-2 border-b border-amber-600" data-testid="handover-record-warning">{row.reviewWarning}</div>}
                   {/* 1. HEADER BAR: BED NO + NAME */}
                   <div className="print-card-header bg-slate-900 dark:bg-slate-900 text-white p-2.5 md:p-3 border-b-2 border-slate-900 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2.5">
@@ -3496,6 +3579,7 @@ function extractLatestVitalsWithTime(
             <p>Ensure layout margins are set to "Default" or "None" and background graphics are "Enabled" in the print pop-up for perfect formatting.</p>
           </div>
         </div>
+        {renderHandoverExportConfirmation()}
         {renderPostPrintCleanPromptModal()}
       </div>
     );
@@ -3523,10 +3607,8 @@ function extractLatestVitalsWithTime(
                   Print / Save PDF
                 </button>
                 <button
-                  onClick={() => {
-                    const exportedRows = getResolvedHandoverRows(printType);
-                    if (exportedRows.length === 0) return;
-                    const text = printType === "registry" ? getRegistryPrintText() : getQuickPastePrintText();
+                  onClick={() => requestHandoverExport(printType, exportedRows => {
+                    const text = printType === "registry" ? getRegistryPrintText(exportedRows) : getQuickPastePrintText(exportedRows);
                     const blob = new Blob([text], { type: "text/plain;charset=utf-8;" });
                     const url = URL.createObjectURL(blob);
                     const link = document.createElement("a");
@@ -3541,7 +3623,7 @@ function extractLatestVitalsWithTime(
                     setIdsToCleanup(exportedRows.map((r) => r.id));
                     setConfirmClearQuickPaste(false);
                     setShowPostPrintCleanPrompt(true);
-                  }}
+                  })}
                   className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 dark:bg-slate-900 dark:hover:bg-slate-850 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-800 rounded-lg text-xs font-bold transition-all flex items-center gap-1"
                 >
                   <Download className="w-3.5 h-3.5" />
@@ -3594,6 +3676,7 @@ function extractLatestVitalsWithTime(
                       )}
                     </div>
 
+                    {r.reviewWarning && <p className="text-amber-900 font-bold text-xs" data-testid="handover-record-warning">{r.reviewWarning}</p>}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs leading-relaxed">
                       <div className="space-y-1">
                         {(r.weight || r.triage) && (
@@ -3935,7 +4018,7 @@ function extractLatestVitalsWithTime(
                 </label>
                 <button
                   type="button"
-                  disabled={handoverLogBusy || !handoverRecipientEmail.trim() || !reconciledSnapshots.registry.initialized || !getResolvedHandoverRows("registry").length}
+                  disabled={handoverLogBusy || !handoverRecipientEmail.trim() || !reconciledSnapshots.registry.initialized}
                   onClick={handleLogReviewedHandover}
                   className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-xl transition-all shadow-sm flex items-center justify-center gap-1.5"
                 >
@@ -3943,12 +4026,11 @@ function extractLatestVitalsWithTime(
                   {handoverLogBusy ? "Saving Handover…" : "Log Reviewed Handover to Registry"}
                 </button>
                 {!reconciledSnapshots.registry.initialized && <p className="text-[11px] text-slate-500">Generate and review the sheet before logging a clinical handover.</p>}
+                {getResolvedHandoverRows("registry").length === 0 && <p role="status" className="text-xs text-slate-500">No patients to export. Add or select patients on the handover sheet.</p>}
 
                 <button
                   disabled={selectedRegistryIds.length === 0}
-                  onClick={() => {
-                    handleCopyText("registry_full", getRegistryPrintText());
-                  }}
+                  onClick={() => requestHandoverExport("registry", rows => handleCopyText("registry_full", getRegistryPrintText(rows)))}
                   className={`w-full py-2.5 border text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 ${
                     copiedState["registry_full"]
                       ? "bg-emerald-500 border-emerald-500 text-white"
@@ -3973,7 +4055,7 @@ function extractLatestVitalsWithTime(
                   data-coach="share-whatsapp"
                   data-testid="share-whatsapp-registry"
                   disabled={selectedRegistryIds.length === 0}
-                  onClick={() => setWaShare("registry")}
+                  onClick={() => { if (getResolvedHandoverRows("registry").length) setWaShare("registry"); else noExportRows(); }}
                   className="w-full py-2.5 border border-emerald-600 text-emerald-700 dark:text-emerald-300 disabled:opacity-50 text-xs font-bold rounded-xl transition-all flex items-center justify-center gap-1.5 hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
                 >
                   Share on WhatsApp
@@ -3983,6 +4065,7 @@ function extractLatestVitalsWithTime(
                     title="Share handover"
                     reminder="Send only to the receiving team. Handovers can name patients."
                     text={getRegistryShareText()}
+                    onRequestOpen={send => requestHandoverExport("registry", rows => send(getRegistryShareText(rows)))}
                     onClose={() => setWaShare(null)}
                   >
                     {waHideNamesSwitch}
@@ -4052,7 +4135,7 @@ function extractLatestVitalsWithTime(
                             <p><span className="font-bold">To:</span> {hand.receivingClinicianName} ({hand.receivingClinicianEmail})</p>
                             <p className="break-all">Snapshot {hand.snapshotId} · v{hand.snapshotVersion}</p>
                           </>}
-                          <p className="line-clamp-2 italic text-slate-500 mt-1">"{hand.patientsText}"</p>
+                          <p className={`${hand.patientsText?.includes(STALE_HANDOVER_WARNING) ? "whitespace-pre-wrap" : "line-clamp-2"} italic text-slate-500 mt-1`}>"{hand.patientsText}"</p>
                         </div>
 
                         <div className="pt-2 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400">
@@ -4821,6 +4904,7 @@ function extractLatestVitalsWithTime(
               {/* Roster Controls and Printing */}
               {quickPasteList.length > 0 && (
                 <div className="pt-3 border-t border-slate-100 dark:border-slate-900 space-y-2.5">
+                  {getResolvedHandoverRows("quickpaste").length === 0 && <p role="status" className="text-xs text-slate-500">No patients to export. Add or select patients on the handover sheet.</p>}
                   
                   <button
                     onClick={compileQuickPasteToSheet}
@@ -4843,7 +4927,7 @@ function extractLatestVitalsWithTime(
                   <button
                     type="button"
                     data-testid="share-whatsapp-quickpaste"
-                    onClick={() => setWaShare("quickpaste")}
+                    onClick={() => { if (getResolvedHandoverRows("quickpaste").length) setWaShare("quickpaste"); else noExportRows(); }}
                     disabled={selectedQuickPasteIds.length === 0}
                     className="w-full py-2.5 border border-emerald-600 text-emerald-700 dark:text-emerald-300 disabled:opacity-50 rounded-xl text-xs font-bold transition-all hover:bg-emerald-50 dark:hover:bg-emerald-950/30"
                   >
@@ -4854,6 +4938,7 @@ function extractLatestVitalsWithTime(
                       title="Share handover"
                       reminder="Send only to the receiving team. Handovers can name patients."
                       text={getQuickPasteShareText()}
+                      onRequestOpen={send => requestHandoverExport("quickpaste", rows => send(getQuickPasteShareText(rows)))}
                       onClose={() => setWaShare(null)}
                     >
                       {waHideNamesSwitch}
@@ -4862,9 +4947,7 @@ function extractLatestVitalsWithTime(
 
                   <div className="grid grid-cols-2 gap-2">
                     <button
-                      onClick={() => {
-                        handleCopyText("quickpaste_full", getQuickPastePrintText());
-                      }}
+                      onClick={() => requestHandoverExport("quickpaste", rows => handleCopyText("quickpaste_full", getQuickPastePrintText(rows)))}
                       className={`py-2 border text-[11px] font-bold rounded-xl transition-all flex items-center justify-center gap-1 ${
                         copiedState["quickpaste_full"]
                           ? "bg-emerald-500 border-emerald-500 text-white font-black"
@@ -4943,6 +5026,7 @@ function extractLatestVitalsWithTime(
       )}
 
       {/* HANDOVER COMPLETION CONFIRMATION MODAL */}
+      {renderHandoverExportConfirmation()}
       {renderPostPrintCleanPromptModal()}
 
       {/* EDIT PATIENT DETAIL MODAL */}

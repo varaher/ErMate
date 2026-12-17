@@ -2914,7 +2914,12 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         // Never substitute assessment or diagnosis for a pending action
         const todoText = cleanStr(p.planToBeDone) || "No pending actions documented";
 
-        const sections: Array<{ title: string; body: string; titleColor: string; bodyColor?: string }> = [];
+        const sections: Array<{ title: string; body: string; titleColor: string; bodyColor?: string; warningMark?: boolean }> = [];
+        if (isPresent(p.reviewWarning)) sections.push({
+          title: "WARNING:",
+          body: cleanStr(p.reviewWarning).replace(/^⚠\s*/, ""),
+          titleColor: "#991b1b", bodyColor: "#991b1b", warningMark: true,
+        });
         if (isPresent(vitalsTrendText)) sections.push({ title: "Serial Vitals Trend:", body: vitalsTrendText, titleColor: "#334155" });
         sections.push({ title: "Chief Complaints & HOPI:", body: complaintsText, titleColor: "#0f172a" });
         if (isPresent(historyAllergiesText)) sections.push({ title: "Past History & Allergies:", body: historyAllergiesText, titleColor: "#334155" });
@@ -2941,10 +2946,19 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
         doc.font("Helvetica-Bold").fontSize(8.5);
         const subheaderH = doc.heightOfString(subheaderStr, { width: contentWidth });
 
+        // Draw the warning icon as a vector: standard PDF Helvetica cannot
+        // encode the Unicode caution glyph. The accompanying text remains exact.
+        const drawReviewWarning = (x: number, y: number) => {
+          doc.save().strokeColor("#991b1b").lineWidth(0.8)
+            .moveTo(x + 4.8, y + 0.2).lineTo(x + 9.4, y + 9).lineTo(x + 0.2, y + 9).closePath().stroke()
+            .moveTo(x + 4.8, y + 3).lineTo(x + 4.8, y + 5.8).stroke()
+            .circle(x + 4.8, y + 7.4, 0.5).fill("#991b1b").restore();
+        };
+
         let sectionsHeight = 0;
         const measuredSections = sections.map((sec) => {
           doc.font("Helvetica-Bold").fontSize(8.5);
-          const th = doc.heightOfString(sec.title, { width: contentWidth });
+          const th = doc.heightOfString(sec.title, { width: contentWidth - (sec.warningMark ? 12 : 0) });
           doc.font("Helvetica").fontSize(8.5);
           const bh = doc.heightOfString(sec.body, { width: contentWidth });
           sectionsHeight += th + bh + 5;
@@ -2972,8 +2986,10 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
           curY += subheaderH + 6;
 
           for (const sec of measuredSections) {
+            if (sec.warningMark) drawReviewWarning(margin + 10, curY);
+            const inset = sec.warningMark ? 12 : 0;
             doc.fillColor(sec.titleColor).fontSize(8.5).font("Helvetica-Bold")
-               .text(sec.title, margin + 10, curY, { width: contentWidth });
+               .text(sec.title, margin + 10 + inset, curY, { width: contentWidth - inset });
             curY += sec.th + 1;
             doc.fillColor(sec.bodyColor || "#0f172a").fontSize(8.5).font("Helvetica")
                .text(sec.body, margin + 10, curY, { width: contentWidth });
@@ -2986,9 +3002,10 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
             doc.addPage();
           }
 
-          const renderSection = (title: string, content: string, titleColor: string, bodyColor = "#0f172a") => {
+          const renderSection = (title: string, content: string, titleColor: string, bodyColor = "#0f172a", warningMark = false) => {
+            const inset = warningMark ? 12 : 0;
             doc.font("Helvetica-Bold").fontSize(8.5);
-            const titleH = doc.heightOfString(title, { width: contentWidth });
+            const titleH = doc.heightOfString(title, { width: contentWidth - inset });
             doc.font("Helvetica").fontSize(8.5);
             const contentH = doc.heightOfString(content, { width: contentWidth });
             const totalH = titleH + contentH + 6;
@@ -3000,7 +3017,8 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
               doc.moveDown(0.3);
             }
 
-            doc.fillColor(titleColor).font("Helvetica-Bold").fontSize(8.5).text(title, margin, doc.y, { width: contentWidth });
+            if (warningMark) drawReviewWarning(margin, doc.y);
+            doc.fillColor(titleColor).font("Helvetica-Bold").fontSize(8.5).text(title, margin + inset, doc.y, { width: contentWidth - inset });
             doc.fillColor(bodyColor).font("Helvetica").fontSize(8.5).text(content, margin, doc.y, { width: contentWidth });
             doc.moveDown(0.3);
           };
@@ -3011,7 +3029,7 @@ app.post("/api/handover/pdf", requireAuth, async (req: AuthRequest, res) => {
           doc.moveDown(0.4);
 
           for (const sec of sections) {
-            renderSection(sec.title, sec.body, sec.titleColor, sec.bodyColor);
+            renderSection(sec.title, sec.body, sec.titleColor, sec.bodyColor, sec.warningMark);
           }
 
           doc.moveDown(0.4);
