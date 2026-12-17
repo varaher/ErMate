@@ -76,6 +76,11 @@ import { processScribeChatTurn } from "./server/scribeChatTurn.ts";
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { deidentifyText } from "./server/deidentify.ts";
+import {
+  deidentifyCaseDataForPrompt,
+  sanitizeDiagnosticMessage,
+  validateOutboundPayloadNoPhi,
+} from "./server/aiEngine/privacy.ts";
 import { stripDayMarkersDeep } from "./server/dayMarkers.ts";
 import { isIcuPayload, buildIcuRoundsPrompt, ICU_ROUNDS_SYSTEM, buildIcuDiscussSystem } from "./server/icuDiscussPrompt.ts";
 import { isOpdPayload, buildOpdDiscussSystem } from "./server/opdDiscussPrompt.ts";
@@ -1038,14 +1043,8 @@ NEVER GENERATE:
 app.post("/api/document-scan", requireAuth, meterCredits("vision_scan", () => firestoreAdmin), async (req: AuthRequest, res) => {
   const { imageText } = req.body;
 
-  // FAB-25 FIX (Sept 2026): this route previously fabricated a complete
-  // fictional discharge record ("Robert Miller", Penicillin anaphylaxis,
-  // CABG x3, etc.) as its input whenever imageText was missing, and
-  // returned the SAME fake patient again as its catch-block fallback on
-  // any failure. Both paths could silently hand a doctor a fictional
-  // patient's data. If no text was actually scanned, this now fails
-  // honestly instead of inventing a document to process.
-  if (!imageText || !imageText.trim()) {
+  // FAB-25 FIX (Sept 2026): fail honestly instead of fabricating a fictional patient record.
+  if (!imageText || typeof imageText !== "string" || !imageText.trim()) {
     return res.status(400).json({
       success: false,
       error: "No scanned text was provided. Please scan a document first."
@@ -1053,34 +1052,49 @@ app.post("/api/document-scan", requireAuth, meterCredits("vision_scan", () => fi
   }
 
   try {
-    const ai = getAI();
+    // AI-15: De-identify scanned OCR text and never request personal patientName from external AI.
+    const safeScanText = deidentifyText(imageText).deidentified;
+    const systemInstruction = "You map de-identified OCR text into clean clinical data modules. Return JSON only. Never output personal identifiers.";
     const prompt = `
       You are an expert clinical OCR processing system.
-      Read the following text extracted from a medical record scan and compile structured clinical variables.
-      Extract patient details, allergies, outpatient medications, and relevant past history.
+      Read the following de-identified text extracted from a medical record scan and compile structured clinical variables.
+      Extract clinical summary, age, allergies, outpatient medications, diagnoses, and relevant past history.
 
       Scan Text:
-      "${imageText}"
+      "${safeScanText}"
     `;
 
+    const phiCheck = validateOutboundPayloadNoPhi({
+      systemPrompt: systemInstruction,
+      userPrompt: prompt,
+    });
+    if (!phiCheck.clean) {
+      console.warn("[Document Scan] Blocked outbound transmission due to residual PHI:", phiCheck.findings.join(","));
+      return res.status(422).json({
+        success: false,
+        code: "PHI_BLOCKED",
+        error: "Scanned text still contains protected identifiers after de-identification. Please remove personal details and retry.",
+      });
+    }
+
+    const ai = getAI();
     const response = await ai.models.generateContent({
       model: "gemini-2.0-flash",
       contents: prompt,
       config: {
-        systemInstruction: "You map dirty OCR text into clean clinical data modules. Return JSON only.",
+        systemInstruction,
         responseMimeType: "application/json",
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            extractedSummary: { type: Type.STRING, description: "General summary of the document" },
-            patientName: { type: Type.STRING },
+            extractedSummary: { type: Type.STRING, description: "General clinical summary of the document" },
             age: { type: Type.INTEGER },
             allergies: { type: Type.STRING },
             medications: { type: Type.STRING },
             pastHistory: { type: Type.STRING },
             diagnoses: { type: Type.STRING }
           },
-          required: ["extractedSummary", "patientName", "allergies", "medications", "pastHistory"]
+          required: ["extractedSummary", "allergies", "medications", "pastHistory"]
         }
       }
     });
@@ -1088,7 +1102,7 @@ app.post("/api/document-scan", requireAuth, meterCredits("vision_scan", () => fi
     const data = JSON.parse(response.text || "{}");
     res.json({ success: true, data });
   } catch (error: any) {
-    console.error("[Document Scan] OCR failed, no fallback fabrication:", error?.message || error);
+    console.error("[Document Scan] OCR failed, no fallback fabrication:", sanitizeDiagnosticMessage(error?.message || String(error)));
     res.status(503).json({
       success: false,
       error: "Document scanning is temporarily unavailable. Please try again shortly or enter details manually.",
@@ -1745,38 +1759,68 @@ app.post("/api/handover-chat", requireAuth, meterCredits("handover_chat", () => 
   const { messages, currentPatients } = req.body;
 
   try {
+    // AI-15: Bounded allowlist + single de-identification pass shared identically across Claude & Gemini Pro fallback.
+    const safeMessages = Array.isArray(messages)
+      ? messages.slice(-20).map((m: any) => ({
+          role: m?.role === "assistant" ? "assistant" : "user",
+          content: deidentifyText(String(m?.content || m?.text || "").slice(0, 2000)).deidentified,
+        }))
+      : [];
+    const safePatients = Array.isArray(currentPatients)
+      ? currentPatients.slice(0, 40).map((p: any) => deidentifyCaseDataForPrompt({
+          bed: typeof p?.bed === "string" ? p.bed.slice(0, 24) : undefined,
+          ageGender: typeof p?.ageGender === "string" ? p.ageGender.slice(0, 24) : undefined,
+          complaint: typeof p?.complaint === "string" ? p.complaint.slice(0, 300) : undefined,
+          status: typeof p?.status === "string" ? p.status.slice(0, 32) : undefined,
+          treatment: typeof p?.treatment === "string" ? p.treatment.slice(0, 400) : undefined,
+          pendingActions: typeof p?.pendingActions === "string" ? p.pendingActions.slice(0, 400) : undefined,
+          allergies: typeof p?.allergies === "string" ? p.allergies.slice(0, 200) : undefined,
+        }))
+      : [];
+
+    const claudeSystem = "You are an expert ER Clinical Lead coordinating shift handovers. Output JSON with replyText (string), isReady (boolean), and extractedPatients (array).";
     const prompt = `
-      You are an expert Emergency Medicine Clinical Lead. You are taking a shift handover from an outgoing ER physician.
+      You are an expert Emergency Medicine Clinical Lead. You are taking a de-identified shift handover from an outgoing ER physician.
       Analyze the conversation history and the current patients list.
       
       Conversation History:
-      ${JSON.stringify(messages)}
+      ${JSON.stringify(safeMessages)}
 
       Current Patients in Handover List:
-      ${JSON.stringify(currentPatients)}
+      ${JSON.stringify(safePatients)}
 
       Based on the latest user message, perform two tasks:
-      1. Formulate a friendly, brief, clinical conversational reply (2-3 sentences max). If they described a patient, acknowledge it and ask highly relevant follow-ups (e.g., about receiving doctor, allergies, or discharge disposition if they weren't mentioned). If they are done, congratulate them on a safe shift.
+      1. Formulate a friendly, brief, clinical conversational reply (2-3 sentences max). If they described a patient, acknowledge it and ask highly relevant follow-ups (e.g., about allergies or discharge disposition if they weren't mentioned). If they are done, congratulate them on a safe shift.
       2. Extract and update the structured patient lists. If a new patient was described or an existing patient's details were updated, represent them in the "extractedPatients" array.
          Every patient must have:
          - "bed": string (e.g. "Bed 4", "Resus 1" or "Unknown")
-         - "name": string
+         - "name": string (use bed label or "[PATIENT]" only; never invent or request personal names)
          - "ageGender": string (e.g. "52M", "6F")
          - "complaint": string (e.g. "chest pain")
          - "status": string (must be exactly "Critical" or "Unstable" or "Stable" or "For Discharge")
          - "treatment": string (e.g. "Aspirin, GTN")
          - "pendingActions": string (e.g. "Echo, Cath lab transfer")
          - "allergies": string (e.g. "NKDA" or "Penicillin")
-         - "receivingDoctor": string (e.g. "Dr. Sarah Jenkins")
+         - "receivingDoctor": string (use "[DOCTOR]" or role/department only)
       
       Set "isReady" to true if you have adequate details for all mentioned patients and the user indicates they want to finish or if we have at least 1-2 fully filled patients.
     `;
 
+    const phiCheck = validateOutboundPayloadNoPhi({
+      systemPrompt: claudeSystem,
+      userPrompt: prompt,
+    });
+    if (!phiCheck.clean) {
+      console.warn("[HandoverChat] Blocked outbound transmission due to residual PHI:", phiCheck.findings.join(","));
+      return res.status(422).json({
+        success: false,
+        code: "PHI_BLOCKED",
+        error: "Protected health identifier detected after de-identification; blocked external transmission.",
+      });
+    }
+
     // Handover Synthesis: Claude Sonnet PRIMARY -> Gemini Pro FALLBACK (per locked matrix)
-    const claudeResult = await callClaudeSonnetHandover(
-      prompt,
-      "You are an expert ER Clinical Lead coordinating shift handovers. Output JSON with replyText (string), isReady (boolean), and extractedPatients (array)."
-    );
+    const claudeResult = await callClaudeSonnetHandover(prompt, claudeSystem);
 
     if (claudeResult && claudeResult.replyText) {
       return res.json({ success: true, data: claudeResult, provider: "anthropic-claude-sonnet-5" });
@@ -1827,7 +1871,7 @@ app.post("/api/handover-chat", requireAuth, meterCredits("handover_chat", () => 
           return res.json({ success: true, data, provider: `google-${modelCandidate}` });
         }
       } catch (geminiErr: any) {
-        console.warn(`[HandoverChat] Candidate ${modelCandidate} failed:`, geminiErr?.message || geminiErr);
+        console.warn(`[HandoverChat] Candidate ${modelCandidate} failed:`, sanitizeDiagnosticMessage(geminiErr?.message || String(geminiErr)));
       }
     }
 

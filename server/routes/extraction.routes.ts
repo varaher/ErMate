@@ -16,6 +16,7 @@ import { requireAuth, type AuthRequest } from '../../src/middleware/auth.ts';
 import { deidentifyText } from '../deidentify.ts';
 import { meterCredits } from '../services/creditMeter.ts';
 import { db } from '../../src/lib/firebase-admin.ts';
+import { sanitizeDiagnosticMessage, validateOutboundPayloadNoPhi } from '../aiEngine/privacy.ts';
 const router = Router();
 
 // ── Route 1: Voice dictation → case extraction ────────────────
@@ -57,7 +58,7 @@ router.post(
   requireAuth,
   meterCredits('handover_parse', () => db),
   async (req: AuthRequest, res: Response) => {
-    const { image, mimeType, rawText, doctorName, patientName } = req.body;
+    const { image, mimeType, rawText, doctorName, patientName, imageApprovedForTransmission } = req.body;
 
     const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
     const hasImage = typeof image === 'string' && image.length > 10;
@@ -71,8 +72,17 @@ router.post(
 
     console.log('[Route] parse-structured — text length:', hasText ? rawText.length : 0, 'hasImage:', hasImage);
 
-    // If an image is uploaded (e.g. handwritten case sheet / camera scan)
-    if (hasImage) {
+    // AI-15: Never transmit unapproved clinical document images to external AI models.
+    if (hasImage && imageApprovedForTransmission !== true) {
+      if (!hasText) {
+        return res.status(403).json({
+          success: false,
+          code: 'UNAPPROVED_IMAGE_BLOCKED',
+          error: 'Clinical images require explicit de-identification approval before external AI processing. Paste de-identified clinical text instead.',
+        });
+      }
+      // Fall through to the de-identified text pipeline without transmitting the image.
+    } else if (hasImage) {
       try {
         const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey) {
@@ -83,7 +93,7 @@ router.post(
         const schema = {
           type: Type.OBJECT,
           properties: {
-            name: { type: Type.STRING, description: "Patient name or Bed ID if name is not available" },
+            name: { type: Type.STRING, description: "Bed ID or anonymized patient label only (never personal patient name)" },
             ageGender: { type: Type.STRING, description: "Age and gender (e.g., 57F, 45y / Male, or 'Unknown')" },
             inERSince: { type: Type.STRING, description: "Time or timestamp when patient arrived" },
             triage: { type: Type.STRING, description: "Triage Priority level ('P1 (Immediate)', 'P2 (Urgent)', 'P3 (Non-Urgent)')" },
@@ -112,15 +122,29 @@ router.post(
           }
         }
 
+        const textPrompt = `You are an expert Emergency Medicine Clinical Lead extracting a clinical handover from a de-identified case sheet photo or referral letter. Extract clinical information (bed ID, age/gender, triage, vitals, chief complaints, PMH, diagnosis, done actions, pending tasks). Do not output personal names or phone numbers. Text overlay: "${safeOverlayText}"`;
+        const systemInstruction = "You are an expert emergency medical scribe specializing in clinical shift handovers. Convert medical documents and case sheet images into structured clinical handovers in JSON.";
+        const phiCheck = validateOutboundPayloadNoPhi({
+          systemPrompt: systemInstruction,
+          userPrompt: textPrompt,
+          patientName: typeof patientName === 'string' ? patientName : undefined,
+          clinicianName: typeof doctorName === 'string' ? doctorName : undefined,
+        });
+        if (!phiCheck.clean) {
+          return res.status(422).json({
+            success: false,
+            code: 'PHI_BLOCKED',
+            error: 'Protected health identifier detected in overlay text after de-identification; blocked external transmission.',
+          });
+        }
+
         const imagePart = {
           inlineData: {
             mimeType: mimeType || "image/jpeg",
             data: image,
           },
         };
-        const textPart = {
-          text: `You are an expert Emergency Medicine Clinical Lead extracting a clinical handover from a case sheet photo or referral letter. Extract ALL clinical information (patient name, age/gender, triage, vitals, chief complaints, PMH, diagnosis, done actions, pending tasks). Text overlay: "${safeOverlayText}"`
-        };
+        const textPart = { text: textPrompt };
 
         const candidates = ['gemini-2.0-flash', 'gemini-1.5-flash'];
         let parsedData: any = null;
@@ -131,7 +155,7 @@ router.post(
               model: modelCandidate,
               contents: { parts: [imagePart, textPart] },
               config: {
-                systemInstruction: "You are an expert emergency medical scribe specializing in clinical shift handovers. Convert medical documents and case sheet images into highly structured SBAR handovers in JSON.",
+                systemInstruction,
                 temperature: 0.0,
                 responseMimeType: "application/json",
                 responseSchema: schema
@@ -141,16 +165,16 @@ router.post(
               parsedData = JSON.parse(resp.text);
               break;
             }
-          } catch (mErr) {
-            console.warn(`[Parse-Structured Vision] Candidate ${modelCandidate} failed:`, mErr);
+          } catch (mErr: any) {
+            console.warn(`[Parse-Structured Vision] Candidate ${modelCandidate} failed:`, sanitizeDiagnosticMessage(mErr?.message || String(mErr)));
           }
         }
 
         if (parsedData) {
           return res.json({ success: true, data: parsedData, extracted: parsedData });
         }
-      } catch (imgErr) {
-        console.warn("[Parse-Structured] Image vision failed, falling back to text pipeline:", imgErr);
+      } catch (imgErr: any) {
+        console.warn("[Parse-Structured] Image vision failed, falling back to text pipeline:", sanitizeDiagnosticMessage(imgErr?.message || String(imgErr)));
       }
     }
 

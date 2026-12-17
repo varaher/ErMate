@@ -2,14 +2,15 @@
  * server/aiEngine/types.ts
  *
  * Shared types for ErMate's Phase 1 Clinical AI Engine Foundation.
- * Scoped to Case Sheet, Discharge Summary, Handover, MATE, and
- * preserved Sonnet-only Clinical Q&A safeguards.
+ * Scoped to Case Sheet, Discharge Summary, Handover, MATE, Advanced
+ * Documentation, and preserved Sonnet-only Clinical Q&A safeguards.
  */
 
 export type ClinicalAiProvider = "openai" | "anthropic" | "google";
 
 export type ClinicalAiTaskId =
   | "case_sheet_extract"
+  | "case_sheet_extract_complex"
   | "case_sheet_hpi"
   | "case_sheet_clinical_abg"
   | "discharge_summary"
@@ -18,6 +19,7 @@ export type ClinicalAiTaskId =
   | "handover_refine"
   | "mate_interpret"
   | "mate_clinical_extract"
+  | "advanced_documentation"
   | "clinical_qa";
 
 export type PolicyMode = "production_baseline" | "candidate_modernized";
@@ -28,6 +30,13 @@ export type ApiCapabilityStatus =
   | "documented_paid_tier_only";
 
 export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
+export type VerificationStatus =
+  | "verified_ai_success"
+  | "source_corrected_review_required"
+  | "incomplete_clinician_review"
+  | "policy_blocked"
+  | "provider_failed";
 
 export interface ModelSpec {
   id: string;
@@ -47,6 +56,10 @@ export interface ModelSpec {
   defaultEffort?: ReasoningEffort;
   /** Supports strict JSON schema structured output. */
   supportsStructuredSchema: boolean;
+  /** Requires explicit paid-tier quota confirmation before runtime dispatch. */
+  requiresQuotaConfirmation?: boolean;
+  /** Requires explicit benchmark approval gate before runtime dispatch. */
+  requiresBenchmarkGate?: boolean;
   maxOutputTokensCap: number;
 }
 
@@ -57,6 +70,8 @@ export interface TaskPolicy {
   description: string;
   allowedProviders: ClinicalAiProvider[];
   forbiddenProviders: ClinicalAiProvider[];
+  /** Optional explicit model ID allowlist for task-specific candidate permissions. */
+  allowedModels?: string[];
   /** Enforces Anthropic Sonnet-only policy (no Haiku/OpenAI/Gemini fallback). */
   sonnetOnly?: boolean;
   /** Permits multimodal image inputs ONLY when explicitly authorized for OCR/vision. */
@@ -75,19 +90,40 @@ export interface TaskPolicy {
   longInputModelId?: string;
 }
 
+export interface HandoverSourcePatient {
+  id?: string;
+  bedNo?: string;
+  eligible?: boolean;
+  sourceText: string;
+}
+
 export interface ClinicalAiContext {
   requestId?: string;
   uid?: string | null;
+  workspaceId?: string | null;
+  caseWorkspaceId?: string | null;
   patientAgeYears?: number | null;
+  patientAgeUnit?: "years" | "months" | "days" | "weeks" | null;
   isPediatric?: boolean;
   currentBed?: string | null;
   currentDisplayId?: string | null;
+  focusCaseId?: string | null;
+  inUseCaseId?: string | null;
+  focusAuthorized?: boolean;
   hasExplicitConfirmation?: boolean;
   allowVisionImage?: boolean;
   imageApprovedForTransmission?: boolean;
+  /** Local-only scrubbing hints: NEVER serialized into external AI prompts. */
   patientName?: string | null;
   clinicianName?: string | null;
-  /** Optional documented source metadata for clinical fact cross-checking. */
+  /** Opt-in gates for benchmark-gated or paid-quota-gated candidate models. */
+  geminiNeonQuotaConfirmed?: boolean;
+  benchmarkGateApproved?: boolean;
+  /** Per-patient source records for Handover AI-10 / AI-11 isolation. */
+  sourcePatients?: HandoverSourcePatient[];
+  /** Optional census cases for MATE disambiguation validation. */
+  censusCases?: any[];
+  /** Bounded documented source metadata for clinical fact cross-checking (allowlisted). */
   sourceMetadata?: Record<string, any>;
 }
 
@@ -113,9 +149,11 @@ export type AdapterErrorCode =
   | "QUOTA_OR_RATE_LIMIT"
   | "MODEL_UNAVAILABLE"
   | "TIMEOUT"
+  | "CANCELLED"
   | "NETWORK_ERROR"
   | "TRUNCATED_OUTPUT"
   | "PROVIDER_REFUSAL"
+  | "MALFORMED_OUTPUT"
   | "INVALID_JSON"
   | "SCHEMA_INVALID"
   | "CLINICAL_VALIDATION_FAILED"
@@ -168,6 +206,11 @@ export interface ClinicalValidationResult {
   errors: string[];
   warnings: string[];
   sanitizedData?: any;
+  /** True when omitted material source facts were safely corrected from source and require clinician review. */
+  sourceCorrected?: boolean;
+  sourceCorrections?: string[];
+  /** Explicit clinician review flag when output is incomplete or source-corrected. */
+  requiresClinicianReview?: boolean;
 }
 
 export interface BillingReceipt {
@@ -177,13 +220,22 @@ export interface BillingReceipt {
     | "policy_blocked"
     | "all_providers_failed"
     | "validation_failed"
+    | "incomplete_clinician_review"
     | "fallback_draft_free";
   commitToken: string;
+  idempotencyKey?: string;
+  uid?: string | null;
+  workspaceId?: string | null;
+  taskId?: ClinicalAiTaskId;
+  requestId?: string | null;
   committed: boolean;
 }
 
 export interface ClinicalAiResponse<T = any> {
   ok: boolean;
+  verificationStatus: VerificationStatus;
+  requiresClinicianReview: boolean;
+  sourceCorrections: string[];
   taskId: ClinicalAiTaskId;
   mode: PolicyMode;
   data?: T;

@@ -21,6 +21,11 @@ import type {
   MatePlannedTask,
 } from "../../src/mate/mateInterpretationTypes.ts";
 import { sanitizeInterpretation } from "../../src/mate/mateInterpretationSanitizer.ts";
+import {
+  sanitizeDiagnosticMessage,
+  sanitizeMateOutboundContext,
+  validateOutboundPayloadNoPhi,
+} from "../aiEngine/privacy.ts";
 
 const router = Router();
 
@@ -103,26 +108,26 @@ Set conversationalReply: "I understand the reminder request, but persistent remi
 export async function interpretWithModel(
   body: MateInterpretationRequestBody
 ): Promise<MateInterpretation> {
-  const deidentified = deidentifyText(body.utterance || "").deidentified;
+  // AI-15: Bounded, explicit allowlist for conversationContext, runtimeContext, and censusSummary.
+  // Never spread arbitrary client fields or forward un-scrubbed nested strings externally.
+  const safeOutbound = sanitizeMateOutboundContext(body);
+  const userContent = JSON.stringify(safeOutbound);
 
-  const ctx = body.conversationContext || {};
-  const safeTurns = Array.isArray(ctx.recentTurns)
-    ? ctx.recentTurns.slice(-6).map((t) => ({
-        role: t?.role === "mate" ? "mate" : "doctor",
-        text: deidentifyText(String(t?.text || "").slice(0, 300)).deidentified,
-      }))
-    : [];
-  const cp = ctx.currentPatient;
-  const safeCurrentPatient = cp
-    ? { bed: cp.bed ? String(cp.bed).slice(0, 8) : null, displayId: cp.displayId ? String(cp.displayId).slice(0, 16) : null, status: cp.status ? String(cp.status).slice(0, 20) : null }
-    : null;
-
-  const userContent = JSON.stringify({
-    utterance: deidentified,
-    conversationContext: { ...ctx, currentPatient: safeCurrentPatient, recentTurns: safeTurns },
-    runtimeContext: body.runtimeContext || {},
-    censusSummary: body.censusSummary || {},
+  // Post-construction outbound PHI check (fail closed before any vendor call).
+  const phiCheck = validateOutboundPayloadNoPhi({
+    systemPrompt: MATE_SYSTEM_PROMPT,
+    userPrompt: userContent,
   });
+  if (!phiCheck.clean) {
+    console.warn("[MATE Interpreter] Blocked outbound transmission due to residual PHI:", phiCheck.findings.join(","));
+    return {
+      conversationalReply: "Please refer to patients by bed number or case ID without personal identifiers.",
+      tasks: [],
+      needsClarification: true,
+      clarificationQuestion: "Which bed or case number should I use?",
+      confidence: "LOW",
+    };
+  }
 
   // Try OpenAI gpt-4o-mini first with low temperature for fast structured JSON
   if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== "MY_OPENAI_API_KEY") {
@@ -157,7 +162,7 @@ export async function interpretWithModel(
         }
       }
     } catch (err: any) {
-      console.warn("[MATE Interpreter] OpenAI call error:", err?.message || err);
+      console.warn("[MATE Interpreter] OpenAI call error:", sanitizeDiagnosticMessage(err?.message || String(err)));
     }
   }
 

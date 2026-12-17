@@ -73,33 +73,65 @@ export async function grantLegacyCredits(db: any, uid: string, now: Date = new D
   });
 }
 
-/** Only genuine successes are charged. Error statuses, simulated fallbacks and explicit failures are free. */
+/** Only genuine verified successes are charged. Errors, fallbacks, heuristics, and incomplete review drafts are free. */
 export function shouldChargeResponse(status: number, body: any): boolean {
   if (status < 200 || status >= 300) return false;
   if (body && typeof body === "object") {
     if (body.simulated === true || body.fallback === true) return false;
+    if (body.isHeuristicFallback === true) return false;
+    if (body.incomplete === true || body.requiresClinicianReview === true || body.reviewRequired === true) return false;
+    if (body.extractionStatus === "failed" || body.extractionStatus === "incomplete") return false;
+    if (body.billing && typeof body.billing === "object" && body.billing.chargeable === false) return false;
+    if (typeof body.verificationStatus === "string" && body.verificationStatus !== "verified_ai_success") return false;
     if (body.success === false) return false;
     if (typeof body.error === "string" && body.error && body.success !== true) return false;
   }
   return true;
 }
 
-/** Atomic deduction + usage ledger entry. Never goes below zero. */
+/** Atomic deduction + usage ledger entry. Never goes below zero. Supports optional durable idempotencyKey. */
 export async function deductCredits(
-  db: any, uid: string, action: string, cost: number, now: Date = new Date()
-): Promise<{ charged: number; balanceAfter?: number }> {
+  db: any,
+  uid: string,
+  action: string,
+  cost: number,
+  now: Date = new Date(),
+  idempotencyKey?: string
+): Promise<{ charged: number; balanceAfter?: number; duplicate?: boolean }> {
   if (!uid || cost <= 0) return { charged: 0 };
   const userRef = db.collection("users").doc(uid);
-  const usageRef = db.collection("creditUsage").doc();
+  const cleanKey = typeof idempotencyKey === "string" && idempotencyKey.trim() ? idempotencyKey.trim().slice(0, 128) : "";
+  const idempRef = cleanKey ? db.collection("creditChargeIdempotency").doc(cleanKey) : null;
+  const usageRef = cleanKey ? db.collection("creditUsage").doc(cleanKey) : db.collection("creditUsage").doc();
   return db.runTransaction(async (tx: any) => {
+    const idempSnap = idempRef ? await tx.get(idempRef) : null;
     const snap = await tx.get(userRef);
+    if (idempSnap?.exists) {
+      const prev = idempSnap.data() || {};
+      return {
+        charged: 0,
+        balanceAfter: typeof prev.balanceAfter === "number" ? prev.balanceAfter : undefined,
+        duplicate: true,
+      };
+    }
     if (!snap.exists) return { charged: 0 };
     const before = snap.data()?.aiCredits;
     if (typeof before !== "number" || !Number.isFinite(before)) return { charged: 0 };
     const charged = Math.min(cost, Math.max(0, before));
     const after = before - charged;
+    const entry = {
+      uid,
+      action,
+      cost: charged,
+      requested: cost,
+      balanceBefore: before,
+      balanceAfter: after,
+      at: now.toISOString(),
+      ...(cleanKey ? { idempotencyKey: cleanKey } : {}),
+    };
+    if (idempRef) tx.set(idempRef, entry);
     tx.update(userRef, { aiCredits: after });
-    tx.set(usageRef, { uid, action, cost: charged, requested: cost, balanceBefore: before, balanceAfter: after, at: now.toISOString() });
+    tx.set(usageRef, entry);
     return { charged, balanceAfter: after };
   });
 }

@@ -314,7 +314,7 @@ async function main() {
       },
       {
         adapters: {
-          anthropic: async () => ({
+          openai: async () => ({
             rawText: JSON.stringify({
               presentingComplaints: "Syncope",
               // Hallucinates "improved" + "hemodynamically stable" + discharge Rx despite Admission
@@ -327,7 +327,7 @@ async function main() {
             outputTokens: 120,
             latencyMs: 80,
           }),
-          openai: async () => ({
+          anthropic: async () => ({
             rawText: JSON.stringify({
               presentingComplaints: "Syncope",
               courseInHospital: "Patient presented with syncope and BP 90/60 mmHg. Admitted under Cardiology for inpatient monitoring.",
@@ -343,10 +343,13 @@ async function main() {
         circuitBreaker: new ModelCircuitBreaker(),
       }
     );
-    check(res.ok === true && res.model === "gpt-6.2-sol", "6a. fabricated discharge improvement/stability/meds caught -> GPT-6.2 Sol fallback passes");
+    check(
+      res.ok === true && res.attempts[0]?.status === "rejected_validation" && res.model === "claude-sonnet-5-5",
+      "6a. fabricated discharge improvement/stability/meds caught on GPT-6.2 Sol -> Claude Sonnet 5.5 fallback passes"
+    );
   }
 
-  // ── 7. Handover: SBAR label prohibition + Serial labs + Gemini Pro fallback ──
+  // ── 7. Handover: SBAR label prohibition + Serial labs + Gemini Neon Pro fallback ──
   {
     const res = await executeClinicalAiTask(
       {
@@ -354,9 +357,23 @@ async function main() {
         mode: "candidate_modernized",
         sourceText:
           "Bed 3: 62M sepsis. SpO2 92% on 4L O2. Lactate 4.2 at 10:00 -> 2.1 at 12:00. Inj. Pip-Tazo 4.5g IV given.",
+        context: { geminiNeonQuotaConfirmed: true },
       },
       {
         adapters: {
+          openai: async () => ({
+            rawText: JSON.stringify({
+              patients: [
+                {
+                  bedNo: "3",
+                  summary: "Situation: 62M sepsis. Background: SBAR card.",
+                },
+              ],
+            }),
+            inputTokens: 200,
+            outputTokens: 60,
+            latencyMs: 45,
+          }),
           anthropic: async () => ({
             rawText: JSON.stringify({
               patients: [
@@ -392,8 +409,8 @@ async function main() {
         circuitBreaker: new ModelCircuitBreaker(),
       }
     );
-    check(res.ok === true && res.provider === "google" && res.model === "gemini-4-neon", "7a. SBAR-leaking Claude attempts rejected -> Gemini Neon Pro fallback succeeds");
-    check(res.attempts[2].thoughtTokens === 40, "7b. Gemini thought tokens accounted in attempt metrics");
+    check(res.ok === true && res.provider === "google" && res.model === "gemini-4-neon", "7a. SBAR-leaking GPT-6.2 Sol & Claude Sonnet attempts rejected -> quota-confirmed Gemini Neon Pro fallback succeeds");
+    check(res.attempts[2]?.thoughtTokens === 40, "7b. Gemini thought tokens accounted in attempt metrics");
   }
 
   // ── 8. MATE Target Binding Correctness & Task Separation ────────
@@ -531,6 +548,9 @@ async function main() {
           },
           anthropic: async (p) => {
             throw new ProviderAdapterError({ code: "TIMEOUT", provider: "anthropic", model: p.model.id, message: "timeout" });
+          },
+          google: async (p) => {
+            throw new ProviderAdapterError({ code: "TIMEOUT", provider: "google", model: p.model.id, message: "timeout" });
           },
         },
       }

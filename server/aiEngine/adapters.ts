@@ -1,15 +1,22 @@
 /**
  * server/aiEngine/adapters.ts
  *
- * Provider-specific execution adapters (OpenAI, Anthropic, Google) with
- * model-accurate parameter handling, timeout protection, truncation detection,
- * safe error sanitization (never exposing secrets), and mock transport injection
- * for deterministic benchmarking.
+ * Provider-specific execution adapters (OpenAI, Anthropic, Google) with:
+ *  - Official 2026 SDK request shapes:
+ *      * OpenAI Responses API (`text.format.json_schema`) & Chat Completions fallback
+ *      * Anthropic Messages API (Claude 5.5 omits `temperature`/`top_p`/`top_k`, uses `output_config`)
+ *      * Google Gemini 4 Interactions API (`store: false`, `User-Agent: "aistudio-build"`,
+ *        `response_format: { type: "text", mime_type: "application/json", schema }`,
+ *        `thinking_level` never `"minimal"`) + Gemini 3.1 Pro fallback
+ *  - Strict terminal status, refusal, truncation, and cancellation handling
+ *  - Hard overall deadline racing (`raceWithDeadline`) independent of SDK retries (`maxRetries: 0`)
+ *  - Safe error sanitization (never exposing keys, raw PHI, or provider internals)
  */
 
 import Anthropic from "@anthropic-ai/sdk";
 import OpenAI from "openai";
 import { GoogleGenAI } from "@google/genai";
+import { toProviderJsonSchema } from "./schemas.ts";
 import type {
   AdapterCallParams,
   AdapterCallResult,
@@ -46,13 +53,25 @@ export class ProviderAdapterError extends Error {
 function classifyProviderException(
   err: any,
   provider: ClinicalAiProvider,
-  model: string
+  model: string,
+  externalSignal?: AbortSignal
 ): ProviderAdapterError {
   if (err instanceof ProviderAdapterError) return err;
   const status = typeof err?.status === "number" ? err.status : undefined;
   const msg = String(err?.message || err || "Unknown error");
 
-  if (err?.name === "AbortError" || /abort|timed?\s*out/i.test(msg)) {
+  if (externalSignal?.aborted && !/timeout|budget/i.test(String((externalSignal as any).reason || ""))) {
+    return new ProviderAdapterError({
+      code: "CANCELLED",
+      provider,
+      model,
+      message: "Request cancelled before provider completed response.",
+      httpStatus: 499,
+      retryable: false,
+    });
+  }
+
+  if (err?.name === "AbortError" || /abort|timed?\s*out|deadline/i.test(msg)) {
     return new ProviderAdapterError({
       code: "TIMEOUT",
       provider,
@@ -62,7 +81,7 @@ function classifyProviderException(
       retryable: true,
     });
   }
-  if (status === 401 || status === 403 || /invalid\s*api\s*key|authentication/i.test(msg)) {
+  if (status === 401 || status === 403 || /invalid\s*api\s*key|authentication|unauthorized/i.test(msg)) {
     return new ProviderAdapterError({
       code: "AUTH_FAILED",
       provider,
@@ -102,31 +121,125 @@ function classifyProviderException(
   });
 }
 
-function withTimeoutSignal(timeoutMs: number, externalSignal?: AbortSignal): {
+function createDeadlineContext(
+  timeoutMs: number,
+  externalSignal: AbortSignal | undefined,
+  provider: ClinicalAiProvider,
+  model: string
+): {
   signal: AbortSignal;
+  race: <T>(promise: Promise<T>) => Promise<T>;
   cleanup: () => void;
 } {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("Request timeout")), timeoutMs);
-  const onExternal = () => controller.abort(new Error("Aborted by parent budget"));
-  if (externalSignal) {
-    if (externalSignal.aborted) controller.abort(new Error("Parent budget already exhausted"));
-    else externalSignal.addEventListener("abort", onExternal, { once: true });
+  const safeTimeoutMs = Math.max(50, Math.trunc(timeoutMs));
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let onExternal: (() => void) | null = null;
+  let rejectDeadline: ((err: ProviderAdapterError) => void) | null = null;
+
+  const deadlinePromise = new Promise<never>((_resolve, reject) => {
+    rejectDeadline = reject;
+  });
+  // Prevent unhandledRejection if the main promise settles first
+  deadlinePromise.catch(() => {});
+
+  const failWith = (code: "TIMEOUT" | "CANCELLED", message: string, httpStatus: number) => {
+    if (!controller.signal.aborted) {
+      controller.abort(new Error(message));
+    }
+    rejectDeadline?.(
+      new ProviderAdapterError({
+        code,
+        provider,
+        model,
+        message,
+        httpStatus,
+        retryable: code === "TIMEOUT",
+      })
+    );
+  };
+
+  if (externalSignal?.aborted) {
+    const isBudgetTimeout = /timeout|budget/i.test(String((externalSignal as any).reason || ""));
+    failWith(
+      isBudgetTimeout ? "TIMEOUT" : "CANCELLED",
+      isBudgetTimeout ? "Overall AI request deadline reached." : "Request cancelled before provider call.",
+      isBudgetTimeout ? 504 : 499
+    );
+  } else {
+    timer = setTimeout(() => {
+      failWith("TIMEOUT", "Request timed out before provider completed response.", 504);
+    }, safeTimeoutMs);
+
+    if (externalSignal) {
+      onExternal = () => {
+        const isBudgetTimeout = /timeout|budget/i.test(String((externalSignal as any).reason || ""));
+        failWith(
+          isBudgetTimeout ? "TIMEOUT" : "CANCELLED",
+          isBudgetTimeout ? "Overall AI request deadline reached." : "Request cancelled by caller.",
+          isBudgetTimeout ? 504 : 499
+        );
+      };
+      externalSignal.addEventListener("abort", onExternal, { once: true });
+    }
   }
+
   return {
     signal: controller.signal,
+    race: <T>(promise: Promise<T>) => Promise.race([promise, deadlinePromise]),
     cleanup: () => {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener("abort", onExternal);
+      if (timer) clearTimeout(timer);
+      if (externalSignal && onExternal) externalSignal.removeEventListener("abort", onExternal);
     },
   };
 }
 
-function thinkingBudgetForEffort(effort?: string): "minimal" | "low" | "medium" | "high" {
-  if (effort === "minimal" || effort === "none") return "minimal";
-  if (effort === "low") return "low";
+/**
+ * Gemini 4 Interactions API rejects `thinking_level: "minimal"` with HTTP 400.
+ * Always map minimal/none/low -> "low", medium -> "medium", high -> "high".
+ */
+export function thinkingLevelForGemini4(effort?: string): "low" | "medium" | "high" {
   if (effort === "high") return "high";
-  return "medium";
+  if (effort === "medium") return "medium";
+  return "low";
+}
+
+function extractOpenAIResponsesText(res: any): { text: string; refused: boolean } {
+  let refused = false;
+  if (Array.isArray(res?.output)) {
+    const parts: string[] = [];
+    for (const item of res.output) {
+      if (item?.type === "refusal") refused = true;
+      if (Array.isArray(item?.content)) {
+        for (const c of item.content) {
+          if (c?.type === "refusal") refused = true;
+          if ((c?.type === "output_text" || c?.type === "text") && typeof c?.text === "string") {
+            parts.push(c.text);
+          }
+        }
+      }
+    }
+    if (parts.length > 0) return { text: parts.join(""), refused };
+  }
+  return { text: typeof res?.output_text === "string" ? res.output_text : "", refused };
+}
+
+function extractGeminiInteractionText(res: any): { text: string; refused: boolean } {
+  let refused = false;
+  if (typeof res?.output_text === "string" && res.output_text.length > 0) {
+    return { text: res.output_text, refused: false };
+  }
+  if (Array.isArray(res?.outputs)) {
+    const parts: string[] = [];
+    for (const out of res.outputs) {
+      if (out?.type === "refusal" || out?.finish_reason === "SAFETY") refused = true;
+      if (out?.type === "text" && typeof out?.text === "string") {
+        parts.push(out.text);
+      }
+    }
+    return { text: parts.join(""), refused };
+  }
+  return { text: "", refused };
 }
 
 /**
@@ -145,7 +258,7 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
   }
 
   const started = Date.now();
-  const { signal, cleanup } = withTimeoutSignal(params.timeoutMs, params.signal);
+  const deadline = createDeadlineContext(params.timeoutMs, params.signal, "openai", params.model.id);
 
   try {
     const client = new OpenAI({ apiKey, maxRetries: 0 });
@@ -167,23 +280,66 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
           format: {
             type: "json_schema",
             name: params.schemaName || "ermate_output",
-            schema: params.jsonSchema,
+            schema: toProviderJsonSchema(params.jsonSchema, "openai"),
             strict: false,
           },
         };
       }
-      const res: any = await client.responses.create(req, { signal });
+      const res: any = await deadline.race(client.responses.create(req, { signal: deadline.signal }));
       const latencyMs = Date.now() - started;
+
       if (res?.status === "incomplete") {
         throw new ProviderAdapterError({
           code: "TRUNCATED_OUTPUT",
           provider: "openai",
           model: params.model.id,
           message: `OpenAI response truncated (${res?.incomplete_details?.reason || "max_output_tokens"}).`,
+          httpStatus: 200,
           retryable: true,
         });
       }
-      const rawText = String(res?.output_text || "");
+      if (res?.status === "cancelled") {
+        throw new ProviderAdapterError({
+          code: "CANCELLED",
+          provider: "openai",
+          model: params.model.id,
+          message: "OpenAI response was cancelled.",
+          httpStatus: 499,
+          retryable: false,
+        });
+      }
+      if (res?.status && res.status !== "completed") {
+        throw new ProviderAdapterError({
+          code: "PROVIDER_ERROR",
+          provider: "openai",
+          model: params.model.id,
+          message: `OpenAI response ended with non-completed status "${res.status}".`,
+          httpStatus: 502,
+          retryable: true,
+        });
+      }
+
+      const { text: rawText, refused } = extractOpenAIResponsesText(res);
+      if (refused) {
+        throw new ProviderAdapterError({
+          code: "PROVIDER_REFUSAL",
+          provider: "openai",
+          model: params.model.id,
+          message: "OpenAI refused the clinical request.",
+          httpStatus: 200,
+          retryable: true,
+        });
+      }
+      if (!rawText.trim()) {
+        throw new ProviderAdapterError({
+          code: "MALFORMED_OUTPUT",
+          provider: "openai",
+          model: params.model.id,
+          message: "OpenAI returned an empty response.",
+          httpStatus: 200,
+          retryable: true,
+        });
+      }
       return {
         rawText,
         finishReason: res?.status || "completed",
@@ -206,10 +362,10 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
       ...(params.model.supportsTemperature ? { temperature: params.temperature } : {}),
       ...(params.jsonSchema ? { response_format: { type: "json_object" } } : {}),
     };
-    const completion: any = await client.chat.completions.create(req, { signal });
+    const completion: any = await deadline.race(client.chat.completions.create(req, { signal: deadline.signal }));
     const latencyMs = Date.now() - started;
     const choice = completion?.choices?.[0];
-    if (choice?.message?.refusal) {
+    if (choice?.message?.refusal || choice?.finish_reason === "content_filter") {
       throw new ProviderAdapterError({
         code: "PROVIDER_REFUSAL",
         provider: "openai",
@@ -229,8 +385,19 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
         retryable: true,
       });
     }
+    const rawText = String(choice?.message?.content || "");
+    if (!rawText.trim()) {
+      throw new ProviderAdapterError({
+        code: "MALFORMED_OUTPUT",
+        provider: "openai",
+        model: params.model.id,
+        message: "OpenAI returned an empty completion.",
+        httpStatus: 200,
+        retryable: true,
+      });
+    }
     return {
-      rawText: String(choice?.message?.content || ""),
+      rawText,
       finishReason: choice?.finish_reason || "stop",
       inputTokens: Number(completion?.usage?.prompt_tokens || 0),
       outputTokens: Number(completion?.usage?.completion_tokens || 0),
@@ -238,15 +405,15 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
       latencyMs,
     };
   } catch (err: any) {
-    throw classifyProviderException(err, "openai", params.model.id);
+    throw classifyProviderException(err, "openai", params.model.id, params.signal);
   } finally {
-    cleanup();
+    deadline.cleanup();
   }
 }
 
 /**
  * Default Anthropic Adapter.
- * CRITICAL: Claude 5.5 models omit `temperature`/`top_p` (which 400 on Anthropic 2026 API)
+ * CRITICAL: Claude 5.5 models omit `temperature`/`top_p`/`top_k` (which 400 on Anthropic 2026 API)
  * and pass `output_config: { effort, format }` when structured schema is provided.
  */
 export async function callAnthropicAdapter(params: AdapterCallParams): Promise<AdapterCallResult> {
@@ -262,7 +429,7 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
   }
 
   const started = Date.now();
-  const { signal, cleanup } = withTimeoutSignal(params.timeoutMs, params.signal);
+  const deadline = createDeadlineContext(params.timeoutMs, params.signal, "anthropic", params.model.id);
 
   try {
     const client = new Anthropic({ apiKey, maxRetries: 0 });
@@ -285,12 +452,15 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
       else if (eff === "minimal" || eff === "none") oc.effort = "low";
 
       if (params.jsonSchema && params.model.supportsStructuredSchema) {
-        oc.format = { type: "json_schema", schema: params.jsonSchema };
+        oc.format = {
+          type: "json_schema",
+          schema: toProviderJsonSchema(params.jsonSchema, "anthropic"),
+        };
       }
       if (Object.keys(oc).length > 0) payload.output_config = oc;
     }
 
-    const msg: any = await client.messages.create(payload, { signal });
+    const msg: any = await deadline.race(client.messages.create(payload, { signal: deadline.signal }));
     const latencyMs = Date.now() - started;
 
     if (msg?.stop_reason === "refusal") {
@@ -313,11 +483,32 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
         retryable: true,
       });
     }
+    if (msg?.stop_reason && !["end_turn", "stop_sequence"].includes(msg.stop_reason)) {
+      throw new ProviderAdapterError({
+        code: "PROVIDER_ERROR",
+        provider: "anthropic",
+        model: params.model.id,
+        message: `Anthropic ended with unexpected stop_reason "${msg.stop_reason}".`,
+        httpStatus: 502,
+        retryable: true,
+      });
+    }
 
-    const textBlock = Array.isArray(msg?.content)
-      ? msg.content.find((c: any) => c?.type === "text")
-      : undefined;
-    const rawText = String(textBlock?.text || "");
+    const textBlocks = Array.isArray(msg?.content)
+      ? msg.content.filter((c: any) => c?.type === "text" && typeof c?.text === "string").map((c: any) => c.text)
+      : [];
+    const rawText = textBlocks.join("");
+    if (!rawText.trim()) {
+      throw new ProviderAdapterError({
+        code: "MALFORMED_OUTPUT",
+        provider: "anthropic",
+        model: params.model.id,
+        message: "Anthropic returned an empty response.",
+        httpStatus: 200,
+        retryable: true,
+      });
+    }
+
     const u = msg?.usage || {};
     const inputTokens =
       Number(u.input_tokens || 0) +
@@ -333,16 +524,17 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
       latencyMs,
     };
   } catch (err: any) {
-    throw classifyProviderException(err, "anthropic", params.model.id);
+    throw classifyProviderException(err, "anthropic", params.model.id, params.signal);
   } finally {
-    cleanup();
+    deadline.cleanup();
   }
 }
 
 /**
  * Default Google Adapter (@google/genai).
- * Uses `ai.interactions.create` (`store: false`, `generation_config.thinking_level`,
- * `response_format`) for Gemini 4 models (`gemini-4-hydrogen`, `gemini-4-neon`),
+ * Uses `ai.interactions.create` (`store: false`, `User-Agent: "aistudio-build"`,
+ * `response_format: { type: "text", mime_type: "application/json", schema }`,
+ * `generation_config.thinking_level` in ["low","medium","high"]) for Gemini 4 models,
  * and `ai.models.generateContent` for Gemini 3.1 Pro fallback.
  */
 export async function callGoogleAdapter(params: AdapterCallParams): Promise<AdapterCallResult> {
@@ -358,10 +550,13 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
   }
 
   const started = Date.now();
-  const { signal, cleanup } = withTimeoutSignal(params.timeoutMs, params.signal);
+  const deadline = createDeadlineContext(params.timeoutMs, params.signal, "google", params.model.id);
 
   try {
-    const ai = new GoogleGenAI({ apiKey });
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+    });
 
     if (params.model.useInteractionsApi) {
       const req: any = {
@@ -369,15 +564,27 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
         input: params.userPrompt,
         store: false,
         ...(params.systemPrompt ? { system_instruction: params.systemPrompt } : {}),
-        ...(params.jsonSchema ? { response_format: params.jsonSchema } : {}),
+        ...(params.jsonSchema
+          ? {
+              response_format: {
+                type: "text",
+                mime_type: "application/json",
+                schema: toProviderJsonSchema(params.jsonSchema, "google"),
+              },
+            }
+          : {}),
         generation_config: {
           max_output_tokens: Math.min(params.maxOutputTokens, params.model.maxOutputTokensCap),
-          thinking_level: thinkingBudgetForEffort(params.effort || params.model.defaultEffort),
+          thinking_level: thinkingLevelForGemini4(params.effort || params.model.defaultEffort),
         },
       };
 
-      const interactionPromise = ai.interactions.create(req, { signal });
-      const res: any = await interactionPromise;
+      const res: any = await deadline.race(
+        ai.interactions.create(req, {
+          signal: deadline.signal,
+          headers: { "User-Agent": "aistudio-build" },
+        } as any)
+      );
       const latencyMs = Date.now() - started;
 
       if (res?.status === "incomplete") {
@@ -390,18 +597,49 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
           retryable: true,
         });
       }
+      if (res?.status === "cancelled") {
+        throw new ProviderAdapterError({
+          code: "CANCELLED",
+          provider: "google",
+          model: params.model.id,
+          message: "Gemini interaction was cancelled.",
+          httpStatus: 499,
+          retryable: false,
+        });
+      }
       if (res?.status && res.status !== "completed") {
         throw new ProviderAdapterError({
           code: "PROVIDER_ERROR",
           provider: "google",
           model: params.model.id,
           message: `Gemini interaction ended with status "${res.status}".`,
-          httpStatus: 500,
+          httpStatus: 502,
           retryable: true,
         });
       }
 
-      const rawText = String(res?.output_text || "");
+      const { text: rawText, refused } = extractGeminiInteractionText(res);
+      if (refused) {
+        throw new ProviderAdapterError({
+          code: "PROVIDER_REFUSAL",
+          provider: "google",
+          model: params.model.id,
+          message: "Gemini refused the clinical request.",
+          httpStatus: 200,
+          retryable: true,
+        });
+      }
+      if (!rawText.trim()) {
+        throw new ProviderAdapterError({
+          code: "MALFORMED_OUTPUT",
+          provider: "google",
+          model: params.model.id,
+          message: "Gemini interaction returned empty output.",
+          httpStatus: 200,
+          retryable: true,
+        });
+      }
+
       const u = res?.usage || {};
       return {
         rawText,
@@ -420,15 +658,27 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       ...(params.systemPrompt ? { systemInstruction: params.systemPrompt } : {}),
       ...(params.model.supportsTemperature ? { temperature: params.temperature } : {}),
       ...(params.jsonSchema ? { responseMimeType: "application/json" } : {}),
-      abortSignal: signal,
+      abortSignal: deadline.signal,
     };
-    const res: any = await ai.models.generateContent({
-      model: params.model.id,
-      contents: params.userPrompt,
-      config,
-    });
+    const res: any = await deadline.race(
+      ai.models.generateContent({
+        model: params.model.id,
+        contents: params.userPrompt,
+        config,
+      })
+    );
     const latencyMs = Date.now() - started;
     const candidate = res?.candidates?.[0];
+    if (candidate?.finishReason === "SAFETY" || candidate?.finishReason === "RECITATION" || candidate?.finishReason === "PROHIBITED_CONTENT") {
+      throw new ProviderAdapterError({
+        code: "PROVIDER_REFUSAL",
+        provider: "google",
+        model: params.model.id,
+        message: `Gemini refused output (${candidate.finishReason}).`,
+        httpStatus: 200,
+        retryable: true,
+      });
+    }
     if (candidate?.finishReason === "MAX_TOKENS") {
       throw new ProviderAdapterError({
         code: "TRUNCATED_OUTPUT",
@@ -440,6 +690,16 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       });
     }
     const rawText = String(res?.text || "");
+    if (!rawText.trim()) {
+      throw new ProviderAdapterError({
+        code: "MALFORMED_OUTPUT",
+        provider: "google",
+        model: params.model.id,
+        message: "Gemini returned empty output.",
+        httpStatus: 200,
+        retryable: true,
+      });
+    }
     const u = res?.usageMetadata || {};
     return {
       rawText,
@@ -451,9 +711,9 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       latencyMs,
     };
   } catch (err: any) {
-    throw classifyProviderException(err, "google", params.model.id);
+    throw classifyProviderException(err, "google", params.model.id, params.signal);
   } finally {
-    cleanup();
+    deadline.cleanup();
   }
 }
 

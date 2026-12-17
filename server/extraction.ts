@@ -1,6 +1,11 @@
 import { extractFromTranscript, sanitizeExtracted } from "./voiceExtraction.ts";
 
 import { deidentifyText } from "./deidentify.ts";
+import {
+  deidentifyCaseDataForPrompt,
+  sanitizeDiagnosticMessage,
+  validateOutboundPayloadNoPhi,
+} from "./aiEngine/privacy.ts";
 
 import { cleanExtractionOutput } from "./extractionCleanup.ts";
 
@@ -3024,6 +3029,11 @@ export async function generateDischargeSummary(
 
 }> {
 
+  // AI-15: Strip PHI keys and de-identify all strings before sending caseData externally.
+  const patientName = caseData?.patientInfo?.name || caseData?.patientName || caseData?.name || null;
+  const clinicianName = caseData?.treatingERPhysician || caseData?.doctorName || null;
+  const safeCaseData = deidentifyCaseDataForPrompt(caseData);
+
   const prompt = `
 
 You are generating a clinical discharge summary for an Indian Emergency Department.
@@ -3042,7 +3052,7 @@ Do NOT invent information.
 
 CASE DATA:
 
-${JSON.stringify(caseData, null, 2)}
+${JSON.stringify(safeCaseData, null, 2)}
 
  
 
@@ -3082,7 +3092,7 @@ GENERATE A COMPLETE DISCHARGE SUMMARY WITH THESE 6 SECTIONS:
 
 6. SIGNATURES
 
-   (ED Resident name, ED Consultant name, date, legal disclaimer)
+   (Leave clinician signature lines blank for local re-injection, include standard legal disclaimer)
 
  
 
@@ -3094,7 +3104,18 @@ No markdown formatting.
 
 `;
 
- 
+  const phiCheck = validateOutboundPayloadNoPhi({
+    userPrompt: prompt,
+    patientName: typeof patientName === "string" ? patientName : null,
+    clinicianName: typeof clinicianName === "string" ? clinicianName : null,
+  });
+  if (!phiCheck.clean) {
+    console.warn("[DischargeSummary] Blocked outbound transmission due to residual PHI:", phiCheck.findings.join(","));
+    return {
+      success: false,
+      error: "Blocked external transmission: protected health identifier detected after de-identification.",
+    };
+  }
 
   try {
 
@@ -3116,7 +3137,7 @@ No markdown formatting.
 
     } catch (err2: any) {
 
-      console.error("[DischargeSummary] Failed:", err2);
+      console.error("[DischargeSummary] Failed:", sanitizeDiagnosticMessage(err2?.message || String(err2)));
 
       return {
 
@@ -3150,6 +3171,10 @@ export async function generateDifferentials(
 
 }> {
 
+  const patientName = caseData?.patientInfo?.name || caseData?.patientName || caseData?.name || null;
+  const clinicianName = caseData?.treatingERPhysician || caseData?.doctorName || null;
+  const safeCaseData = deidentifyCaseDataForPrompt(caseData);
+
   const prompt = `
 
 You are an emergency medicine consultant at an Indian hospital.
@@ -3172,7 +3197,7 @@ For each differential:
 
 CASE DATA:
 
-${JSON.stringify(caseData, null, 2)}
+${JSON.stringify(safeCaseData, null, 2)}
 
  
 
@@ -3200,7 +3225,18 @@ Return JSON only:
 
 `;
 
- 
+  const phiCheck = validateOutboundPayloadNoPhi({
+    userPrompt: prompt,
+    patientName: typeof patientName === "string" ? patientName : null,
+    clinicianName: typeof clinicianName === "string" ? clinicianName : null,
+  });
+  if (!phiCheck.clean) {
+    console.warn("[Differentials] Blocked outbound transmission due to residual PHI:", phiCheck.findings.join(","));
+    return {
+      success: false,
+      error: "Blocked external transmission: protected health identifier detected after de-identification.",
+    };
+  }
 
   try {
 
@@ -3228,7 +3264,7 @@ Return JSON only:
 
   } catch (err: any) {
 
-    console.error("[Differentials] Claude Sonnet reasoning error:", err);
+    console.error("[Differentials] Claude Sonnet reasoning error:", sanitizeDiagnosticMessage(err?.message || String(err)));
 
     return {
 

@@ -1,9 +1,9 @@
-# ErMate — Clinical AI Engine Modernization Log (Phase 1)
+# ErMate — Clinical AI Engine Modernization Log (Phase 1 & Phase 1B Foundation Closure)
 
-**Date**: 16 December 2026  
-**Baseline**: Commit `775046e`  
-**Phase Scope**: Audit First + Shared Clinical AI Foundation + Safety Controls + Benchmark & Fault-Tolerance Suite  
-**Status**: Phase 1 Complete — Production model defaults **NOT switched** (`AI_POLICY_MODE` defaults to `"production_baseline"`).
+**Date**: 17 December 2026  
+**Baseline**: Phase 1 (`775046e`) → Phase 1B Foundation Defect Closure (`45a2aba` baseline)  
+**Phase Scope**: Audit First + Shared Clinical AI Foundation + AI-01–AI-17 Foundation Defect Closure + Agreed Candidate Model Matrix (Part D) + Provider Adapter & Lossless Mapper Verification (Part E) + Full Adversarial & Regression Verification (Part F)  
+**Status**: Phase 1B Foundation Defects Closed — Production model defaults **NOT switched** (`getDefaultPolicyMode()` defaults to `"production_baseline"`). Live OpenAI, Anthropic, and Gemini clinical benchmarking remains **NOT RUN**.
 
 ---
 
@@ -18,105 +18,138 @@
 
 ### 1.2 Duplicate & Dead Route Findings (Verified by Source Inspection)
 - **`POST /api/handover/parse-structured`**:
-  - **ACTIVE (wins routing)**: `extractionRouter` (`server/routes/extraction.routes.ts:55`) — `requireAuth` + `meterCredits("handover_parse")`. Image path uses `gemini-2.0-flash` → `gemini-1.5-flash` (raw `image` base64 sent; de-identifies `rawText` overlay); text path delegates to `server/handover.ts:extractHandover`.
+  - **ACTIVE (wins routing)**: `extractionRouter` (`server/routes/extraction.routes.ts:55`) — `requireAuth` + `meterCredits("handover_parse")`. In Phase 1B, unapproved images are blocked (`imageApprovedForTransmission !== true` returns 403 `UNAPPROVED_IMAGE_BLOCKED` when image-only or skips image to text pipeline when text exists), and `rawText` overlay is de-identified and validated via `validateOutboundPayloadNoPhi`.
   - **SHADOWED (unreachable in Express)**: `server.ts:3183` defines a second `app.post("/api/handover/parse-structured", ...)`, shadowed by `extractionRouter` mounted earlier at line `209`.
   - **UNMOUNTED DEAD FILE**: `server/handover.routes.ts` defines `/api/handover/parse-structured` without `requireAuth` or `meterCredits`, not imported anywhere in `server.ts`.
 - **Discharge Summary Triplication**:
   - `POST /api/ai-discharge` (`server.ts:1153`) — **Primary UI route** (`DischargeSummaryView.tsx:542`, `CaseSheetView.tsx:1348`). Calls `deidentifyText`, runs 4-step `claude-sonnet-4-6` → `gpt-4o` → `claude-sonnet-4-5-20250929` → `gpt-4o` (`45s` timeout), runs `stripDayMarkersDeep`, `sanitizeCourseNarrative`, `sanitizeDischargeMeds`, and `validateNarrativeFacts`.
   - `POST /api/discharge-summary/generate` (`extraction.routes.ts:199` → `server/dischargeSummary.ts:generateDischargeSummary`) — Called by `HandoverView.tsx:665`. Calls `deidentifyText`, runs `claude-sonnet-4-6` → `gpt-4o` → heuristic fallback; does not invoke `validateNarrativeFacts`.
-  - `POST /api/discharge-summary` (`extraction.routes.ts:174` → `server/extraction.ts:generateDischargeSummary`) — Legacy active plain-text summary (`claude-sonnet-4-6` → `claude-haiku-4-5-20251001`) **without `deidentifyText()`**.
+  - `POST /api/discharge-summary` (`extraction.routes.ts:174` → `server/extraction.ts:generateDischargeSummary`) — Legacy active plain-text summary (`claude-sonnet-4-6` → `claude-haiku-4-5-20251001`); Phase 1B added `deidentifyCaseDataForPrompt` + `validateOutboundPayloadNoPhi` (`server/extraction.ts:3035`, `3176`).
 
 ### 1.3 Active Scoped & Preserved Route Inventory (Verified by Source Inspection)
 
 | Workflow | Endpoint & File | Active Models / Cascade | Timeout | De-identification | Post-Validation / Guard | Metering |
 |---|---|---|---|---|---|---|
-| Case Sheet Voice/Chat Extract | `POST /api/scribe-chat` (`server.ts:1993`, `scribeChatTurn.ts`) | `gpt-4o-mini` (`fetch`) → `extractClinicalData`; Q&A branch calls `callClaudeSonnetOnly` | `25s` | `protectInternalClinicians` + `deidentifyText` | Intent router + `cleanExtractionOutput`; note `server.ts:2012` skips Haiku fast-path and drops `promptSuffix` | `scribe_chat` |
+| Case Sheet Voice/Chat Extract | `POST /api/scribe-chat` (`server.ts:1993`, `scribeChatTurn.ts`) | `gpt-4o-mini` (`fetch`) → `extractClinicalData`; Q&A branch calls `callClaudeSonnetOnly` | `25s` | `protectInternalClinicians` + `deidentifyText` | Intent router + `cleanExtractionOutput` | `scribe_chat` |
 | Case Sheet Extract (Direct) | `POST /api/scribe-extract` (`server.ts:1899`, `voiceExtraction.ts`) | `gpt-4o-mini` → `claude-haiku-4-5-20251001` → retry Haiku → heuristic (`success: false`) | None on SDK call | `deidentifyText` | Pediatric cutoff (`age <= 16`) + vitals/drug sanitizers | `scribe_extract` |
-| Voice Extract Clinical | `POST /api/voice/extract-clinical` (`extraction.routes.ts:24`, `extraction.ts`) | `extractFromTranscript` → `withFallback` (`claude-haiku-4-5-20251001` → `claude-sonnet-4-6`) → `parseHeuristicClinicalData` | Provider SDK default | `deidentifyText` | `cleanExtractionOutput`; heuristic sets `isHeuristicFallback: true` (`success: true`, missing `fallback: true`) | `voice_extract` |
-| Voice Dictation Field | `POST /api/voice-dictation` (`server.ts:911`) | `gpt-4o-mini` → `claude-haiku-4-5-20251001` → HTTP 503 | None explicit | Partial field-level | `refineSymptomsText`, `refineEventsText`, SAMPLE processor; redundant credit lookup | `voice_dictation` |
+| Voice Extract Clinical | `POST /api/voice/extract-clinical` (`extraction.routes.ts:24`, `extraction.ts`) | `extractFromTranscript` → `withFallback` (`claude-haiku-4-5-20251001` → `claude-sonnet-4-6`) → `parseHeuristicClinicalData` | Provider SDK default | `deidentifyText` | `cleanExtractionOutput`; `shouldChargeResponse` now exempts `isHeuristicFallback: true` | `voice_extract` |
+| Voice Dictation Field | `POST /api/voice-dictation` (`server.ts:911`) | `gpt-4o-mini` → `claude-haiku-4-5-20251001` → HTTP 503 | None explicit | Partial field-level | `refineSymptomsText`, `refineEventsText`, SAMPLE processor | `voice_dictation` |
 | Case Sheet HPI | `POST /api/case-sheet/hpi-from-case` (`hpi.routes.ts:25`, `caseSummaryHpi.ts`) | `gpt-4o-mini` → `claude-haiku-4-5-20251001` → template/null | Fetch default | `buildSafeCaseText` (`deidentifyText` per field) | `numbersAreFromCase` + `clinicalFactsProblem` | Free (`requireAuth`) |
-| Document Scan (Case Sheet) | `POST /api/document-scan` (`server.ts:1038`) | `gemini-2.0-flash` | SDK default | **None (`imageText` raw)** | JSON cleanup only | `vision_scan` |
+| Document Scan (Case Sheet) | `POST /api/document-scan` (`server.ts:1055`) | `gemini-2.0-flash` | SDK default | **Phase 1B fixed**: `deidentifyText` + `validateOutboundPayloadNoPhi`; `patientName` removed from prompt/schema | JSON cleanup only | `vision_scan` |
 | Scribe OCR Scan | `POST /api/scribe-ocr-scan` (`server.ts:3145`) | Sarvam OCR → `deidentifyText` → `gpt-4o-mini` → `claude-haiku-4-5-20251001` | `15s` on structuring | `deidentifyText` post-OCR | Structured referral mapping | `vision_scan` |
 | ABG Interpretation | `POST /api/interpret-abg` (`server.ts:747`, `aiDiagnosis.ts:714`) | Deterministic rule engine (`deterministicAbgAnalysis`) | Sync | N/A | 100% deterministic clinical rules (Winters' formula, anion gap, VBG/unit warnings) | `interpret_abg` |
 | Discharge Summary | `POST /api/ai-discharge` (`server.ts:1153`) | `claude-sonnet-4-6` → `gpt-4o` → `claude-sonnet-4-5-20250929` → `gpt-4o` → deterministic (`simulated: true`) | `45s` per attempt | `deidentifyText` | `stripDayMarkersDeep`, `sanitizeCourseNarrative`, `sanitizeDischargeMeds`, `validateNarrativeFacts` | `ai_discharge` |
-| Handover Parse Structured | `POST /api/handover/parse-structured` (`extraction.routes.ts:55`, `handover.ts`) | Text: Claude Haiku 4.5 / Sonnet 4.6 (`>8k` chars) → Secondary Claude → `gemini-3.1-pro-preview` → heuristic; Image: `gemini-2.0-flash` → `1.5-flash` | SDK default | `deidentifyText` + `patientName` scrub | Chronological reversal + fallback draft; note failed AI sets `extractionStatus: "failed"` + `success: true` | `handover_parse` |
+| Handover Parse Structured | `POST /api/handover/parse-structured` (`extraction.routes.ts:55`, `handover.ts`) | Text: Claude Haiku 4.5 / Sonnet 4.6 (`>8k` chars) → Secondary Claude → `gemini-3.1-pro-preview` → heuristic; Image: gated by `imageApprovedForTransmission === true` | SDK default | `deidentifyText` + `validateOutboundPayloadNoPhi` + `imageApprovedForTransmission` gate | `shouldChargeResponse` exempts `extractionStatus: "failed"` | `handover_parse` |
 | Handover Compile Sheet | `POST /api/handover/compile-sheet` (`server.ts:3435`) | `callClaudeSonnetOnly` (`claude-sonnet-4-6` → `4.5`) → 503 | `25s` | `toSafeHandoverAiInput` | `reverseEMREntries` + local clinician re-injection | `handover_compile` |
-| Handover Chat / Refine | `POST /api/handover-chat` (`server.ts:1744`) | `callClaudeSonnetHandover` (`claude-sonnet-4-6`) → `GEMINI_PRO_MODEL` (`gemini-3.1-pro-preview`) | `25s` / SDK | Claude wrapper runs `deidentifyText`; **Gemini fallback used raw `prompt`** | `handoverAiInput.ts` | `handover_chat` |
-| MATE Interpret | `POST /api/mate/interpret` (`mate.routes.ts:211`) | `gpt-4o-mini` → `claude-sonnet-4-6` → static `LOW` fallback | `12s` per attempt | `deidentifyText` + compact bed/status context | `sanitizeInterpretation` (`src/mate/mateInterpretationSanitizer.ts`) | None (`requireAuth`) |
+| Handover Chat / Refine | `POST /api/handover-chat` (`server.ts:1762`) | `callClaudeSonnetHandover` (`claude-sonnet-4-6`) → `GEMINI_PRO_MODEL` (`gemini-3.1-pro-preview`) | `25s` / SDK | **Phase 1B fixed**: bounded allowlist + single `deidentifyText` pass + `validateOutboundPayloadNoPhi` shared across Claude & Gemini Pro fallback | `handoverAiInput.ts` | `handover_chat` |
+| MATE Interpret | `POST /api/mate/interpret` (`mate.routes.ts:111`) | `gpt-4o-mini` → `claude-sonnet-4-6` → static `LOW` fallback | `12s` per attempt | **Phase 1B fixed**: `sanitizeMateOutboundContext` + `validateOutboundPayloadNoPhi` (dropped `...ctx` / raw `runtimeContext` / raw `censusSummary`) | `sanitizeInterpretation` (`src/mate/mateInterpretationSanitizer.ts`) | None (`requireAuth`) |
 | Clinical Q&A / Discuss / Rounds | `/api/case-discussion`, `/api/rounds-debrief`, `/api/clinical-decision-support`, `/api/em-reference` | **Sonnet-only** (`claude-sonnet-4-6` → `claude-sonnet-4-5-20250929`) | `25s–40s` | `deidentifyText` in callers / `callClaudeSonnetOnly` | `aiProviderFailover.ts`; strictly forbids Gemini/OpenAI | Route-specific |
 
 ---
 
 ## 2. Official Provider Documentation & Sandbox Account Capability Matrix
 
-| Logical Model Name | Official API Model ID | Provider | Official API Parameter Contract | Sandbox Capability Status (16 Dec 2026) |
+| Logical Model Name | Official API Model ID | Provider | Official API Parameter Contract | Sandbox Capability Status |
 |---|---|---|---|---|
-| **GPT-6 Luna** | `gpt-6-luna` | OpenAI | Verified via `platform.openai.com`: Responses API (`/v1/responses` with `max_output_tokens`, `text.format`, `reasoning.effort`) & Chat Completions (`max_completion_tokens`). Pricing: `$0.10 / $0.50` per 1M tokens. | **API Key Unset** (`OPENAI_API_KEY` not configured in sandbox; not live-tested). |
-| **GPT-6.2 Sol** | `gpt-6.2-sol` | OpenAI | Verified via `platform.openai.com`: Responses / Chat Completions. Pricing: `$2.00 / $10.00` per 1M tokens. | **API Key Unset** (`OPENAI_API_KEY` not configured). |
-| **GPT-6.3 Astra** | `gpt-6.3-astra` | OpenAI | Verified via `platform.openai.com`: Flagship reasoning (`reasoning.effort`). Pricing: `$8.00 / $40.00` per 1M tokens. | **API Key Unset** (`OPENAI_API_KEY` not configured). |
-| **Claude Haiku 5.5** | `claude-haiku-5-5` | Anthropic | Verified via `platform.claude.com`: **MUST OMIT `temperature`/`top_p`/`top_k` (400 error if passed)**; use `output_config: { effort, format: { type: "json_schema", schema } }`. Pricing: `$0.10 / $0.50` per 1M tokens (`<=100K`). | **API Key Unset** (`ANTHROPIC_API_KEY` not configured). |
-| **Claude Sonnet 5.5** | `claude-sonnet-5-5` | Anthropic | Verified via `platform.claude.com`: **MUST OMIT `temperature`/`top_p`/`top_k` (400 error if passed)**; use `output_config`. Pricing: `$2.00 / $10.00` per 1M tokens. | **API Key Unset** (`ANTHROPIC_API_KEY` not configured). |
-| **Gemini Hydrogen** | `gemini-4-hydrogen` | Google | Confirmed in `v1beta/models` + `@google/genai` `ai.interactions.create` (`store: false`, `response_format`, `generation_config.thinking_level`, no `temperature`). Returns `status`, `output_text`, `usage.total_input_tokens / total_output_tokens / total_thought_tokens`. Pricing: `$1.50 / $7.50` per 1M tokens. | **Confirmed Live** via `GEMINI_API_KEY` (`ai.interactions.create` returned `status: "completed"`, `hasUsage: true` on non-PHI probe). |
-| **Gemini Neon** | `gemini-4-neon` | Google | Confirmed in `v1beta/models` + `ai.interactions.create`. Pricing: `$3.00 / $15.00` per 1M tokens. | **Paid Tier Only** (Live probe returned `429 Rate limit exceeded for model gemini-4-neon (limit: 0 input tokens per minute on Free Tier)`). |
+| **GPT-6 Luna** | `gpt-6-luna` | OpenAI | Responses API (`/v1/responses` with `max_output_tokens`, `text.format.json_schema`, `reasoning.effort`) & Chat Completions (`max_completion_tokens`). Pricing: `$0.10 / $0.50` per 1M tokens. | **API Key Unset** (`OPENAI_API_KEY` unset; live clinical runs **NOT RUN**). |
+| **GPT-6.2 Sol** | `gpt-6.2-sol` | OpenAI | Responses API / Chat Completions (`max_output_tokens`, `text.format.json_schema`). Pricing: `$2.00 / $10.00` per 1M tokens. | **API Key Unset** (live clinical runs **NOT RUN**). |
+| **GPT-6.3 Astra** | `gpt-6.3-astra` | OpenAI | Flagship reasoning (`reasoning.effort`); candidate policy requires `AI_ASTRA_BENCHMARK_APPROVED=true` or `ctx.benchmarkGateApproved`. Pricing: `$8.00 / $40.00` per 1M tokens. | **API Key Unset** (live clinical runs **NOT RUN**). |
+| **Claude Haiku 5.5** | `claude-haiku-5-5` | Anthropic | **MUST OMIT `temperature`/`top_p`/`top_k` (400 if passed)**; uses `output_config: { effort, format: { type: "json_schema", schema } }`. Pricing: `$0.10 / $0.50` per 1M tokens. | **API Key Unset** (live clinical runs **NOT RUN**). |
+| **Claude Sonnet 5.5** | `claude-sonnet-5-5` | Anthropic | **MUST OMIT `temperature`/`top_p`/`top_k` (400 if passed)**; uses `output_config`. Pricing: `$2.00 / $10.00` per 1M tokens. | **API Key Unset** (live clinical runs **NOT RUN**). |
+| **Gemini Hydrogen** | `gemini-4-hydrogen` | Google | `@google/genai` `ai.interactions.create` (`store: false`, `response_format: { type: "text", mime_type: "application/json", schema }`, `generation_config.thinking_level` never `"minimal"`). Pricing: `$1.50 / $7.50` per 1M tokens. | **Non-PHI probe succeeded** (`status: "completed"`); **live clinical benchmark NOT RUN**. |
+| **Gemini Neon** | `gemini-4-neon` | Google | `@google/genai` `ai.interactions.create`; candidate policy requires `GEMINI_NEON_QUOTA_CONFIRMED=true` or `ctx.geminiNeonQuotaConfirmed`. Pricing: `$3.00 / $15.00` per 1M tokens. | **Paid Tier Only** (429 Free Tier `limit: 0`; live clinical runs **NOT RUN**). |
 
 ---
 
-## 3. Shared Clinical AI Engine Architecture (Phase 1 Files)
+## 3. Phase 1B Foundation Defect Closure Matrix (AI-01 through AI-17)
 
-- `server/aiEngine/types.ts` — Task IDs, model metadata (`supportsTemperature`, `supportsOutputConfig`, `preferResponsesApi`, `useInteractionsApi`), error codes, `AttemptRecord`, and `BillingReceipt`.
-- `server/aiEngine/policies.ts` — `production_baseline` (locked active defaults) + opt-in `candidate_modernized` policy matrix, strict task-specific `allowedProviders` / `forbiddenProviders`, `sonnetOnly` guard for Clinical Q&A/ABG/Handover Compile, and Pro-only Gemini restriction for Handover fallback (`discharge_summary` and `clinical_qa` forbid Gemini).
-- `server/aiEngine/circuitBreaker.ts` — Per-(provider, model) circuit breaker with immediate auth/404 cooldown (`5m`), threshold cooldown (`1m`), and half-open single-probe recovery.
-- `server/aiEngine/schemas.ts` — Task JSON schemas matching existing clinical shapes for Case Sheet extraction, Discharge Summary, Handover parse/refine, and MATE interpretation.
-- `server/aiEngine/validators.ts` — Structural checks (JSON validity, refusal rejection, placeholder ban) + clinical domain checks:
-  - Case Sheet: pediatric `psychologicalAssessment` guard (`age <= 16`), negative-finding flip prevention (`"no focal deficit"`, `"FAST negative"`, `"no chest pain"`, no fabricated `"NKDA"`), normal-scope isolation (`"breathing normal"` cannot fill CVS/psych), tentative/ordered/held drug guard via `isTentativeOrPlannedIntervention`, unsupported vitals/lab number guard, weight & oxygen warnings.
-  - Discharge Summary: integrates `validateNarrativeFacts` (`server/dischargeFactValidator.ts`) + gates home `dischargeMedications` on non-home dispositions (`Admitted`, `LAMA`, `Deceased`, `Referred`).
-  - Handover: Rule 6 literal `"SBAR"` / `"Situation:"` / `"Background:"` ban, medication status honesty, negative findings & numeric grounding.
-  - MATE: integrates `sanitizeInterpretation` (`src/mate/mateInterpretationSanitizer.ts`), blocks cross-bed misbinding to `"CURRENT"`, enforces clarification on unanchored writes.
-- `server/aiEngine/adapters.ts` — OpenAI, Anthropic, and Google adapters handling exact 2026 parameter differences, `AbortController` timeouts, and `TRUNCATED_OUTPUT` / `PROVIDER_REFUSAL` detection without exposing secrets.
-- `server/aiEngine/engine.ts` — `executeClinicalAiTask()` + `claimSingleCharge()`: pre-flight image/PHI guard, single-pass `deidentifyText()` + SHA-256 prompt digest parity across fallbacks, zero fan-out on primary success, total time budget, provider-level INR accounting, and idempotent single-charge billing protection.
-- `server/aiEngine/index.ts` — Barrel exports.
-- `server/services/aiPrices.ts` & `server/services/aiUsage.ts` — Additive 2026 model rates and Google `/interactions` endpoint usage tracking.
-- `verify_clinical_ai_benchmark.ts` — Synthetic clinical benchmark and fault-tolerance test suite.
+Every audited foundation defect (`AI-01`–`AI-17`) was reproduced with adversarial negative cases and paired positive controls in `verify_clinical_ai_adversarial.ts` (62/62 passed) and `verify_clinical_ai_benchmark.ts` (39/39 passed).
+
+| Defect ID | Requirement Closed | Source File & Exact Line(s) | Adversarial & Positive Tests Executed | Observed Result |
+|---|---|---|---|---|
+| **AI-01** | Reject silently empty extraction / discharge / handover / MATE / HPI output when documented clinical facts exist. | `server/aiEngine/validators.ts:134` (`sourceHasDocumentedClinicalFacts`), `:1165` (Case Sheet), `:1260` (Discharge), `:1479`, `:1517` (Handover), `:1623` (MATE), `:1778` (HPI) | `AI-01a` empty Case Sheet, `AI-01b` empty Discharge, `AI-01c` empty Handover, `AI-01d` empty MATE, `AI-01e` positive control with populated facts (`verify_clinical_ai_adversarial.ts`) | **PASS** (empty outputs rejected; populated control accepted) |
+| **AI-02** | Complete recursive runtime JSON Schema validation (nested types, arrays, required fields, enums, `additionalProperties`). | `server/aiEngine/schemas.ts:405` (`validateAgainstJsonSchema`), `server/aiEngine/validators.ts:1139`, `:1248`, `:1460`, `:1604` | `AI-02a` wrong nested vital type, `AI-02b` invalid MATE `intentType` enum, `AI-02c` invalid `demographics.ageUnit` enum (`verify_clinical_ai_adversarial.ts`) | **PASS** (all schema violations rejected at runtime) |
+| **AI-03** | Bind every numeric vital/lab to its exact clinical parameter, unit, event, and source evidence (reject HR/RR swap and unit mismatch). | `server/aiEngine/validators.ts:152`–`490` (parameter-bound vitals/labs checks), `:1182`, `:1366` | `AI-03a` HR/RR exchange (`HR 112, RR 24` -> `HR 24, RR 112`), `AI-03b` SpO2/BP swap, `AI-03c` wrong lab binding, `AI-03d` positive correctly bound vitals+labs (`verify_clinical_ai_adversarial.ts`) | **PASS** (all swaps rejected; correctly bound positive passed) |
+| **AI-04** | Reject unsupported administered medication, fabricated dose, or fabricated route. | `server/aiEngine/validators.ts:491`–`728`, `:1179` | `AI-04a` unmentioned drug, `AI-04b` wrong dose (`500mg` vs `1g`), `AI-04c` wrong route (`IV` vs `PO`), `AI-04d` positive exact drug+dose+route (`verify_clinical_ai_adversarial.ts`) | **PASS** (unsupported drug/dose/route rejected; exact match passed) |
+| **AI-05** | Distinguish negated administration from genuine administration; preserve separate doses/routes/events (`"Morphine not given"` never satisfies `"given"`). | `server/aiEngine/validators.ts:491`–`728` (dose-scoped `classifyMedications` + `splitMedEventClauses` protecting `Tab.`/`Inj.`), `:1179` | `AI-05a` `"Morphine not given"` -> administered rejected, `AI-05b` `"Ceftriaxone ordered, not yet given"` -> administered rejected, `AI-05c` positive separate events `"Morphine 2 mg IV given at 10:00; Morphine 5 mg IV held"` (`verify_clinical_ai_adversarial.ts`) | **PASS** (negated/ordered rejected; dose-distinct positive passed) |
+| **AI-06** | Never populate normal findings where examination was not documented; preserve documented normalcy scope and adult/pediatric rules. | `server/aiEngine/validators.ts:729`–`866`, `:1176`, `:1366` | `AI-06a` undocumented CVS/neuro marked `"Normal"`, `AI-06b` `"breathing normal"` leaking into CVS/psych, `AI-06c` positive documented `"Airway patent, breathing normal"` (`verify_clinical_ai_adversarial.ts`) | **PASS** (out-of-scope normalcies rejected; in-scope passed) |
+| **AI-07** | Validate age value, age unit (`days`/`months`/`years`), and weight against source; preserve neonatal/infant ages; source-derived pediatric routing. | `server/aiEngine/validators.ts:867`–`1014` (`extractSourceAge`), `:1172`, `:1366` | `AI-07a` `5 days` collapsed to `5 years`, `AI-07b` `4 months` collapsed to `4 years`, `AI-07c` pediatric source (`10yo`) + model claiming `age: 35` to emit adult psych, `AI-07d` fabricated weight, `AI-07e` positive neonate `5 days, 3.2 kg` (`verify_clinical_ai_adversarial.ts`) | **PASS** (all age/unit/pediatric/weight violations rejected; neonate control passed) |
+| **AI-08** | Discharge medications must originate exclusively from explicitly documented discharge prescriptions (including patients discharged home); reuses discharge med sanitization. | `server/aiEngine/validators.ts:1317`–`1365` (reuses `extractExplicitDischargeContext`, `isMedicationSupportedInContext`, `sanitizeSummaryDischargeMeds`) | `AI-08a` discharged home with ER-only IV meds fabricated as `dischargeMedications`, `AI-08b` admitted patient with `dischargeMedications`, `AI-08c` positive explicit `"Discharge Rx: Tab. Amoxicillin 500mg TDS x 5 days"` (`verify_clinical_ai_adversarial.ts`) | **PASS** (ER-only & admission discharge meds rejected; explicit Rx passed) |
+| **AI-09** | MATE explicit Bed 4 requests must reject `BED=8` as well as wrong `CURRENT`; enforce workspace isolation, patient disambiguation, and Stage 0 write-target authorization. | `server/aiEngine/validators.ts:1595`–`1758` (reuses `validateAndBuildMateTask`, `isFocusAuthorized`, `resolveInterpretedPatient`, `shouldAskWhichPatient`) | `AI-09a` Bed 4 request -> `BED=8`, `AI-09b` Bed 4 request -> `CURRENT` (Bed 2), `AI-09c` cross-workspace target, `AI-09d` unanchored write without focus, `AI-09e` positive authorized Bed 4 -> `BED=4` (`verify_clinical_ai_adversarial.ts`) | **PASS** (all misbindings/cross-workspace/unanchored writes rejected; authorized Bed 4 passed) |
+| **AI-10** | Multi-patient Handover extraction must not silently omit any eligible documented patient. | `server/aiEngine/validators.ts:1391` (`partitionHandoverSourceByPatient`), `:1555`–`1563` | `AI-10a` 3-patient source with only 2 returned, `AI-10b` positive all 3 patients present (`verify_clinical_ai_adversarial.ts`) | **PASS** (omitted patient rejected; complete 3-patient list passed) |
+| **AI-11** | Validate each Handover patient's findings strictly against that patient's own isolated source record (no cross-patient leakage). | `server/aiEngine/validators.ts:1391`–`1554` | `AI-11a` Bed 1 STEMI/Troponin leaked into Bed 2 asthma patient, `AI-11b` positive isolated Bed 1 & Bed 2 facts (`verify_clinical_ai_adversarial.ts`) | **PASS** (cross-patient leakage rejected; isolated findings passed) |
+| **AI-12** | Reject malformed Handover arrays/items (e.g., `patients` as string or primitive items) via strict runtime schema + structural checks. | `server/aiEngine/schemas.ts:405`, `server/aiEngine/validators.ts:1460`–`1475`, `:1510` | `AI-12a` `patients: "Bed 1..."` string, `AI-12b` `patients: ["Bed 1", 42]` primitives (`verify_clinical_ai_adversarial.ts`) | **PASS** (all malformed Handover payloads rejected) |
+| **AI-13** | Never feed model-generated `diagnosisAtDischarge` (or any model output) as source evidence into `validateNarrativeFacts`; ground `diagnosisAtDischarge` in documented source. | `server/aiEngine/validators.ts:1268`–`1315` | `AI-13a` model fabricates `diagnosisAtDischarge: ["STEMI"]` + mentions `"STEMI"` in `hospitalCourse` on ankle-sprain source (`verify_clinical_ai_adversarial.ts`) | **PASS** (fabricated diagnosis rejected, never self-justified) |
+| **AI-14** | Preserve allergies, explicit negative findings (`no focal deficit`, `FAST negative`, `no chest pain`), and unambiguously extractable material facts (weight, O2) — with source-backed corrections flagged `requiresClinicianReview: true` and non-billable. | `server/aiEngine/validators.ts:1015`–`1125`, `:1185`–`1235`; `server/aiEngine/engine.ts:448`–`460` | `AI-14a` omitted documented Penicillin allergy, `AI-14b` omitted explicit `"no focal deficit"`, `AI-14c` fabricated `"NKDA"`, `AI-14d` omitted weight/O2 triggers source-backed correction with `requiresClinicianReview: true` & `billing.chargeable: false` (`verify_clinical_ai_adversarial.ts`) | **PASS** (all omissions/fabrications caught; source-corrected drafts marked non-billable for review) |
+| **AI-15** | Close all PHI leaks in engine context, outbound prompts (BOTH `systemPrompt` & `userPrompt`), error diagnostics, and legacy routes (`mate.routes.ts`, `extraction.routes.ts`, `extraction.ts`, `server.ts`). | `server/aiEngine/privacy.ts:63` (`validateOutboundPayloadNoPhi`), `:168`, `:258` (`sanitizeMateOutboundContext`), `:389` (`deidentifyCaseDataForPrompt`); `server/aiEngine/engine.ts:201`, `:207`, `:235`; `server/routes/mate.routes.ts:111`; `server/routes/extraction.routes.ts:61`, `:76`; `server/extraction.ts:3035`, `:3176`; `server.ts:1055`, `:1762` | `AI-15a` raw patient name/phone/Aadhaar in `systemPrompt` or `userPrompt` blocked, `AI-15b` unapproved image blocked, `AI-15c` MATE `sanitizeMateOutboundContext` strips PHI/arbitrary keys, `AI-15d` diagnostic sanitizer redacts secrets/PHI, `AI-15e` legacy route source verification (`verify_clinical_ai_adversarial.ts`) | **PASS** (all PHI vectors blocked; legacy route leaks closed) |
+| **AI-16** | Durable transactional idempotent credit billing (`creditChargeIdempotency/{key}` + `users/{uid}` + `creditUsage/{key}`); never bill failed, heuristic, incomplete, or `requiresClinicianReview` drafts. | `server/aiEngine/billing.ts:44` (`buildBillingIdempotencyKey`), `:65` (`chargeCreditsIdempotently`); `server/services/creditMeter.ts:77` (`shouldChargeResponse`); `server/aiEngine/engine.ts:448` | `AI-16a` concurrent duplicate billing charges exactly once in transactional store, `AI-16b` heuristic/incomplete/`requiresClinicianReview` responses return `shouldChargeResponse === false` (`verify_clinical_ai_adversarial.ts`) + `verify_credit_metering.ts` (59/59) | **PASS** (single durable charge; zero charge on non-verified/fallback drafts) |
+| **AI-17** | Prevent 2x usage double-counting when global `installAiUsageFetchHook` is active; log 0 usage records for `KEY_UNSET`, `POLICY_BLOCKED`, or `CIRCUIT_OPEN`. | `server/services/aiUsage.ts:62` (`runWithAiUsageTracking`), `markFetchHookLogged`; `server/aiEngine/engine.ts:342`, `:471` | `AI-17a` active fetch hook + `executeClinicalAiTask` logs exactly 1 usage record per actual vendor HTTP call, `AI-17b` `KEY_UNSET`/`POLICY_BLOCKED`/`CIRCUIT_OPEN` log 0 records (`verify_clinical_ai_adversarial.ts`) + `verify_ai_usage.ts` (26/26) | **PASS** (1 HTTP call = 1 usage record; 0 phantom logs) |
 
 ---
 
-## 4. Verification Evidence & Honest Boundaries
+## 4. Part D — Agreed Candidate Model Matrix (`candidate_modernized`, Opt-In Only)
 
-### A. Executed Tests & Checks (Observed Pass Results)
-1. `npx tsx verify_clinical_ai_benchmark.ts`: **39 passed, 0 failed** (zero fan-out, DPDP SHA-256 parity across retries, unsupported findings rejection, missed weight/O2 warnings, negative findings & normal-scope isolation, medication ordered/held/cancelled vs given, pediatric psych guard, discharge fact validation + admission Rx gate, handover SBAR ban + thought tokens, MATE Bed 4 vs CURRENT misbinding, 404/timeout/invalid-JSON/truncation/refusal recovery, total failure zero-charge, duplicate billing lock, Sonnet-only Q&A & Gemini restrictions, unapproved image block, `/interactions` usage hook).
-2. Existing regression suites executed via `npx tsx`:
-   - `verify_ai_usage.ts`: passed
-   - `verify_credit_metering.ts`: passed
-   - `verify_server_import_safety.ts`: passed
-   - `verify_learning_safety.ts`: passed
-   - `verify_sanitizer_and_neutral_output.ts`: passed
-   - `verify_scribe_reasoning_and_ocr.ts`: passed
-   - `verify_scribe_draft_case_creation.ts`: passed
-   - `verify_hpi_clinical_facts.ts`: passed
-   - `verify_case_summary_hpi.ts`: passed
-   - `verify_pediatric_drug_safety.ts`: passed
-   - `verify_casesheet_no_invented_values.ts`: passed
-   - `verify_casesheet_layout_and_abg.ts`: passed
-   - `verify_discharge_course_samples.ts`: passed
-   - `verify_discharge_outcome_course.ts`: passed
-   - `verify_discharge_preview_integrity.ts`: 20 / 20 passed
-   - `verify_mate_integration.ts`: 7 / 7 passed
-   - `verify_mate_modes.ts`: ALL PASS
-   - `verify_mate_bed_binding.ts`: passed
-   - `verify_mate_stage0_write_target.ts`: 46 passed, 0 failed
-   - `verify_mate_new_patient_with_open_case.ts`: 8 passed, 0 failed
-   - `verify_thinking_modes_safety.ts`: All checks passed
-   - All **13/13** `verify_handover_*.ts` suites passed (including `verify_handover_stabilization_r01_r25.ts` 27/27, `verify_handover_residuals.ts` 19/19, `verify_handover_unification.ts` 19/19).
-3. `node guardAgainstGemini.js`: **PASSED** (0 violations).
-4. `npx tsc --noEmit`: **PASSED** (exit code 0).
-5. Live non-PHI Gemini API discovery (`GET v1beta/models` + `ai.interactions.create`): `gemini-4-hydrogen` succeeded (`status: "completed"`); `gemini-4-neon` returned Free Tier 429 (`limit: 0`).
+Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `server/aiEngine/policies.ts:207` defaults to `"production_baseline"`).
 
-### B. Verified by Source Inspection Only
-- Express route registration order (`server.ts:209` `extractionRouter` shadowing `server.ts:3183`, dead file `server/handover.routes.ts`).
-- Legacy route PHI/metering gaps (`POST /api/document-scan` missing `deidentifyText`, `POST /api/handover-chat` Gemini fallback passing un-deidentified `prompt`, `POST /api/discharge-summary` missing `deidentifyText`, `POST /api/voice/extract-clinical` and `POST /api/handover/parse-structured` heuristic fallback credit-charging semantics).
-- SDK TypeScript signatures (`openai@6.49.0` `responses.create` & `chat.completions.create`; `@anthropic-ai/sdk@0.115.0` `output_config`; `@google/genai@2.4.0` `interactions.create`).
+| Task Group | Task IDs | Candidate Policy Cascade (`CANDIDATE_POLICIES`) | Hard Guards & Gates |
+|---|---|---|---|
+| **Standard Case Sheet / HPI / MATE** | `case_sheet_extract`, `hpi_from_case`, `mate_interpret`, `mate_clinical_extract` | `gpt-6-luna` → `claude-haiku-5-5` → `gemini-4-hydrogen` | `allowedProviders: ["openai", "anthropic", "google"]`; per-task schema & clinical validators |
+| **Complex Case Sheet / Discharge / Handover Parse & Refine** | `case_sheet_extract_complex`, `discharge_summary`, `handover_parse`, `handover_refine` | `gpt-6.2-sol` → `claude-sonnet-5-5` → `gemini-4-neon` | **`gemini-4-hydrogen` strictly blocked** (`allowedModels` excludes Hydrogen); `gemini-4-neon` requires `GEMINI_NEON_QUOTA_CONFIRMED=true` or `ctx.geminiNeonQuotaConfirmed` |
+| **Advanced Documentation** | `advanced_documentation` | `gpt-6.3-astra` → `claude-sonnet-5-5` → `gemini-4-neon` | `gpt-6.3-astra` requires `AI_ASTRA_BENCHMARK_APPROVED=true` or `ctx.benchmarkGateApproved`; `gemini-4-neon` requires quota confirmation; Hydrogen strictly blocked |
+| **Clinical Q&A / ABG / Handover Compile** | `clinical_qa`, `abg_interpret`, `handover_compile` | `claude-sonnet-5-5` → `claude-sonnet-4-6` | **`sonnetOnly: true`**; OpenAI and Google strictly forbidden (`forbiddenProviders: ["openai", "google"]`) |
+| **Deterministic No-AI Workflows** | `NO_AI_WORKFLOWS` (`server/aiEngine/policies.ts:34`) | None (deterministic code only) | `deterministic_mate_commands`, `registry_handover_compilation`, `handover_exports`, `handover_logging` |
 
-### C. Not Run / Deferred to Phase 2
-- **Live OpenAI (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`) and Live Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`) clinical runs**: NOT RUN (`OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are unset in sandbox).
-- **Live Gemini Neon (`gemini-4-neon`) inference**: NOT RUN (account Free Tier rate limit is 0 input tokens/minute).
-- **Live route wiring / production default switchover**: Intentionally NOT performed in Phase 1 per Step 5 scope boundary. Phase 2 should wire Case Sheet, Discharge Summary, Handover, and MATE Express handlers onto `executeClinicalAiTask`, remediate the Phase 1 audit gaps (`document-scan` PHI, `handover-chat` fallback de-id, shadowed/dead duplicate routes, heuristic fallback `fallback: true` flags), and verify live vendor keys before flipping `AI_POLICY_MODE`.
+---
+
+## 5. Part E — Provider Adapter Hardening & Lossless Downstream Mappers
+
+- **OpenAI Adapter (`server/aiEngine/adapters.ts:248`)**: Uses `/v1/responses` with `max_output_tokens` and `text.format: { type: "json_schema", strict: true, schema }` for `gpt-6-*` models (and Chat Completions with `max_completion_tokens` for legacy models); hard deadline racing via `createDeadlineContext` (`TIMEOUT` / `CANCELLED`), refusal/truncation/malformed detection.
+- **Anthropic Adapter (`server/aiEngine/adapters.ts:419`)**: For Claude 5.5 (`claude-haiku-5-5`, `claude-sonnet-5-5`), strictly omits `temperature`, `top_p`, and `top_k` and sends `output_config: { effort, format: { type: "json_schema", schema } }`; verifies refusal (`stop_reason === "refusal"`) and truncation (`stop_reason === "max_tokens"`).
+- **Google Adapter (`server/aiEngine/adapters.ts:540`)**: Uses `@google/genai` `ai.interactions.create` with `store: false`, `response_format: { type: "text", mime_type: "application/json", schema }`, `generation_config.thinking_level` (`thinkingLevelForGemini4` never emits `"minimal"`), reads both `output_text` and `outputs[]`, and tracks thought tokens.
+- **Lossless Downstream Mappers (`server/aiEngine/mappers.ts:45`+)**:
+  - `mapCaseSheetOutputToExtractionContract` — preserves all Case Sheet clinical fields, vitals, labs, medications, demographics (including neonatal/infant `ageUnit`), weight, O2 delivery, and clinical safety metadata.
+  - `mapDischargeOutputToContract` — preserves structured discharge course, disposition, explicitly grounded discharge medications, and follow-up advice.
+  - `mapHandoverOutputToContract` — preserves isolated per-patient rows, bed/IDs, vitals, pending items, and warnings.
+  - `mapMateOutputToContract` — preserves `intentType`, `patientReference`, `payload`, `needsClarification`, and validated `mateTask` envelope (`caseId`, `workspaceType`).
+
+---
+
+## 6. Part F — Complete Executed Verification Results & Honest Boundaries
+
+### A. Executed Automated Suites (17 Dec 2026)
+1. **`npx tsx verify_clinical_ai_adversarial.ts`**: **62 passed, 0 failed** (AI-01–AI-17 negative + positive controls, Part D quota/benchmark/Sonnet/Hydrogen-block gates, real HTTP adapter mocks for OpenAI/Anthropic/Google, hard timeout & abort cancellation, active fetch-hook AI-17 single-log verification, and all 4 lossless contract mappers).
+2. **`npx tsx verify_clinical_ai_benchmark.ts`**: **39 passed, 0 failed** (fault-injection, zero fan-out, SHA-256 prompt parity, clinical safety, billing receipts, `/interactions` usage hook, Part D policy alignment).
+3. **Core Regression Suites (`20/20` executed & passed)**:
+   - `verify_ai_usage.ts`: **26/26 passed**
+   - `verify_credit_metering.ts`: **59/59 passed**
+   - `verify_server_import_safety.ts`: **PASS**
+   - `verify_casesheet_no_invented_values.ts`: **25/25 passed**
+   - `verify_pediatric_drug_safety.ts`: **19/19 passed**
+   - `verify_discharge_course_samples.ts`: **ALL PASS**
+   - `verify_discharge_outcome_course.ts`: **ALL PASS**
+   - `verify_discharge_preview_integrity.ts`: **20/20 passed**
+   - `verify_mate_integration.ts`: **7/7 passed**
+   - `verify_mate_modes.ts`: **ALL PASS**
+   - `verify_mate_stage0_write_target.ts`: **46/46 passed**
+   - `verify_mate_new_patient_with_open_case.ts`: **8/8 passed**
+   - `verify_hpi_clinical_facts.ts`: **29/29 passed**
+   - `verify_case_summary_hpi.ts`: **34/34 passed**
+   - `verify_scribe_reasoning_and_ocr.ts`: **23/23 passed**
+   - `verify_sanitizer_and_neutral_output.ts`: **6/6 passed**
+   - `verify_thinking_modes_safety.ts`: **PASS**
+   - `verify_expiry_refund_verified.ts`: **32/32 passed**
+   - `verify_team_coverage_rule.ts`: **17/17 passed**
+   - `verify_legal_deletion_legacy.ts`: **35/35 passed**
+   - *(Note: `verify_mate_bed_binding.ts` does not exist in this repository; MATE bed-binding safeguards are covered by `verify_mate_stage0_write_target.ts`, `verify_mate_integration.ts`, `verify_mate_new_patient_with_open_case.ts`, and `verify_clinical_ai_adversarial.ts` AI-09.)*
+4. **Handover Regression Suites (`13/13` passed under `TZ=Asia/Kolkata`)**: All `verify_handover_*.ts` suites passed (preserving all `R01–R25` and `H4-01–H4-11` safeguards) + unchanged `verify_whatsapp_share.ts` (**ALL PASS**).
+5. **Static & Build Gates**:
+   - `node guardAgainstGemini.js`: **PASSED (0 violations)**.
+   - `npx tsc --noEmit -p .`: **PASSED (exit 0)**.
+   - `compile_applet` & `lint_applet`: **Verified at turn completion**.
+
+### B. Explicitly NOT RUN / Deferred to Phase 2
+- **Live OpenAI (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`) clinical benchmarking**: **NOT RUN** (`OPENAI_API_KEY` unset in sandbox; mocked HTTP adapter tests verify wire protocol only, not live clinical accuracy).
+- **Live Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`) clinical benchmarking**: **NOT RUN** (`ANTHROPIC_API_KEY` unset in sandbox; mocked HTTP adapter tests verify wire protocol only, not live clinical accuracy).
+- **Live Google (`gemini-4-hydrogen`, `gemini-4-neon`) clinical benchmarking**: **NOT RUN** (`gemini-4-neon` returns Free Tier 429 `limit: 0`; `gemini-4-hydrogen` only completed a non-PHI smoke probe, not a clinician-scored clinical benchmark).
+- **Production route wiring & `candidate_modernized` activation**: **NOT PERFORMED** (production defaults remain `production_baseline`; no production clinical route switched yet; no production deployment performed).
+

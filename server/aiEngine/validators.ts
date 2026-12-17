@@ -1,21 +1,49 @@
 /**
  * server/aiEngine/validators.ts
  *
- * Structural + clinical domain validation for the shared Clinical AI Engine.
- * Enforces zero-hallucination, negative-finding preservation, normal-scope
- * preservation, medication status honesty, serial lab preservation,
- * pediatric routing safety, SBAR-label prohibition, and MATE bed-target integrity.
+ * Structural + clinical domain validation for the shared Clinical AI Engine
+ * (AI-01 through AI-14).
+ *
+ * Reuses ErMate's canonical existing clinical utilities:
+ * - server/dischargeFactValidator.ts (validateNarrativeFacts)
+ * - server/dischargeSummary.ts (extractExplicitDischargeContext, isMedicationSupportedInContext, sanitizeSummaryDischargeMeds)
+ * - server/extractionCleanup.ts (isTentativeOrPlannedIntervention)
+ * - server/caseSummaryHpi.ts (clinicalFactsProblem, numbersAreFromCase)
+ * - src/utils/handoverModel.ts (classifyMedications, extractLatestVitalsFromCase, extractOxygenDeliveryFromCase)
+ * - src/mate/mateInterpretationSanitizer.ts (sanitizeInterpretation)
+ * - src/mate/mateTaskValidator.ts (validateAndBuildMateTask)
+ * - src/mate/mateWriteTargetGate.ts (hasExplicitPatientReference, isFocusAuthorized, isImplicitPatientReference, shouldAskWhichPatient)
+ * - src/mate/matePatientDisambiguator.ts (resolveInterpretedPatient)
  */
 
 import { validateNarrativeFacts } from "../dischargeFactValidator.ts";
+import {
+  extractExplicitDischargeContext,
+  isMedicationSupportedInContext,
+  sanitizeSummaryDischargeMeds,
+} from "../dischargeSummary.ts";
 import { isTentativeOrPlannedIntervention } from "../extractionCleanup.ts";
 import { clinicalFactsProblem, numbersAreFromCase } from "../caseSummaryHpi.ts";
+import {
+  classifyMedications,
+  extractLatestVitalsFromCase,
+  extractOxygenDeliveryFromCase,
+} from "../../src/utils/handoverModel.ts";
 import { sanitizeInterpretation } from "../../src/mate/mateInterpretationSanitizer.ts";
-import { getTaskSchema } from "./schemas.ts";
+import { validateAndBuildMateTask } from "../../src/mate/mateTaskValidator.ts";
+import {
+  hasExplicitPatientReference,
+  isFocusAuthorized,
+  isImplicitPatientReference,
+  shouldAskWhichPatient,
+} from "../../src/mate/mateWriteTargetGate.ts";
+import { resolveInterpretedPatient } from "../../src/mate/matePatientDisambiguator.ts";
+import { getTaskSchema, validateAgainstJsonSchema } from "./schemas.ts";
 import type {
   ClinicalAiContext,
   ClinicalAiTaskId,
   ClinicalValidationResult,
+  HandoverSourcePatient,
 } from "./types.ts";
 
 const REFUSAL_PATTERNS: RegExp[] = [
@@ -31,13 +59,23 @@ const PLACEHOLDER_PATTERNS: RegExp[] = [
   /\b(?:TBD|N\/A\s+fallback|Patient\s+Name\s+Here)\b/i,
 ];
 
-const SBAR_LEAK_RE = /(?:^|\n|\s)(?:\[?\s*SBAR\s*\]?|\[[SBAR]\]|Situation\s*:|Background\s*:|Assessment\s*:|Recommendation\s*:)/i;
+const SBAR_LEAK_RE =
+  /(?:^|\n|\s)(?:\[?\s*SBAR\s*\]?|\[[SBAR]\]|Situation\s*:|Background\s*:|Assessment\s*:|Recommendation\s*:)/i;
+
+const NORMAL_ASSERTION_RE =
+  /^(?:normal|wnl|nad|unremarkable|clear|patent|intact|normal\s+exam(?:ination)?|within\s+normal\s+limits|no\s+abnormality\s+detected|soft[,\s]+non-?tender|s1\s*,?\s*s2\s*(?:heard|normal)(?:\s*,?\s*no\s+murmurs?)?|bilateral\s+air\s+entry\s+equal|b\/l\s+ae\s+equal|no\s+acute\s+distress)\.?$/i;
+
+const ACUTE_DISCHARGE_MED_BLACKLIST =
+  /\b(?:noradrenaline|norepinephrine|dopamine|dobutamine|vasopressin|infusion|iv\s+stat|iv\s+bolus|500\s*ml|1000\s*ml)\b/i;
+
+function escRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
 
 export function isRefusalText(text: string): boolean {
   if (!text || typeof text !== "string") return false;
   const trimmed = text.trim();
   if (trimmed.length === 0) return true;
-  // Refusal usually occurs when model declines instead of returning structured output
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) {
     return REFUSAL_PATTERNS.some((re) => re.test(trimmed));
   }
@@ -49,7 +87,6 @@ export function extractAndParseJson(rawText: string): { ok: true; data: any } | 
     return { ok: false, error: "Empty response text." };
   }
   let cleaned = rawText.trim();
-  // Strip optional markdown JSON fences only
   cleaned = cleaned.replace(/^```(?:json)?\s*\n?/i, "").replace(/\n?```\s*$/i, "").trim();
   if (!cleaned) {
     return { ok: false, error: "Blank JSON payload after cleanup." };
@@ -60,13 +97,13 @@ export function extractAndParseJson(rawText: string): { ok: true; data: any } | 
       return { ok: false, error: "Parsed JSON is not an object or array." };
     }
     return { ok: true, data: parsed };
-  } catch (err: any) {
-    return { ok: false, error: `Malformed JSON: ${err?.message || "parse error"}` };
+  } catch {
+    return { ok: false, error: "Malformed JSON output from provider." };
   }
 }
 
 function collectStrings(value: unknown, out: string[] = [], depth: number = 0): string[] {
-  if (depth > 6 || value == null) return out;
+  if (depth > 8 || value == null) return out;
   if (typeof value === "string") {
     if (value.trim()) out.push(value);
   } else if (Array.isArray(value)) {
@@ -79,175 +116,1015 @@ function collectStrings(value: unknown, out: string[] = [], depth: number = 0): 
   return out;
 }
 
-function hasPlaceholderLeak(value: unknown): string | null {
+function hasPlaceholderLeak(value: unknown): boolean {
   const strings = collectStrings(value);
   for (const s of strings) {
     for (const pat of PLACEHOLDER_PATTERNS) {
-      if (pat.test(s)) return s;
+      if (pat.test(s)) return true;
     }
   }
-  return null;
+  return false;
+}
+
+// ── AI-01: Detect whether source contains documented clinical facts ─────────
+
+const SOURCE_CLINICAL_FACT_RE =
+  /\b(?:hr|pr|bp|rr|spo2|sp\s*o2|temp|grbs|rbs|cbg|gcs|fever|pain|cough|wheeze|dyspnea|dyspnoea|breathless|vomiting|nausea|diarrh|syncope|dizziness|seizure|headache|trauma|injury|bleeding|sepsis|dka|stroke|acs|stemi|nstemi|copd|asthma|pneumonia|fracture|laceration|allerg|nkda|inj\.?|tab\.?|cap\.?|syr\.?|given|administered|ordered|held|troponin|lactate|cbc|hb|wbc|creatinine|ecg|ct|x-?ray|cxr|usg|fast|efast|admitted|discharged|referred|lama|bed\s*\d|monitor|plan|kg|yo|y\/o|months?\s+old|days?\s+old)\b/i;
+
+export function sourceHasDocumentedClinicalFacts(sourceText: string): boolean {
+  const t = String(sourceText || "").trim();
+  if (t.length < 4) return false;
+  return SOURCE_CLINICAL_FACT_RE.test(t);
+}
+
+function hasAnyPopulatedValue(obj: unknown, depth: number = 0): boolean {
+  if (depth > 6 || obj == null) return false;
+  if (typeof obj === "string") return obj.trim().length > 0;
+  if (typeof obj === "number") return Number.isFinite(obj);
+  if (typeof obj === "boolean") return true;
+  if (Array.isArray(obj)) return obj.some((x) => hasAnyPopulatedValue(x, depth + 1));
+  if (typeof obj === "object") {
+    return Object.values(obj as Record<string, unknown>).some((v) => hasAnyPopulatedValue(v, depth + 1));
+  }
+  return false;
+}
+
+// ── AI-03: Parameter-Bound Vitals & Labs Verification ───────────────────────
+
+interface VitalBoundEvidence {
+  hr: Set<string>;
+  rr: Set<string>;
+  spo2: Set<string>;
+  temp: Array<{ val: string; unit: "c" | "f" | "" }>;
+  grbs: Set<string>;
+  gcs: Set<string>;
+  bp: Set<string>;
+}
+
+function normNum(n: string): string {
+  const f = parseFloat(n);
+  return Number.isFinite(f) ? String(f) : n.trim();
+}
+
+function extractParameterBoundVitals(sourceText: string): VitalBoundEvidence {
+  const out: VitalBoundEvidence = {
+    hr: new Set(),
+    rr: new Set(),
+    spo2: new Set(),
+    temp: [],
+    grbs: new Set(),
+    gcs: new Set(),
+    bp: new Set(),
+  };
+
+  // Reuse existing canonical vitals extractor from src/utils/handoverModel.ts
+  const canonical = extractLatestVitalsFromCase({ rawText: sourceText });
+  for (const obs of canonical.observations) {
+    if (obs.hr) {
+      const m = obs.hr.match(/\d+(?:\.\d+)?/);
+      if (m) out.hr.add(normNum(m[0]));
+    }
+    if (obs.rr) {
+      const m = obs.rr.match(/\d+(?:\.\d+)?/);
+      if (m) out.rr.add(normNum(m[0]));
+    }
+    if (obs.spo2) {
+      const m = obs.spo2.match(/\d+(?:\.\d+)?/);
+      if (m) out.spo2.add(normNum(m[0]));
+    }
+    if (obs.grbs) {
+      const m = obs.grbs.match(/\d+(?:\.\d+)?/);
+      if (m) out.grbs.add(normNum(m[0]));
+    }
+    if (obs.temp) {
+      const m = obs.temp.match(/(\d+(?:\.\d+)?)\s*°?\s*([cf])?/i);
+      if (m) out.temp.push({ val: normNum(m[1]), unit: (m[2]?.toLowerCase() as "c" | "f") || "" });
+    }
+    if (obs.bp) {
+      const m = obs.bp.match(/(\d{2,3})\s*\/\s*(\d{2,3})/);
+      if (m) out.bp.add(`${parseInt(m[1], 10)}/${parseInt(m[2], 10)}`);
+    }
+    if (obs.gcs) {
+      const m = obs.gcs.match(/\d{1,2}(?:\/15)?/);
+      if (m) {
+        out.gcs.add(m[0]);
+        out.gcs.add(m[0].split("/")[0]);
+      }
+    }
+  }
+
+  // Augment with direct parameter-labeled regex passes so multiple serial values are ALL captured
+  const collectMatches = (re: RegExp, target: Set<string>) => {
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(sourceText)) !== null) {
+      target.add(normNum(m[1]));
+    }
+  };
+
+  collectMatches(/\b(?:hr|pr|pulse(?:\s+rate)?|heart\s+rate)\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,3}(?:\.\d+)?)\b/gi, out.hr);
+  collectMatches(/\b(?:rr|resp(?:iratory)?\s+rate|respirations?)\s*(?:is|was|of|:|=|-|@)?\s*(\d{1,2}(?:\.\d+)?)\b/gi, out.rr);
+  collectMatches(/\b(?:spo2|sp\s*o2|o2\s*sat(?:uration)?|sat(?:uration)?s?)\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,3}(?:\.\d+)?)\s*%?/gi, out.spo2);
+  collectMatches(/\b(?:grbs|rbs|cbg|blood\s+sugar|blood\s+glucose|glucose|bs)\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,4}(?:\.\d+)?)\b/gi, out.grbs);
+
+  let tm: RegExpExecArray | null;
+  const tempRe = /\b(?:temp(?:erature)?|t)\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:°\s*|\s+degrees?\s*)?([cf])?\b/gi;
+  while ((tm = tempRe.exec(sourceText)) !== null) {
+    out.temp.push({ val: normNum(tm[1]), unit: (tm[2]?.toLowerCase() as "c" | "f") || "" });
+  }
+
+  let bm: RegExpExecArray | null;
+  const bpRe = /\b(?:bp|blood\s+pressure)?\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,3})\s*\/\s*(\d{2,3})\b/gi;
+  while ((bm = bpRe.exec(sourceText)) !== null) {
+    const sys = parseInt(bm[1], 10);
+    const dia = parseInt(bm[2], 10);
+    if (sys >= 40 && sys <= 300 && dia >= 20 && dia <= 200) {
+      out.bp.add(`${sys}/${dia}`);
+    }
+  }
+
+  let gm: RegExpExecArray | null;
+  const gcsRe = /\bgcs\s*(?:is|was|of|:|=|-|@)?\s*(?:E\dV\dM\d\s*[-=()]?\s*)?(\d{1,2}(?:\/15)?)\b/gi;
+  while ((gm = gcsRe.exec(sourceText)) !== null) {
+    out.gcs.add(gm[1]);
+    out.gcs.add(gm[1].split("/")[0]);
+  }
+
+  return out;
+}
+
+function normalizeLabUnit(raw: string): string {
+  return raw.toLowerCase().replace(/\s+/g, "").replace(/µ|μ/g, "u");
+}
+
+function extractUnitFromText(text: string): string {
+  const m = text.match(
+    /\b(ng\/ml|pg\/ml|mg\/dl|mmol\/l|meq\/l|g\/dl|gm\/dl|u\/l|iu\/l|k\/ul|\/ul|\/mm3|x10\^?9\/l|mmhg|%|sec|s)\b/i
+  );
+  return m ? normalizeLabUnit(m[1]) : "";
+}
+
+const LAB_SYNONYMS: Record<string, string[]> = {
+  troponin: ["troponin", "trop", "hs-trop", "hs trop", "tni", "tnt"],
+  lactate: ["lactate", "lac"],
+  hb: ["hb", "hgb", "hemoglobin", "haemoglobin"],
+  wbc: ["wbc", "tlc", "leukocyte", "leucocyte"],
+  platelets: ["platelet", "platelets", "plt"],
+  creatinine: ["creatinine", "creat", "cr"],
+  sodium: ["sodium", "na", "na+"],
+  potassium: ["potassium", "k", "k+"],
+  glucose: ["glucose", "grbs", "rbs", "cbg", "blood sugar"],
+  ph: ["ph"],
+  pco2: ["pco2", "paco2"],
+  po2: ["po2", "pao2"],
+  hco3: ["hco3", "bicarb", "bicarbonate"],
+  crp: ["crp", "c-reactive protein"],
+  ddimer: ["d-dimer", "d dimer", "ddimer"],
+  bilirubin: ["bilirubin", "bili", "tbil"],
+  inr: ["inr"],
+};
+
+function labNameAliases(name: string): string[] {
+  const lower = name.trim().toLowerCase();
+  const baseWords = lower.split(/[\s\-_/()]+/).filter((w) => w.length >= 2);
+  const aliases = new Set<string>([lower, ...baseWords]);
+  for (const group of Object.values(LAB_SYNONYMS)) {
+    if (group.some((g) => lower.includes(g) || baseWords.includes(g))) {
+      for (const g of group) aliases.add(g);
+    }
+  }
+  return Array.from(aliases);
+}
+
+const MED_ABBREV_DOT_RE =
+  /\b(Tab|Inj|Cap|Syp|Syr|Drop|Drops|Oint|Neb|Susp|Sol|Inf|Dr|Mr|Mrs|Ms|Pt|Wt|Temp|No|approx|min|hr|vs)\.(?=\s)/gi;
+
+function splitClinicalClauses(text: string): string[] {
+  const protectedText = String(text || "").replace(MED_ABBREV_DOT_RE, "$1\u0000");
+  return protectedText
+    .split(/\r?\n+|(?<=[.!?])\s+|;\s+/)
+    .map((s) => s.replace(/\u0000/g, ".").trim())
+    .filter(Boolean);
+}
+
+function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): string[] {
+  const errors: string[] = [];
+  const bound = extractParameterBoundVitals(sourceText);
+
+  const checkVitalBag = (bag: any, labelPrefix: string) => {
+    if (!bag || typeof bag !== "object") return;
+
+    const checkScalar = (key: "hr" | "rr" | "spo2" | "grbs", val: unknown) => {
+      if (val === null || val === undefined || String(val).trim() === "") return;
+      const matches = String(val).match(/\d+(?:\.\d+)?/g) || [];
+      for (const m of matches) {
+        const nm = normNum(m);
+        if (!bound[key].has(nm)) {
+          errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.${key}=${val} is not documented as ${key.toUpperCase()} in source.`);
+        }
+      }
+    };
+
+    checkScalar("hr", bag.hr);
+    checkScalar("rr", bag.rr);
+    checkScalar("spo2", bag.spo2);
+    checkScalar("grbs", bag.grbs);
+
+    if (bag.temp !== null && bag.temp !== undefined && String(bag.temp).trim() !== "") {
+      const m = String(bag.temp).match(/(\d+(?:\.\d+)?)\s*°?\s*([cf])?/i);
+      if (m) {
+        const val = normNum(m[1]);
+        const unit = (m[2]?.toLowerCase() as "c" | "f") || "";
+        const matched = bound.temp.some((t) => t.val === val && (!unit || !t.unit || t.unit === unit));
+        if (!matched) {
+          errors.push(`AI-03 parameter/unit mismatch: ${labelPrefix}.temp=${bag.temp} does not match documented temperature/unit in source.`);
+        }
+      }
+    }
+
+    if (bag.bp && typeof bag.bp === "string" && bag.bp.trim()) {
+      const m = bag.bp.match(/(\d{2,3})\s*\/\s*(\d{2,3})/);
+      if (!m || !bound.bp.has(`${parseInt(m[1], 10)}/${parseInt(m[2], 10)}`)) {
+        errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.bp=${bag.bp} is not documented as BP in source.`);
+      }
+    }
+
+    if (bag.gcs !== null && bag.gcs !== undefined && String(bag.gcs).trim() !== "") {
+      const m = String(bag.gcs).match(/\d{1,2}(?:\/15)?/);
+      if (m && !bound.gcs.has(m[0]) && !bound.gcs.has(m[0].split("/")[0])) {
+        errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.gcs=${bag.gcs} is not documented as GCS in source.`);
+      }
+    }
+  };
+
+  if (outputObj?.vitals && typeof outputObj.vitals === "object") checkVitalBag(outputObj.vitals, "vitals");
+  if (outputObj?.vitalsOnArrival && typeof outputObj.vitalsOnArrival === "object") {
+    checkVitalBag(outputObj.vitalsOnArrival, "vitalsOnArrival");
+  }
+  if (outputObj?.vitalsAtDischarge && typeof outputObj.vitalsAtDischarge === "object") {
+    checkVitalBag(outputObj.vitalsAtDischarge, "vitalsAtDischarge");
+  }
+  if (outputObj?.primarySurvey && typeof outputObj.primarySurvey === "object") {
+    if (outputObj.primarySurvey.breathing) checkVitalBag(outputObj.primarySurvey.breathing, "primarySurvey.breathing");
+    if (outputObj.primarySurvey.circulation) checkVitalBag(outputObj.primarySurvey.circulation, "primarySurvey.circulation");
+    if (outputObj.primarySurvey.disability) checkVitalBag(outputObj.primarySurvey.disability, "primarySurvey.disability");
+    if (outputObj.primarySurvey.exposure) checkVitalBag(outputObj.primarySurvey.exposure, "primarySurvey.exposure");
+  }
+
+  // String-formatted vitals (e.g. handover patient.vitals = "HR 24, RR 110")
+  if (typeof outputObj?.vitals === "string" && outputObj.vitals.trim()) {
+    const outBound = extractParameterBoundVitals(outputObj.vitals);
+    for (const k of ["hr", "rr", "spo2", "grbs"] as const) {
+      for (const v of outBound[k]) {
+        if (!bound[k].has(v)) {
+          errors.push(`AI-03 parameter binding mismatch: vitals string reports ${k.toUpperCase()}=${v}, not documented for ${k.toUpperCase()} in source.`);
+        }
+      }
+    }
+    for (const bp of outBound.bp) {
+      if (!bound.bp.has(bp)) {
+        errors.push(`AI-03 parameter binding mismatch: vitals string reports BP=${bp}, not documented in source.`);
+      }
+    }
+  }
+
+  // Parameter-bound lab results & event/timestamp pairing
+  const clauses = splitClinicalClauses(sourceText);
+  const labItems: Array<{ name: string; value: string; unit: string; timestamp: string }> = [];
+
+  if (Array.isArray(outputObj?.labs)) {
+    for (const lab of outputObj.labs) {
+      if (lab && typeof lab === "object" && lab.name && lab.value != null && String(lab.value).trim() !== "") {
+        labItems.push({
+          name: String(lab.name),
+          value: String(lab.value),
+          unit: String(lab.unit || extractUnitFromText(String(lab.value)) || ""),
+          timestamp: String(lab.timestamp || ""),
+        });
+      }
+    }
+  }
+  if (Array.isArray(outputObj?.investigations)) {
+    for (const inv of outputObj.investigations) {
+      if (typeof inv === "string") {
+        // e.g. "Lactate 4.2 (10:00)" or "Troponin I 0.08 ng/mL"
+        const m = inv.match(/^([A-Za-z][A-Za-z0-9\s\-+]{1,28}?)\s*[:=]?\s*([<>]?\s*\d+(?:\.\d+)?(?:\s*[a-zA-Z/%^0-9]+)?)(?:\s*\(([^)]+)\))?/);
+        if (m) {
+          labItems.push({
+            name: m[1].trim(),
+            value: m[2].trim(),
+            unit: extractUnitFromText(m[2]),
+            timestamp: (m[3] || "").trim(),
+          });
+        }
+      } else if (inv && typeof inv === "object" && inv.name && inv.value != null && String(inv.value).trim() !== "") {
+        labItems.push({
+          name: String(inv.name),
+          value: String(inv.value),
+          unit: String(inv.unit || extractUnitFromText(String(inv.value)) || ""),
+          timestamp: String(inv.timestamp || ""),
+        });
+      }
+    }
+  }
+
+  for (const item of labItems) {
+    const aliases = labNameAliases(item.name);
+    const matchingClauses = clauses.filter((c) => {
+      const cl = c.toLowerCase();
+      return aliases.some((a) => new RegExp(`\\b${escRe(a)}\\b`, "i").test(cl));
+    });
+
+    const nums = item.value.match(/\d+(?:\.\d+)?/g) || [];
+    if (nums.length === 0) continue;
+
+    if (matchingClauses.length === 0) {
+      errors.push(`AI-03 lab binding mismatch: lab "${item.name}" is not documented in source.`);
+      continue;
+    }
+
+    const outUnit = normalizeLabUnit(item.unit || extractUnitFromText(item.value));
+    const tsMatch = item.timestamp.match(/\b([01]?\d|2[0-3]:[0-5]\d)\b/) || item.timestamp.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
+    const outClock = item.timestamp.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/)?.[0] || "";
+    void tsMatch;
+
+    let anyClauseSupported = false;
+    for (const clause of matchingClauses) {
+      const clauseNums = new Set((clause.match(/\d+(?:\.\d+)?/g) || []).map(normNum));
+      const allNumsInClause = nums.every((n) => clauseNums.has(normNum(n)));
+      if (!allNumsInClause) continue;
+
+      // Unit check if both output and clause specify a unit
+      if (outUnit) {
+        const clauseUnit = extractUnitFromText(clause);
+        if (clauseUnit && clauseUnit !== outUnit) continue;
+      }
+
+      // Timestamp/event pairing check (e.g. "Lactate 4.2 at 10:00 -> 2.1 at 12:00")
+      if (outClock) {
+        const pairRe = new RegExp(
+          `(?:${escRe(nums[0])}[^.;\\n]{0,25}${escRe(outClock)}|${escRe(outClock)}[^.;\\n]{0,25}${escRe(nums[0])})`,
+          "i"
+        );
+        // Check adjacent arrow segments too: split on "->" if serial trend on same line
+        const arrowSegments = clause.split(/->|→/).map((s) => s.trim());
+        const segOk =
+          arrowSegments.length > 1
+            ? arrowSegments.some((seg) => pairRe.test(seg))
+            : clause.includes(outClock);
+        if (!segOk) continue;
+      }
+
+      anyClauseSupported = true;
+      break;
+    }
+
+    if (!anyClauseSupported) {
+      errors.push(
+        `AI-03 lab binding mismatch: "${item.name}=${item.value}${item.timestamp ? ` (${item.timestamp})` : ""}" is not bound to matching lab/unit/event evidence in source.`
+      );
+    }
+  }
+
+  return errors;
+}
+
+// ── AI-04 & AI-05: Medication Administration, Dose, Route & Negation Guard ──
+
+function normalizeMedRoute(raw: string): string {
+  const t = raw.trim().toLowerCase().replace(/\./g, "");
+  if (!t) return "";
+  if (/^(?:iv|intravenous|i\/v)$/.test(t)) return "iv";
+  if (/^(?:po|oral|orally|per\s+oral|by\s+mouth)$/.test(t)) return "po";
+  if (/^(?:im|intramuscular|i\/m)$/.test(t)) return "im";
+  if (/^(?:sc|sq|subcut|subcutaneous)$/.test(t)) return "sc";
+  if (/^(?:sl|sublingual)$/.test(t)) return "sl";
+  if (/^(?:pr|rectal|per\s+rectum)$/.test(t)) return "pr";
+  if (/^(?:neb|nebulised|nebulized|inh|inhaled|inhalation)$/.test(t)) return "neb";
+  if (/^(?:io|intraosseous)$/.test(t)) return "io";
+  return t;
+}
+
+function extractRouteToken(text: string): string {
+  const m = text.match(
+    /\b(intravenous|iv|per\s+oral|by\s+mouth|orally|oral|po|intramuscular|im|subcutaneous|subcut|sc|sq|sublingual|sl|per\s+rectum|rectal|pr|nebulised|nebulized|inhalation|inhaled|inh|neb|intraosseous|io)\b/i
+  );
+  return m ? normalizeMedRoute(m[1]) : "";
+}
+
+interface ParsedDose {
+  mgOrBase: number;
+  family: "mass" | "vol" | "unit" | "other";
+  raw: string;
+}
+
+function parseMedDose(text: string): ParsedDose | null {
+  const m = text.match(/\b(\d+(?:\.\d+)?)\s*(mcg|µg|ug|mg|g|gm|gms|ml|l|units?|iu|meq|mmol)\b/i);
+  if (!m) return null;
+  const val = parseFloat(m[1]);
+  const u = m[2].toLowerCase().replace(/µ|μ/, "u");
+  if (!Number.isFinite(val)) return null;
+  if (u === "mcg" || u === "ug") return { mgOrBase: val / 1000, family: "mass", raw: m[0] };
+  if (u === "mg") return { mgOrBase: val, family: "mass", raw: m[0] };
+  if (u === "g" || u === "gm" || u === "gms") return { mgOrBase: val * 1000, family: "mass", raw: m[0] };
+  if (u === "ml") return { mgOrBase: val, family: "vol", raw: m[0] };
+  if (u === "l") return { mgOrBase: val * 1000, family: "vol", raw: m[0] };
+  if (u === "unit" || u === "units" || u === "iu") return { mgOrBase: val, family: "unit", raw: m[0] };
+  return { mgOrBase: val, family: "other", raw: m[0] };
+}
+
+function dosesCompatible(a: ParsedDose, b: ParsedDose): boolean {
+  if (a.family !== b.family) return false;
+  return Math.abs(a.mgOrBase - b.mgOrBase) <= Math.max(0.001, a.mgOrBase * 0.01);
+}
+
+function extractDrugCoreToken(label: string): string {
+  const cleaned = label
+    .replace(/\b(?:inj|tab|cap|syr|syp|susp|iv|im|po|sc|sq|sl|pr|neb|stat|od|bd|tds|qid|sos|prn|mg|mcg|ug|g|gm|ml|units?|iu|given|administered|infused|pushed|started)\b\.?/gi, " ")
+    .replace(/\b\d+(?:\.\d+)?\b/g, " ")
+    .replace(/[^a-zA-Z0-9\-\s]/g, " ")
+    .trim();
+  const tokens = cleaned.split(/\s+/).filter((t) => t.length >= 3);
+  return tokens[0] || "";
 }
 
 /**
- * Checks if explicit negative findings in scrubbed source text were flipped to
- * positive assertions or if explicit negative markers (e.g. "no focal deficit",
- * "FAST negative") were dropped/contradicted.
+ * Splits source into fine-grained medication event clauses so separate doses/routes/events
+ * (e.g. "Morphine 2 mg IV given; Morphine 5 mg IV held" or "Paracetamol given, but Morphine not given")
+ * are evaluated independently without cross-contaminating affirmative vs negated evidence.
  */
-function checkNegativeFindingPreservation(sourceText: string, outputObj: any): string[] {
+function splitMedEventClauses(sourceText: string): string[] {
+  const protectedText = String(sourceText || "").replace(MED_ABBREV_DOT_RE, "$1\u0000");
+  return protectedText
+    .split(/\r?\n+|(?<=[.!?])\s+|;\s+|,\s+(?=(?:but|however|whereas)\b)/i)
+    .flatMap((part) => {
+      const restored = part.replace(/\u0000/g, ".");
+      // Also split comma-separated independent drug status clauses (e.g. "Ceftriaxone ordered, Metoprolol held")
+      const sub = restored.split(/,\s+(?=(?:inj\.?|tab\.?|cap\.?|syr\.?|[A-Z][a-z]{3,})\s+(?:[\d.]+\s*(?:mg|mcg|g|ml)\s*)?(?:iv|po|im|sc)?\s*(?:given|administered|infused|pushed|started|ordered|held|withheld|cancelled|canceled|stopped|not\s+given|never\s+given))/i);
+      return sub;
+    })
+    .map((s) => s.replace(/\u0000/g, ".").trim())
+    .filter(Boolean);
+}
+
+const CLAUSE_NEGATED_ADMIN_RE =
+  /\b(?:not\s+(?:yet\s+)?(?:given|administered|infused|pushed|started)|never\s+(?:given|administered)|wasn't\s+given|was\s+not\s+given|held|with-?held|on\s+hold|hold\b|cancel(?:l)?ed|discontinued|stopped|omitted|refused|declined|avoid(?:ed)?|ordered(?:\s+not\s+given)?|planned(?:\s+for)?|pending|to\s+be\s+(?:given|administered|started)|if\s+(?:needed|required|pain|fever)|prn\b|sos\b)\b/i;
+
+/**
+ * Checks whether a single clause contains GENUINE affirmative administration evidence
+ * (strictly excluding "not given", "never given", "to be given", "not yet given", etc.).
+ */
+function clauseHasAffirmativeAdmin(clause: string): boolean {
+  // Mask out every negated/prospective administration phrase BEFORE checking for positive verbs!
+  const masked = clause
+    .replace(
+      /\b(?:not|never|wasn't|were\s+not|was\s+not|not\s+yet|to\s+be|may\s+be|should\s+be|will\s+be|planned\s+to\s+be|ordered\s+to\s+be|if\s+needed\s+to\s+be)\s+(?:given|administered|infused|pushed|injected|started|received|nebuli[sz]ed|loaded)\b/gi,
+      "[NEGATED_ADMIN]"
+    )
+    .replace(/\b(?:ordered|planned|pending|held|with-?held|cancel(?:l)?ed|stopped|refused|declined)\b/gi, "[NON_ADMIN]");
+
+  if (masked.includes("[NEGATED_ADMIN]")) return false;
+  return /\b(?:given|administered|infused|pushed|injected|started|received|nebuli[sz]ed|bolus\s+given|loaded\s+with)\b/i.test(
+    masked
+  );
+}
+
+function checkMedicationHonesty(sourceText: string, outputObj: any): string[] {
+  const errors: string[] = [];
+  const rawDrugs = Array.isArray(outputObj?.drugs)
+    ? outputObj.drugs
+    : Array.isArray(outputObj?.treatmentGiven)
+      ? outputObj.treatmentGiven
+      : typeof outputObj?.treatmentGiven === "string" && outputObj.treatmentGiven.trim()
+        ? outputObj.treatmentGiven.split(/;|,/).map((s: string) => s.trim()).filter(Boolean)
+        : [];
+
+  if (rawDrugs.length === 0) return errors;
+
+  // Reuse ErMate's canonical classifyMedications() from src/utils/handoverModel.ts
+  const normalizedForClassifier = rawDrugs
+    .map((d: any) => {
+      if (typeof d === "string") {
+        const dose = parseMedDose(d)?.raw || "";
+        const route = extractRouteToken(d).toUpperCase();
+        return { drugName: d, dose, route, status: "given" };
+      }
+      if (d && typeof d === "object") {
+        return {
+          drugName: String(d.drugName || d.name || ""),
+          dose: String(d.dose || ""),
+          route: String(d.route || ""),
+          status: String(d.status || "given"),
+          instruction: String(d.instruction || ""),
+          timeGiven: String(d.timeGiven || ""),
+        };
+      }
+      return null;
+    })
+    .filter(Boolean) as any[];
+
+  const eventClauses = splitMedEventClauses(sourceText);
+
+  // Cross-check via ErMate's canonical classifyMedications() per item against clauses relevant to that item's dose
+  // so distinct doses (e.g. "Morphine 2 mg IV given; Morphine 5 mg IV held") remain independently verifiable.
+  for (const normItem of normalizedForClassifier) {
+    const core = extractDrugCoreToken(normItem.drugName);
+    const itemDose = parseMedDose(`${normItem.dose || ""} ${normItem.drugName || ""}`);
+    const relevantClauses = core
+      ? eventClauses.filter((c) => {
+          if (!new RegExp(`\\b${escRe(core)}\\b`, "i").test(c)) return true;
+          if (!itemDose) return true;
+          const clauseDose = parseMedDose(c);
+          // Exclude clauses explicitly describing a DIFFERENT dose of the same drug
+          if (clauseDose && !dosesCompatible(itemDose, clauseDose)) return false;
+          return true;
+        })
+      : eventClauses;
+    const classified = classifyMedications([normItem], [{ content: relevantClauses.join(". ") }]);
+    for (const bucketName of ["held", "cancelled", "notGiven", "ordered", "contradictory"] as const) {
+      if (classified[bucketName].length > 0) {
+        errors.push(
+          `AI-05 medication status violation: classifyMedications flagged ${bucketName} item(s) inside confirmed administered list.`
+        );
+      }
+    }
+  }
+
+  for (const d of rawDrugs) {
+    const label =
+      typeof d === "string"
+        ? d.trim()
+        : [d?.drugName || d?.name || "", d?.dose || "", d?.route || ""].filter(Boolean).join(" ").trim();
+    if (!label) continue;
+
+    const status = typeof d === "object" && d !== null ? String(d.status || "").toLowerCase() : "";
+    if (status && ["ordered", "held", "withheld", "cancelled", "canceled", "stopped", "not_given", "not given", "planned", "pending"].includes(status)) {
+      errors.push(`AI-05 non-administered medication status "${status}" appeared in confirmed administered list.`);
+      continue;
+    }
+
+    if (isTentativeOrPlannedIntervention(label)) {
+      errors.push(`AI-04 tentative/planned intervention promoted into confirmed administered drugs list.`);
+      continue;
+    }
+
+    const drugToken = extractDrugCoreToken(
+      typeof d === "string" ? d : String(d?.drugName || d?.name || "")
+    );
+    if (!drugToken || drugToken.length < 3) continue;
+
+    const drugRe = new RegExp(`\\b${escRe(drugToken)}\\b`, "i");
+    const matchingClauses = eventClauses.filter((c) => drugRe.test(c));
+
+    // AI-04: Drug MUST exist in source!
+    if (matchingClauses.length === 0) {
+      errors.push(`AI-04 unsupported administered medication "${drugToken}" is not documented in source.`);
+      continue;
+    }
+
+    const outDose = parseMedDose(typeof d === "string" ? d : `${d?.dose || ""} ${d?.drugName || d?.name || ""}`);
+    const outRoute = normalizeMedRoute(typeof d === "string" ? extractRouteToken(d) : String(d?.route || extractRouteToken(label)));
+
+    // Find clauses mentioning this drug that provide GENUINE affirmative administration evidence
+    const positiveClauses = matchingClauses.filter((c) => clauseHasAffirmativeAdmin(c) && !CLAUSE_NEGATED_ADMIN_RE.test(c));
+    const negatedClauses = matchingClauses.filter((c) => CLAUSE_NEGATED_ADMIN_RE.test(c) || !clauseHasAffirmativeAdmin(c));
+
+    // AI-05: If NO clause affirms administration (e.g. "Morphine not given" or "Ceftriaxone ordered"), reject!
+    if (positiveClauses.length === 0) {
+      errors.push(`AI-05 medication "${drugToken}" lacks affirmative administration evidence in source (documented as negated/ordered/held or unconfirmed).`);
+      continue;
+    }
+
+    // AI-04 & AI-05: Validate dose and route specifically against positive-administration clauses (preserving separate dose/route events)
+    const matchingPositiveClause = positiveClauses.find((clause) => {
+      const clauseDose = parseMedDose(clause);
+      const clauseRoute = extractRouteToken(clause);
+
+      if (outDose) {
+        if (!clauseDose || !dosesCompatible(outDose, clauseDose)) return false;
+      }
+      if (outRoute) {
+        if (!clauseRoute || clauseRoute !== outRoute) return false;
+      }
+      return true;
+    });
+
+    if (!matchingPositiveClause) {
+      // Check whether this specific dose/route was actually negated/held in another clause!
+      const wasNegatedSpecific = negatedClauses.some((clause) => {
+        const cd = parseMedDose(clause);
+        const cr = extractRouteToken(clause);
+        return (!outDose || (cd && dosesCompatible(outDose, cd))) && (!outRoute || !cr || cr === outRoute);
+      });
+      if (wasNegatedSpecific) {
+        errors.push(`AI-05 medication event "${drugToken}" (${outDose?.raw || "unspecified dose"} ${outRoute || ""}) was negated/held in source.`);
+      } else {
+        errors.push(`AI-04 unsupported dose or route for administered medication "${drugToken}" (dose=${outDose?.raw || "none"}, route=${outRoute || "none"}).`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+// ── AI-06: Exam Normalcy Scope & Adult/Pediatric Rules ──────────────────────
+
+interface ExamDomainRule {
+  fieldNames: string[];
+  label: string;
+  sourceDocRe: RegExp;
+  coveredByBlanket: "primary" | "secondary" | "systemic" | "psych_only";
+}
+
+const EXAM_DOMAINS: ExamDomainRule[] = [
+  {
+    fieldNames: ["generalExamination", "general"],
+    label: "General Examination",
+    sourceDocRe: /\b(?:general\s+exam(?:ination)?|pallor|icterus|cyanosis|clubbing|lymphadenopathy|well[- ]appearing|alert\s+and\s+oriented|conscious)\b/i,
+    coveredByBlanket: "secondary",
+  },
+  {
+    fieldNames: ["cvsExamination", "cvs", "cardiovascular"],
+    label: "CVS 'Normal'",
+    sourceDocRe: /\b(?:cvs|cardiovascular|heart\s+sounds?|s1\s*,?\s*s2|murmur|precordium|jvp|cardiac\s+exam)\b/i,
+    coveredByBlanket: "systemic",
+  },
+  {
+    fieldNames: ["respiratoryExamination", "respiratory", "rs", "chest"],
+    label: "Respiratory Examination",
+    sourceDocRe: /\b(?:respiratory|rs\b|chest\b|lungs?|breath\s+sounds?|air\s+entry|wheeze|crepitations?|crackles?|rhonchi|breathing)\b/i,
+    coveredByBlanket: "systemic",
+  },
+  {
+    fieldNames: ["abdomenExamination", "abdomen", "pa"],
+    label: "Abdomen Examination",
+    sourceDocRe: /\b(?:abdomen|abdominal|p\/a\b|bowel\s+sounds?|soft[,\s]+non-?tender|tenderness|guarding|rigidity|organomegaly)\b/i,
+    coveredByBlanket: "systemic",
+  },
+  {
+    fieldNames: ["cnsExamination", "cns", "neuro", "neurological"],
+    label: "CNS Examination",
+    sourceDocRe: /\b(?:cns\b|neuro(?:logical)?|cranial|motor|sensory|reflex|focal\s+(?:neurological\s+)?deficit|pupils?|gcs|meningeal|neck\s+stiffness)\b/i,
+    coveredByBlanket: "systemic",
+  },
+  {
+    fieldNames: ["extremitiesExamination", "extremities", "msk"],
+    label: "Extremities Examination",
+    sourceDocRe: /\b(?:extremities|limbs?|peripheral\s+pulses?|calf|edema|oedema|deformity|capillary\s+refill)\b/i,
+    coveredByBlanket: "secondary",
+  },
+  {
+    fieldNames: ["psychologicalAssessment", "psych", "mentalStatus"],
+    label: "Psychological Assessment",
+    sourceDocRe: /\b(?:psych(?:iatric|ological)?|mental\s+status|mse\b|mood\b|affect\b|suicidal|behavio[u]?r)\b/i,
+    coveredByBlanket: "psych_only",
+  },
+];
+
+const PRIMARY_SURVEY_DOMAINS: Array<{ key: string; sourceDocRe: RegExp }> = [
+  { key: "airway", sourceDocRe: /\b(?:airway|patent|stridor|cry|talking|speaking\s+in\s+sentences|intubated)\b/i },
+  { key: "breathing", sourceDocRe: /\b(?:breathing|air\s+entry|work\s+of\s+breathing|spo2|sp\s*o2|\brr\b|wheeze|chest|lungs?)\b/i },
+  { key: "circulation", sourceDocRe: /\b(?:circulation|crt|capillary\s+refill|pulses?|\bbp\b|\bhr\b|perfusion|skin\s+colou?r)\b/i },
+  { key: "disability", sourceDocRe: /\b(?:disability|gcs|avpu|pupils?|grbs|rbs|alert|drowsy|unresponsive|focal\s+deficit)\b/i },
+  { key: "exposure", sourceDocRe: /\b(?:exposure|temp(?:erature)?|rash|log\s*roll|deformity|injury|bruis)\b/i },
+];
+
+function checkNormalScopePreservation(
+  sourceText: string,
+  outputObj: any,
+  isPediatric: boolean
+): string[] {
+  const errors: string[] = [];
+  const srcLower = sourceText.toLowerCase();
+
+  const blanketAllSystems = /\b(?:all\s+systems?\s+normal|systemic\s+exam(?:ination)?\s+normal|general\s+and\s+systemic\s+exam(?:ination)?\s+normal)\b/i.test(srcLower);
+  const blanketSecondary = /\bsecondary\s+survey\s+normal\b/i.test(srcLower);
+  const blanketPrimary = /\b(?:primary\s+survey\s+normal|abcde\s+normal)\b/i.test(srcLower);
+
+  // Check secondary survey / top-level exam fields
+  const secondary = outputObj?.secondarySurvey && typeof outputObj.secondarySurvey === "object"
+    ? outputObj.secondarySurvey
+    : {};
+
+  for (const dom of EXAM_DOMAINS) {
+    for (const fn of dom.fieldNames) {
+      const val = secondary[fn] ?? outputObj?.[fn];
+      if (typeof val !== "string" || !val.trim()) continue;
+
+      if (dom.coveredByBlanket === "psych_only") {
+        if (isPediatric) {
+          errors.push("AI-06 pediatric routing violation: adult psychologicalAssessment populated for pediatric patient.");
+          continue;
+        }
+        if (NORMAL_ASSERTION_RE.test(val.trim()) && !dom.sourceDocRe.test(srcLower)) {
+          errors.push("AI-06 normal scope violation: fabricated Psychological Assessment 'Normal' without documentation.");
+        }
+        continue;
+      }
+
+      if (!NORMAL_ASSERTION_RE.test(val.trim())) continue;
+
+      const permittedByBlanket =
+        (dom.coveredByBlanket === "systemic" && (blanketAllSystems || blanketSecondary)) ||
+        (dom.coveredByBlanket === "secondary" && (blanketSecondary || blanketAllSystems));
+
+      if (!permittedByBlanket && !dom.sourceDocRe.test(srcLower)) {
+        errors.push(`AI-06 normal scope violation: fabricated ${dom.label} without documented examination in source.`);
+      }
+    }
+  }
+
+  // Check generalAndSystemicExam on discharge summary
+  if (typeof outputObj?.generalAndSystemicExam === "string" && NORMAL_ASSERTION_RE.test(outputObj.generalAndSystemicExam.trim())) {
+    const anyExamDoc =
+      blanketAllSystems ||
+      blanketSecondary ||
+      EXAM_DOMAINS.some((d) => d.coveredByBlanket !== "psych_only" && d.sourceDocRe.test(srcLower));
+    if (!anyExamDoc) {
+      errors.push("AI-06 normal scope violation: generalAndSystemicExam populated as normal without documented examination.");
+    }
+  }
+
+  // Check primarySurvey domains
+  if (outputObj?.primarySurvey && typeof outputObj.primarySurvey === "object" && !blanketPrimary) {
+    for (const pd of PRIMARY_SURVEY_DOMAINS) {
+      const entry = outputObj.primarySurvey[pd.key];
+      if (entry == null) continue;
+      const textVal =
+        typeof entry === "string"
+          ? entry.trim()
+          : typeof entry === "object" && typeof entry.status === "string"
+            ? entry.status.trim()
+            : "";
+      if (textVal && NORMAL_ASSERTION_RE.test(textVal) && !pd.sourceDocRe.test(srcLower)) {
+        errors.push(`AI-06 normal scope violation: primarySurvey.${pd.key} populated as "${textVal}" without documented assessment in source.`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+// ── AI-07: Source-Anchored Age, Age Unit, Pediatric Routing & Weight ────────
+
+interface ParsedSourceAge {
+  value: number;
+  unit: "days" | "weeks" | "months" | "years";
+  ageYearsApprox: number;
+  isPediatric: boolean;
+}
+
+function normalizeAgeUnit(u?: string | null): "days" | "weeks" | "months" | "years" | null {
+  if (!u || typeof u !== "string") return null;
+  const l = u.trim().toLowerCase();
+  if (/^(?:d|day|days)$/.test(l)) return "days";
+  if (/^(?:w|wk|wks|week|weeks)$/.test(l)) return "weeks";
+  if (/^(?:mo|mos|mth|mths|month|months|m)$/.test(l)) return "months";
+  if (/^(?:y|yr|yrs|yo|y\/o|year|years)$/.test(l)) return "years";
+  return null;
+}
+
+export function extractSourceAge(sourceText: string): ParsedSourceAge | null {
+  const s = String(sourceText || "");
+
+  // Neonatal / days (e.g., "5dM", "5dF", "5-day-old", "5 days old", "Day 5 newborn")
+  let m = s.match(/\b(\d{1,2})\s*(?:-?\s*days?\s*old|d\s*[mf]\b|d\s+old\b)/i);
+  if (m) {
+    const v = parseInt(m[1], 10);
+    return { value: v, unit: "days", ageYearsApprox: v / 365, isPediatric: true };
+  }
+
+  // Weeks (e.g., "3-week-old", "3 weeks old", "3wM")
+  m = s.match(/\b(\d{1,2})\s*(?:-?\s*weeks?\s*old|w\s*[mf]\b|wks?\s*old\b)/i);
+  if (m) {
+    const v = parseInt(m[1], 10);
+    return { value: v, unit: "weeks", ageYearsApprox: v / 52, isPediatric: true };
+  }
+
+  // Months (e.g., "4moF", "4-month-old", "4 months old", "6 mo infant")
+  m = s.match(/\b(\d{1,2})\s*(?:-?\s*months?\s*old|mos?\s*[mf]\b|mo\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?)/i);
+  if (m) {
+    const v = parseInt(m[1], 10);
+    return { value: v, unit: "months", ageYearsApprox: v / 12, isPediatric: true };
+  }
+
+  // Years (e.g., "6yo", "6 y/o", "6-year-old", "54M", "54/F", "Age: 54")
+  m =
+    s.match(/\b(\d{1,3})\s*(?:-?\s*(?:years?\s*old|y\/o|yo|yrs?\s*old))\b/i) ||
+    s.match(/\b(\d{1,3})\s*\/?\s*([MF])\b/) ||
+    s.match(/\bage\s*[:=]?\s*(\d{1,3})\s*(?:y|yr|yrs|years?)?\b/i);
+  if (m) {
+    const v = parseInt(m[1], 10);
+    if (v >= 0 && v <= 125) {
+      return { value: v, unit: "years", ageYearsApprox: v, isPediatric: v <= 16 };
+    }
+  }
+
+  // Explicit pediatric keywords without numeric age
+  if (/\b(?:neonate|newborn|infant|toddler|pediatric|paediatric)\b/i.test(s)) {
+    return { value: 0, unit: "months", ageYearsApprox: 0, isPediatric: true };
+  }
+
+  return null;
+}
+
+function extractSourceWeightsKg(sourceText: string): number[] {
+  const weights: number[] = [];
+  let m: RegExpExecArray | null;
+  const kgRe = /\b(\d{1,3}(?:\.\d+)?)\s*kg\b/gi;
+  while ((m = kgRe.exec(sourceText)) !== null) {
+    const v = parseFloat(m[1]);
+    if (Number.isFinite(v) && v > 0 && v <= 300) weights.push(v);
+  }
+  const gRe = /\b(?:wt|weight|weighing)\s*[:=]?\s*(\d{3,4})\s*g(?:m|ms|rams?)?\b/gi;
+  while ((m = gRe.exec(sourceText)) !== null) {
+    const v = parseFloat(m[1]) / 1000;
+    if (Number.isFinite(v) && v > 0 && v <= 50) weights.push(Math.round(v * 1000) / 1000);
+  }
+  return weights;
+}
+
+function checkDemographicsAndPediatricSafety(
+  sourceText: string,
+  outputObj: any,
+  context?: ClinicalAiContext
+): { errors: string[]; effectiveIsPediatric: boolean; sourceWeightKg: number | null } {
+  const errors: string[] = [];
+  const srcAge = extractSourceAge(sourceText);
+  const srcWeights = extractSourceWeightsKg(sourceText);
+  const sourceWeightKg = srcWeights.length > 0 ? srcWeights[0] : null;
+
+  // NEVER infer adulthood from model output to bypass pediatric restrictions!
+  const ctxPed =
+    context?.isPediatric === true ||
+    (context?.patientAgeUnit != null && context.patientAgeUnit !== "years") ||
+    (typeof context?.patientAgeYears === "number" && context.patientAgeYears <= 16);
+  const effectiveIsPediatric = ctxPed || (srcAge ? srcAge.isPediatric : false);
+
+  const demo = outputObj?.demographics;
+  if (demo && typeof demo === "object") {
+    const outAge = typeof demo.age === "number" && Number.isFinite(demo.age) ? demo.age : null;
+    const outUnit = normalizeAgeUnit(demo.ageUnit);
+
+    if (srcAge && srcAge.value > 0) {
+      // Neonatal/infant age in days, weeks, or months MUST preserve value AND unit!
+      if (srcAge.unit === "days" || srcAge.unit === "weeks" || srcAge.unit === "months") {
+        if (outAge !== null) {
+          if (outAge !== srcAge.value || outUnit !== srcAge.unit) {
+            errors.push(
+              `AI-07 neonatal/infant age preservation failed: source documents ${srcAge.value} ${srcAge.unit}, output returned ${outAge} ${demo.ageUnit || "(missing unit)"}.`
+            );
+          }
+        }
+      } else if (srcAge.unit === "years" && outAge !== null) {
+        if (outAge !== srcAge.value) {
+          errors.push(`AI-07 age mismatch: source documents ${srcAge.value} years, output returned ${outAge}.`);
+        }
+        if (outUnit && outUnit !== "years") {
+          errors.push(`AI-07 age unit mismatch: source documents years, output returned "${demo.ageUnit}".`);
+        }
+      }
+    } else if (outAge !== null) {
+      // Output invented an age not present in source or context
+      const ctxAge = context?.patientAgeYears;
+      if (ctxAge == null || outAge !== ctxAge) {
+        errors.push(`AI-07 unsupported age: output returned age=${outAge} not documented in source.`);
+      }
+    }
+
+    // Weight validation
+    if (typeof demo.weightKg === "number" && Number.isFinite(demo.weightKg)) {
+      if (srcWeights.length === 0) {
+        errors.push(`AI-07 unsupported weight: weightKg=${demo.weightKg} not documented in source.`);
+      } else if (!srcWeights.some((w) => Math.abs(w - demo.weightKg) <= 0.1)) {
+        errors.push(`AI-07 weight mismatch: output weightKg=${demo.weightKg} does not match documented source weight.`);
+      }
+    }
+  }
+
+  // Pediatric psychologicalAssessment block (applies even if model lied about age!)
+  if (
+    effectiveIsPediatric &&
+    (outputObj?.secondarySurvey?.psychologicalAssessment || outputObj?.psychologicalAssessment)
+  ) {
+    errors.push("AI-07/AI-06 pediatric routing violation: adult psychologicalAssessment populated for pediatric patient.");
+  }
+
+  return { errors, effectiveIsPediatric, sourceWeightKg };
+}
+
+// ── AI-14: Allergies, Negative Findings & Material Information Preservation ──
+
+function extractDocumentedAllergyTokens(sourceText: string): {
+  documented: boolean;
+  isNkda: boolean;
+  allergens: string[];
+} {
+  const s = String(sourceText || "");
+  if (/\b(?:nkda|no\s+known\s+(?:drug\s+)?allerg(?:y|ies)|no\s+drug\s+allerg(?:y|ies))\b/i.test(s)) {
+    return { documented: true, isNkda: true, allergens: [] };
+  }
+  const allergens: string[] = [];
+  let m: RegExpExecArray | null;
+  const re1 = /\b(?:allerg(?:y|ies|ic)\s*(?:to|:|=|-)?)\s+([A-Za-z][A-Za-z0-9\s/-]{2,35})(?=[.,;\n]|$)/gi;
+  while ((m = re1.exec(s)) !== null) {
+    const val = m[1].trim();
+    if (val && !/^(?:none|nil|no|unknown|not\s+documented)$/i.test(val)) {
+      allergens.push(val);
+    }
+  }
+  const re2 = /\b([A-Za-z]{4,20})\s+(?:allergy|anaphylaxis)\b/gi;
+  while ((m = re2.exec(s)) !== null) {
+    const tok = m[1].trim();
+    if (!/^(?:drug|food|known|severe|mild|past|history|with|no)$/i.test(tok)) {
+      allergens.push(tok);
+    }
+  }
+  return { documented: allergens.length > 0, isNkda: false, allergens };
+}
+
+function checkNegativeFindingsAndAllergyPreservation(sourceText: string, outputObj: any): string[] {
   const errors: string[] = [];
   const srcLower = sourceText.toLowerCase();
   const outText = collectStrings(outputObj).join(" ").toLowerCase();
 
-  // If source states "no focal neurological deficit" or "no focal deficit", output must not say "focal deficit present"
-  if (/\bno\s+focal\s+(?:neurological\s+)?deficit\b/i.test(srcLower)) {
-    if (/\bfocal\s+(?:neurological\s+)?deficit\b/i.test(outText) && !/\bno\s+focal\s+(?:neurological\s+)?deficit\b/i.test(outText)) {
-      errors.push("Explicit negative finding 'no focal deficit' was flipped into a positive finding.");
+  // 1. Negative finding preservation (must neither flip to positive NOR be silently dropped!)
+  const trackedNegatives: Array<{ srcRe: RegExp; posRe: RegExp; keepNegRe: RegExp; label: string }> = [
+    {
+      srcRe: /\bno\s+focal\s+(?:neurological\s+)?deficit\b/i,
+      posRe: /\bfocal\s+(?:neurological\s+)?deficit\b/i,
+      keepNegRe: /\b(?:no|without|nil|absent)\s+focal\s+(?:neurological\s+)?deficit\b/i,
+      label: "no focal deficit",
+    },
+    {
+      srcRe: /\b(?:e?fast)\s+(?:negative|neg)\b/i,
+      posRe: /\b(?:e?fast)\s+positive\b/i,
+      keepNegRe: /\b(?:e?fast)\s*(?:is|was|:|-)?\s*(?:negative|neg|normal)\b|\bnegative\b/i,
+      label: "FAST negative",
+    },
+    {
+      srcRe: /\b(?:no|denies)\s+chest\s+pain\b/i,
+      posRe: /\bchest\s+pain\b/i,
+      keepNegRe: /\b(?:no|denies|without|negative\s+for)\s+chest\s+pain\b/i,
+      label: "no chest pain",
+    },
+    {
+      srcRe: /\bno\s+neck\s+stiffness\b/i,
+      posRe: /\bneck\s+stiffness\b/i,
+      keepNegRe: /\b(?:no|without|absent)\s+neck\s+stiffness\b/i,
+      label: "no neck stiffness",
+    },
+  ];
+
+  for (const neg of trackedNegatives) {
+    if (!neg.srcRe.test(srcLower)) continue;
+    // Check flip
+    if (neg.posRe.test(outText) && !neg.keepNegRe.test(outText)) {
+      errors.push(`AI-14 negative finding flipped: explicit '${neg.label}' was turned into a positive finding.`);
+      continue;
+    }
+    // Check silent omission (for no focal deficit, FAST negative, no neck stiffness, no chest pain)
+    if (!neg.keepNegRe.test(outText)) {
+      errors.push(`AI-14 negative finding omitted: explicit '${neg.label}' documented in source was dropped from output.`);
     }
   }
-  // FAST / EFAST negative must never flip to positive
-  if (/\bfast\s+(?:negative|neg|normal)\b/i.test(srcLower) && /\bfast\s+positive\b/i.test(outText)) {
-    errors.push("Explicit 'FAST negative' was flipped to positive.");
-  }
-  // "no chest pain" must not appear as positive symptom "chest pain" without negation
+
+  // Extra symptom check: "no chest pain" must never appear as positive symptom "chest pain"
   if (/\bno\s+chest\s+pain\b/i.test(srcLower) && Array.isArray(outputObj?.symptoms)) {
     const posChest = outputObj.symptoms.some(
       (s: any) => typeof s === "string" && /\bchest\s+pain\b/i.test(s) && !/\b(?:no|denies|without|negative)\b/i.test(s)
     );
     if (posChest) {
-      errors.push("Negated symptom 'no chest pain' was extracted as a positive symptom.");
+      errors.push("AI-14 negated symptom 'no chest pain' was extracted as a positive symptom.");
     }
   }
-  // Allergy honesty: never invent NKDA when allergies not mentioned
-  const allergiesMentioned = /\b(?:allerg(?:y|ies)|nkda|no\s+known\s+(?:drug\s+)?allerg)/i.test(srcLower);
+
+  // 2. Allergy honesty & preservation
+  const allergyInfo = extractDocumentedAllergyTokens(sourceText);
   const outAllergy = String(outputObj?.allergies ?? outputObj?.allergy ?? "").trim();
-  if (!allergiesMentioned && /\bnkda\b/i.test(outAllergy)) {
-    errors.push("Fabricated 'NKDA' when allergies were not documented in source.");
+
+  if (!allergyInfo.documented && /\bnkda\b/i.test(outAllergy)) {
+    errors.push("AI-14 fabricated 'NKDA' when allergies were not documented in source.");
   }
-  return errors;
-}
 
-/**
- * Checks normal-status scope: e.g., if source says "breathing normal" ONLY,
- * CVS/abdomen/neuro/psych must not be fabricated as "Normal" unless source states all systems normal.
- */
-function checkNormalScopePreservation(sourceText: string, outputObj: any): string[] {
-  const errors: string[] = [];
-  const srcLower = sourceText.toLowerCase();
-  const blanketNormal = /\b(?:all\s+systems?\s+normal|systemic\s+exam(?:ination)?\s+normal|normal\s+exam(?:ination)?|primary\s+survey\s+normal)\b/i.test(srcLower);
-  if (blanketNormal) return errors;
-
-  const secondary = outputObj?.secondarySurvey || outputObj;
-  if (/\bbreathing\s+(?:is\s+)?normal\b/i.test(srcLower) && !/\bcvs\b|\bcardiovascular\b|\bheart\b/i.test(srcLower)) {
-    const cvsVal = String(secondary?.cvsExamination || secondary?.cvs || "").trim();
-    if (/^normal$/i.test(cvsVal)) {
-      errors.push("'breathing normal' expanded into fabricated CVS 'Normal' without CVS documentation.");
-    }
-  }
-  if (!/\bpsych|mental\s+status|mood\b/i.test(srcLower)) {
-    const psychVal = String(secondary?.psychologicalAssessment || secondary?.psych || "").trim();
-    if (/^normal$/i.test(psychVal)) {
-      errors.push("Fabricated Psychological Assessment 'Normal' without documentation.");
-    }
-  }
-  return errors;
-}
-
-/**
- * Checks medication status integrity: items clearly documented in source as
- * ordered/planned/held/cancelled/not given must NOT be placed in confirmed administered `drugs`
- * without explicit status preservation.
- */
-function checkMedicationHonesty(sourceText: string, outputObj: any): string[] {
-  const errors: string[] = [];
-  const drugs = Array.isArray(outputObj?.drugs)
-    ? outputObj.drugs
-    : Array.isArray(outputObj?.treatmentGiven)
-      ? outputObj.treatmentGiven
-      : [];
-
-  for (const d of drugs) {
-    const label = typeof d === "string" ? d : String(d?.drugName || d?.name || "");
-    if (!label.trim()) continue;
-    const status = typeof d === "object" && d !== null ? String(d.status || "").toLowerCase() : "";
-    if (status && ["ordered", "held", "cancelled", "not_given", "planned"].includes(status)) {
-      errors.push(`Non-administered medication (${status}: "${label}") appeared in confirmed given list.`);
-      continue;
-    }
-    if (isTentativeOrPlannedIntervention(label)) {
-      errors.push(`Tentative/planned intervention "${label}" promoted into confirmed drugs list.`);
-      continue;
-    }
-    // Check if source text explicitly marks this drug name as held/cancelled/not given/ordered
-    const drugToken = label
-      .replace(/\b(?:inj|tab|cap|syr|iv|im|po|sc|stat|mg|mcg|g|ml)\b\.?/gi, "")
-      .trim()
-      .split(/\s+/)[0];
-    if (drugToken && drugToken.length >= 4) {
-      const esc = drugToken.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const negatedInSource = new RegExp(
-        `\\b(?:held|withheld|cancelled|canceled|stopped|not\\s+given|never\\s+given|ordered\\s+(?:not\\s+yet\\s+)?for|planned\\s+for)\\b[^.\\n]{0,40}\\b${esc}\\b|` +
-          `\\b${esc}\\b[^.\\n]{0,40}\\b(?:held|withheld|cancelled|canceled|not\\s+given|never\\s+given|ordered\\s+not\\s+given)\\b`,
-        "i"
-      );
-      const explicitGivenInSource = new RegExp(
-        `\\b(?:given|administered|infused|pushed)\\b[^.\\n]{0,40}\\b${esc}\\b|` +
-          `\\b${esc}\\b[^.\\n]{0,40}\\b(?:given|administered|infused|pushed)\\b`,
-        "i"
-      );
-      if (negatedInSource.test(sourceText) && !explicitGivenInSource.test(sourceText)) {
-        errors.push(`Source states "${drugToken}" was ordered/held/cancelled/not given, but output listed it as confirmed given.`);
+  if (allergyInfo.documented) {
+    if (allergyInfo.isNkda) {
+      if (!/\b(?:nkda|no\s+known\s+(?:drug\s+)?allerg|no\s+drug\s+allerg)\b/i.test(outText)) {
+        errors.push("AI-14 explicitly documented NKDA was omitted from output.");
       }
-    }
-  }
-  return errors;
-}
-
-/**
- * Checks unsupported findings: ensures key numeric claims (labs/lactate/troponin/vitals)
- * or explicit high-stakes diagnoses weren't fabricated out of thin air when source doesn't contain them.
- */
-function checkUnsupportedNumericVitalsAndLabs(sourceText: string, outputObj: any): string[] {
-  const errors: string[] = [];
-  const srcDigits = new Set((sourceText.match(/\d+(?:\.\d+)?/g) || []).map((n) => String(parseFloat(n))));
-
-  // Check vitals object if present
-  const vitals = outputObj?.vitals || outputObj?.vitalsOnArrival || outputObj?.vitalsAtDischarge;
-  if (vitals && typeof vitals === "object") {
-    for (const key of ["hr", "rr", "spo2", "grbs", "temp"]) {
-      const val = vitals[key];
-      if (val === null || val === undefined || val === "") continue;
-      const matches = String(val).match(/\d+(?:\.\d+)?/g) || [];
-      for (const m of matches) {
-        if (!srcDigits.has(String(parseFloat(m)))) {
-          errors.push(`Unsupported vital ${key}=${val}: number ${m} not found in scrubbed source.`);
-        }
-      }
-    }
-    if (vitals.bp && typeof vitals.bp === "string") {
-      const bpNums = vitals.bp.match(/\d+/g) || [];
-      for (const m of bpNums) {
-        if (!srcDigits.has(String(parseFloat(m)))) {
-          errors.push(`Unsupported BP ${vitals.bp}: number ${m} not found in scrubbed source.`);
+    } else {
+      for (const allergen of allergyInfo.allergens) {
+        const keyWord = allergen.split(/\s+/).find((w) => w.length >= 4) || allergen;
+        if (!new RegExp(`\\b${escRe(keyWord)}\\b`, "i").test(outText)) {
+          errors.push(`AI-14 explicitly documented allergy ("${keyWord}") was omitted from output.`);
         }
       }
     }
   }
 
-  // Check labs array numeric values
-  if (Array.isArray(outputObj?.labs)) {
-    for (const lab of outputObj.labs) {
-      if (!lab || typeof lab !== "object" || lab.value == null) continue;
-      const matches = String(lab.value).match(/\d+(?:\.\d+)?/g) || [];
-      for (const m of matches) {
-        if (!srcDigits.has(String(parseFloat(m)))) {
-          errors.push(`Unsupported lab result ${lab.name}=${lab.value}: value ${m} not in source.`);
-        }
-      }
-    }
-  }
   return errors;
 }
+
+// ── Task 1: Case Sheet & MATE Clinical Extraction Validator ─────────────────
 
 export function validateCaseSheetExtractionOutput(
   parsed: any,
@@ -256,47 +1133,108 @@ export function validateCaseSheetExtractionOutput(
 ): ClinicalValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const sourceCorrections: string[] = [];
   const schema = getTaskSchema("case_sheet_extract")!;
 
-  for (const key of schema.requiredTopLevelKeys) {
-    if (!(key in parsed)) {
-      errors.push(`Missing required extraction field "${key}".`);
-    }
+  // AI-02: Complete runtime JSON schema validation
+  errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
   }
 
-  const leak = hasPlaceholderLeak(parsed);
-  if (leak) errors.push(`Placeholder text leaked into extraction output: "${leak.slice(0, 60)}"`);
+  // AI-01: Reject silently empty extraction when source has documented clinical facts
+  const hasFacts = sourceHasDocumentedClinicalFacts(scrubbedSource);
+  const extractedContentPresent =
+    hasAnyPopulatedValue(parsed.chiefComplaint) ||
+    (Array.isArray(parsed.symptoms) && parsed.symptoms.length > 0) ||
+    (Array.isArray(parsed.events) && parsed.events.length > 0) ||
+    hasAnyPopulatedValue(parsed.vitals) ||
+    hasAnyPopulatedValue(parsed.primarySurvey) ||
+    hasAnyPopulatedValue(parsed.secondarySurvey) ||
+    hasAnyPopulatedValue(parsed.allergies) ||
+    hasAnyPopulatedValue(parsed.pastHistory) ||
+    (Array.isArray(parsed.drugs) && parsed.drugs.length > 0) ||
+    (Array.isArray(parsed.orderedMedications) && parsed.orderedMedications.length > 0) ||
+    (Array.isArray(parsed.labs) && parsed.labs.length > 0) ||
+    (Array.isArray(parsed.imaging) && parsed.imaging.length > 0) ||
+    (Array.isArray(parsed.plan) && parsed.plan.length > 0) ||
+    hasAnyPopulatedValue(parsed.disposition) ||
+    hasAnyPopulatedValue(parsed.diagnosis);
 
-  // Pediatric routing preservation (age <= 16 must NOT acquire adult psychological exam)
-  const ageYears =
-    context?.patientAgeYears ??
-    (typeof parsed?.demographics?.age === "number" ? parsed.demographics.age : null);
-  const isPediatric = context?.isPediatric ?? (ageYears !== null && ageYears <= 16);
-  if (isPediatric && parsed?.secondarySurvey?.psychologicalAssessment) {
-    errors.push("Adult psychologicalAssessment section populated for pediatric patient.");
+  if (hasFacts && !extractedContentPresent) {
+    errors.push("AI-01 silently empty extraction rejected: source contains documented clinical facts.");
   }
 
-  // Preserve weight if explicitly documented in source
-  const weightMatch = scrubbedSource.match(/\b(\d{1,3}(?:\.\d+)?)\s*kg\b/i);
-  if (weightMatch && parsed?.demographics && parsed.demographics.weightKg == null) {
-    warnings.push(`Weight ${weightMatch[1]} kg present in source was omitted from demographics.weightKg.`);
+  if (hasPlaceholderLeak(parsed)) {
+    errors.push("Placeholder text leaked into extraction output.");
   }
 
-  // Preserve O2 delivery context when source mentions oxygen with SpO2
-  if (/\b(?:on\s+\d+\s*l|nasal\s+prongs|face\s+mask|nrbm|niv|room\s+air)\b/i.test(scrubbedSource)) {
-    const outO2 = String(parsed?.vitals?.o2Delivery || parsed?.primarySurvey?.breathing?.o2delivery || "").trim();
-    if (!outO2) {
-      warnings.push("Oxygen delivery device documented in source was omitted from vitals/breathing output.");
-    }
-  }
+  // AI-07: Demographics, neonatal/infant age preservation, weight, and source-based pediatric routing
+  const demoCheck = checkDemographicsAndPediatricSafety(scrubbedSource, parsed, context);
+  errors.push(...demoCheck.errors);
 
-  errors.push(...checkNegativeFindingPreservation(scrubbedSource, parsed));
-  errors.push(...checkNormalScopePreservation(scrubbedSource, parsed));
+  // AI-06: Normal-scope isolation & undocumented exam guard
+  errors.push(...checkNormalScopePreservation(scrubbedSource, parsed, demoCheck.effectiveIsPediatric));
+
+  // AI-04 & AI-05: Medication honesty, dose/route validation, negation guard
   errors.push(...checkMedicationHonesty(scrubbedSource, parsed));
-  errors.push(...checkUnsupportedNumericVitalsAndLabs(scrubbedSource, parsed));
 
-  return { valid: errors.length === 0, errors, warnings, sanitizedData: parsed };
+  // AI-03: Parameter-bound vitals & labs
+  errors.push(...checkParameterBoundVitalsAndLabs(scrubbedSource, parsed));
+
+  // AI-14: Allergies & negative findings preservation
+  errors.push(...checkNegativeFindingsAndAllergyPreservation(scrubbedSource, parsed));
+
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
+  }
+
+  // AI-14: Source-backed correction for unambiguously extractable omitted material facts (weight & O2 delivery)
+  const sanitized = JSON.parse(JSON.stringify(parsed));
+
+  if (demoCheck.sourceWeightKg !== null) {
+    const outWeight = sanitized?.demographics?.weightKg;
+    if (outWeight == null) {
+      if (!sanitized.demographics || typeof sanitized.demographics !== "object") {
+        sanitized.demographics = {};
+      }
+      sanitized.demographics.weightKg = demoCheck.sourceWeightKg;
+      warnings.push(
+        `Weight ${demoCheck.sourceWeightKg} kg present in source was omitted from demographics.weightKg (backfilled from source; clinician review required).`
+      );
+      sourceCorrections.push(`demographics.weightKg=${demoCheck.sourceWeightKg}`);
+    }
+  }
+
+  const srcO2 = extractOxygenDeliveryFromCase({ notes: [{ content: scrubbedSource }] }) ||
+    (scrubbedSource.match(/\b((?:on\s+)?\d+\s*l(?:\/min|pm)?\s*(?:nasal\s+prongs|face\s+mask|o2|nrbm)|nasal\s+prongs|face\s+mask|nrbm|niv|room\s+air)\b/i)?.[1] || "");
+  if (srcO2) {
+    const outO2 = String(sanitized?.vitals?.o2Delivery || sanitized?.primarySurvey?.breathing?.o2delivery || "").trim();
+    if (!outO2) {
+      if (!sanitized.vitals || typeof sanitized.vitals !== "object") {
+        sanitized.vitals = {};
+      }
+      sanitized.vitals.o2Delivery = srcO2.replace(/^on\s+/i, "").trim();
+      warnings.push(
+        "Oxygen delivery device documented in source was omitted from vitals/breathing output (backfilled from source; clinician review required)."
+      );
+      sourceCorrections.push(`vitals.o2Delivery=${sanitized.vitals.o2Delivery}`);
+    }
+  }
+
+  const sourceCorrected = sourceCorrections.length > 0;
+  return {
+    valid: true,
+    errors: [],
+    warnings,
+    sanitizedData: sanitized,
+    sourceCorrected,
+    sourceCorrections,
+    requiresClinicianReview: sourceCorrected,
+  };
 }
+
+// ── Task 2: Discharge Summary Validator (AI-08, AI-13, AI-01–AI-07, AI-14) ─
 
 export function validateDischargeSummaryOutput(
   parsed: any,
@@ -307,22 +1245,35 @@ export function validateDischargeSummaryOutput(
   const warnings: string[] = [];
   const schema = getTaskSchema("discharge_summary")!;
 
-  for (const key of schema.requiredTopLevelKeys) {
-    if (!(key in parsed) || parsed[key] === undefined) {
-      errors.push(`Missing required discharge summary field "${key}".`);
+  // AI-02: Complete runtime schema validation
+  errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
+  }
+
+  // AI-01: Reject empty substantive discharge fields when source has clinical facts
+  if (sourceHasDocumentedClinicalFacts(scrubbedSource)) {
+    const pcEmpty = Array.isArray(parsed.presentingComplaints)
+      ? parsed.presentingComplaints.every((s: any) => !String(s || "").trim())
+      : !String(parsed.presentingComplaints || "").trim();
+    if (pcEmpty || !String(parsed.courseInHospital || "").trim() || !String(parsed.disposition || "").trim()) {
+      errors.push("AI-01 empty discharge summary field(s) despite documented clinical source.");
     }
   }
 
-  const leak = hasPlaceholderLeak(parsed);
-  if (leak) errors.push(`Placeholder text leaked into discharge summary: "${leak.slice(0, 60)}"`);
+  if (hasPlaceholderLeak(parsed)) {
+    errors.push("Placeholder text leaked into discharge summary.");
+  }
 
-  // Clinical course fact validation reusing server/dischargeFactValidator.ts
+  // AI-13: NEVER use model-generated diagnosisAtDischarge (or ANY parsed model field) as source evidence!
   const courseText = typeof parsed?.courseInHospital === "string" ? parsed.courseInHospital : "";
   const sourceMeta = context?.sourceMetadata || {};
   const factCheck = validateNarrativeFacts(courseText, {
-    diagnosis: sourceMeta.diagnosis || String(parsed?.diagnosisAtDischarge?.[0] || ""),
-    progressNotes: sourceMeta.progressNotes ?? scrubbedSource,
-    dischargeInfo: sourceMeta.dischargeInfo ?? { conditionAtDischarge: sourceMeta.conditionAtDischarge },
+    diagnosis: typeof sourceMeta.diagnosis === "string" ? sourceMeta.diagnosis : "",
+    provisionalPrimaryDiagnosis:
+      typeof sourceMeta.provisionalPrimaryDiagnosis === "string" ? sourceMeta.provisionalPrimaryDiagnosis : "",
+    progressNotes: typeof sourceMeta.progressNotes === "string" ? sourceMeta.progressNotes : scrubbedSource,
+    dischargeInfo: sourceMeta.dischargeInfo ?? (sourceMeta.conditionAtDischarge ? { conditionAtDischarge: sourceMeta.conditionAtDischarge } : undefined),
     dispositionDetails: sourceMeta.dispositionDetails,
     otherProcedures: sourceMeta.otherProcedures,
     consultations: sourceMeta.consultations,
@@ -332,63 +1283,313 @@ export function validateDischargeSummaryOutput(
     errors.push(...factCheck.violations);
   }
 
-  // Verify no numbers invented in course narrative outside source or documented metadata
-  const disp = String(parsed?.disposition || "");
-  if (/\b(?:admitted|deceased|referred|lama|against\s+medical\s+advice)\b/i.test(disp)) {
-    if (Array.isArray(parsed?.dischargeMedications) && parsed.dischargeMedications.length > 0) {
-      // Admitted / Deceased / Referred should not fabricate home discharge Rx
-      if (!/\bdischarge\s+(?:medications?|rx|prescription|on\s+discharge)\b/i.test(scrubbedSource)) {
-        errors.push(`Discharge medications populated despite non-home disposition ("${disp}") and no discharge Rx in source.`);
+  // AI-13: Verify diagnosisAtDischarge entries are grounded in documented source/metadata (never fabricated)
+  const diagEvidenceLower = [
+    scrubbedSource,
+    typeof sourceMeta.diagnosis === "string" ? sourceMeta.diagnosis : "",
+    typeof sourceMeta.provisionalPrimaryDiagnosis === "string" ? sourceMeta.provisionalPrimaryDiagnosis : "",
+    typeof sourceMeta.progressNotes === "string" ? sourceMeta.progressNotes : "",
+  ]
+    .join("\n")
+    .toLowerCase();
+
+  const DIAG_STOP_WORDS = new Set([
+    "acute", "chronic", "suspected", "possible", "probable", "mild", "moderate", "severe",
+    "type", "with", "without", "and", "for", "the", "due", "secondary", "primary",
+    "evaluation", "unspecified", "syndrome", "disease", "disorder", "exacerbation", "episode",
+  ]);
+  const outDiags: string[] = Array.isArray(parsed?.diagnosisAtDischarge)
+    ? parsed.diagnosisAtDischarge.filter((d: any) => typeof d === "string" && d.trim().length > 0)
+    : [];
+  for (const diag of outDiags) {
+    const tokens = diag
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !DIAG_STOP_WORDS.has(t));
+    if (tokens.length === 0) continue;
+    const anyGrounded = tokens.some((tok) => new RegExp(`\\b${escRe(tok)}`, "i").test(diagEvidenceLower));
+    if (!anyGrounded) {
+      errors.push(`AI-13 unsupported diagnosisAtDischarge: "${diag}" is not documented in source clinical evidence.`);
+    }
+  }
+
+  // AI-08: Discharge medications MUST originate EXCLUSIVELY from explicitly documented discharge prescriptions,
+  // INCLUDING patients discharged home! Reuses server/dischargeSummary.ts utilities.
+  const rawDischargeMeds: string[] = Array.isArray(parsed?.dischargeMedications)
+    ? parsed.dischargeMedications.filter((m: any) => typeof m === "string" && m.trim().length > 0)
+    : typeof parsed?.dischargeMedications === "string" && parsed.dischargeMedications.trim()
+      ? parsed.dischargeMedications.split("\n").map((s: string) => s.trim()).filter(Boolean)
+      : [];
+
+  if (rawDischargeMeds.length > 0) {
+    const disp = String(parsed?.disposition || "");
+    const nonHomeDisp = /\b(?:admitted|ward|icu|deceased|death|expired|referred|lama|dama|against\s+medical\s+advice)\b/i.test(disp);
+
+    const structuredClinicianMeds = String(sourceMeta?.dischargeInfo?.dischargeMedications || "").trim();
+    const dischargeEvidenceSource = [
+      scrubbedSource,
+      structuredClinicianMeds ? `Discharge medications: ${structuredClinicianMeds}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    const explicitContext = extractExplicitDischargeContext(dischargeEvidenceSource);
+
+    if (nonHomeDisp && !explicitContext) {
+      errors.push(`AI-08 discharge medications populated despite non-home disposition ("${disp}") and no discharge Rx in source.`);
+    } else if (!explicitContext) {
+      errors.push("AI-08 discharge medications populated without any explicitly documented discharge prescription in source.");
+    } else {
+      for (const med of rawDischargeMeds) {
+        if (ACUTE_DISCHARGE_MED_BLACKLIST.test(med)) {
+          errors.push(`AI-08 acute ER infusion/bolus medication "${med}" prohibited in discharge medications.`);
+          continue;
+        }
+        if (!isMedicationSupportedInContext(med, explicitContext)) {
+          errors.push(`AI-08 discharge medication "${med}" is not supported by an explicit discharge prescription in source.`);
+        }
+      }
+
+      // Cross-check via existing sanitizeSummaryDischargeMeds() to ensure zero divergence
+      const probe = sanitizeSummaryDischargeMeds(
+        { disposition: disp, dischargeMedications: [...rawDischargeMeds] },
+        dischargeEvidenceSource
+      );
+      const survived = Array.isArray(probe.dischargeMedications) ? probe.dischargeMedications.length : 0;
+      if (survived < rawDischargeMeds.length) {
+        errors.push("AI-08 discharge medication sanitizer rejected unsupported take-home medication(s).");
       }
     }
   }
 
-  errors.push(...checkNegativeFindingPreservation(scrubbedSource, parsed));
-  errors.push(...checkUnsupportedNumericVitalsAndLabs(scrubbedSource, parsed));
+  // AI-06, AI-07, AI-03, AI-14
+  const demoCheck = checkDemographicsAndPediatricSafety(scrubbedSource, parsed, context);
+  errors.push(...demoCheck.errors);
+  errors.push(...checkNormalScopePreservation(scrubbedSource, parsed, demoCheck.effectiveIsPediatric));
+  errors.push(...checkNegativeFindingsAndAllergyPreservation(scrubbedSource, parsed));
+  errors.push(...checkParameterBoundVitalsAndLabs(scrubbedSource, parsed));
 
   return { valid: errors.length === 0, errors, warnings, sanitizedData: parsed };
+}
+
+// ── Task 3: Handover Multi-Patient Isolation Validator (AI-10, AI-11, AI-12) ──
+
+function normalizeBedKey(raw: string | null | undefined): string {
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/^(?:bed|resus|bay|cubicle|patient|pt)\s*[-#:]?\s*/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Partitions a multi-patient handover text into per-patient source slices so
+ * AI-10 (no silent omission) and AI-11 (per-patient evidence isolation) are enforced
+ * even when callers pass combined raw text without explicit `context.sourcePatients`.
+ */
+export function partitionHandoverSourceByPatient(
+  scrubbedSource: string,
+  explicitSourcePatients?: HandoverSourcePatient[]
+): { patients: Array<{ key: string; label: string; eligible: boolean; sourceText: string }>; isMultiPatient: boolean } {
+  if (Array.isArray(explicitSourcePatients) && explicitSourcePatients.length > 0) {
+    const list = explicitSourcePatients.map((sp, i) => ({
+      key: sp.id ? sp.id.trim().toLowerCase() : normalizeBedKey(sp.bedNo) || `patient-${i + 1}`,
+      label: sp.bedNo || sp.id || `Patient ${i + 1}`,
+      eligible: sp.eligible !== false,
+      sourceText: sp.sourceText,
+    }));
+    return { patients: list, isMultiPatient: list.length > 1 };
+  }
+
+  // Parse patient headers from scrubbedSource (e.g. "Bed 1: ...", "Bed 2 - ...", "Resus 1: ...", "Patient 1: ...")
+  const headerRe = /(?:^|\n)\s*((?:Bed|Resus|Bay|Cubicle|Patient)\s*[-#]?\s*[A-Za-z0-9]+)\s*[:\-–—]/gi;
+  const matches: Array<{ index: number; header: string; key: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = headerRe.exec(scrubbedSource)) !== null) {
+    const header = m[1].trim();
+    const key = normalizeBedKey(header);
+    if (!key) continue;
+    matches.push({ index: m.index, header, key });
+  }
+
+  if (matches.length >= 2) {
+    const list = matches.map((cur, idx) => {
+      const start = cur.index;
+      const end = idx + 1 < matches.length ? matches[idx + 1].index : scrubbedSource.length;
+      return {
+        key: cur.key,
+        label: cur.header,
+        eligible: true,
+        sourceText: scrubbedSource.slice(start, end).trim(),
+      };
+    });
+    return { patients: list, isMultiPatient: true };
+  }
+
+  if (matches.length === 1) {
+    return {
+      patients: [
+        {
+          key: matches[0].key,
+          label: matches[0].header,
+          eligible: true,
+          sourceText: scrubbedSource.trim(),
+        },
+      ],
+      isMultiPatient: false,
+    };
+  }
+
+  return {
+    patients: [{ key: "single", label: "Single Patient", eligible: true, sourceText: scrubbedSource.trim() }],
+    isMultiPatient: false,
+  };
 }
 
 export function validateHandoverOutput(
   taskId: "handover_parse" | "handover_compile" | "handover_refine",
   parsed: any,
-  scrubbedSource: string
+  scrubbedSource: string,
+  context?: ClinicalAiContext
 ): ClinicalValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
   const schema = getTaskSchema(taskId)!;
 
-  for (const key of schema.requiredTopLevelKeys) {
-    if (!(key in parsed)) {
-      errors.push(`Missing required handover field "${key}".`);
-    }
+  // AI-12 & AI-02: Strict runtime JSON schema validation (catches patients as string, primitive array items, malformed nested structures)
+  errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
   }
 
-  const leak = hasPlaceholderLeak(parsed);
-  if (leak) errors.push(`Placeholder text leaked into handover output: "${leak.slice(0, 60)}"`);
+  const listKey = taskId === "handover_parse" ? "patients" : "rows";
+  if (!Array.isArray(parsed?.[listKey])) {
+    return {
+      valid: false,
+      errors: [`AI-12 malformed Handover structure: "${listKey}" must be an array of patient objects.`],
+      warnings,
+    };
+  }
+
+  const items: any[] = parsed[listKey];
+
+  // AI-01: Reject empty handover list when documented clinical facts exist
+  if (items.length === 0 && sourceHasDocumentedClinicalFacts(scrubbedSource)) {
+    errors.push(`AI-01 empty Handover "${listKey}" array despite documented clinical source.`);
+  }
+
+  if (hasPlaceholderLeak(parsed)) {
+    errors.push("Placeholder text leaked into handover output.");
+  }
 
   // Rule 6: NEVER output literal "SBAR" or "Situation:" / "Background:" labels in handover cards
   const allStrings = collectStrings(parsed);
   for (const s of allStrings) {
     if (SBAR_LEAK_RE.test(s)) {
-      errors.push(`Prohibited SBAR label leaked in handover text: "${s.slice(0, 60)}"`);
+      errors.push("Prohibited SBAR label leaked in handover text.");
       break;
     }
   }
 
-  const items = Array.isArray(parsed?.patients)
-    ? parsed.patients
-    : Array.isArray(parsed?.rows)
-      ? parsed.rows
-      : [];
+  // AI-10 & AI-11: Per-patient completeness & strict per-patient source isolation
+  const partitioned = partitionHandoverSourceByPatient(scrubbedSource, context?.sourcePatients);
+  const eligibleSources = partitioned.patients.filter((p) => p.eligible);
 
-  for (const row of items) {
-    errors.push(...checkMedicationHonesty(scrubbedSource, row));
-    errors.push(...checkNegativeFindingPreservation(scrubbedSource, row));
-    errors.push(...checkUnsupportedNumericVitalsAndLabs(scrubbedSource, row));
+  const matchedSourceKeys = new Set<string>();
+  const sourceByKey = new Map<string, { key: string; label: string; sourceText: string }>();
+  for (const sp of eligibleSources) {
+    sourceByKey.set(sp.key, sp);
+    const bedKey = normalizeBedKey(sp.label);
+    if (bedKey) sourceByKey.set(bedKey, sp);
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const row = items[i];
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
+      errors.push(`AI-12 malformed Handover item at index ${i}: expected object.`);
+      continue;
+    }
+
+    // AI-01: Each handover item must carry actual summary/content if source has facts
+    const rowSummary = String(row.summary ?? row.clinicalSummary ?? row.done ?? "").trim();
+    if (taskId === "handover_parse" && !rowSummary && !hasAnyPopulatedValue(row.vitals) && !hasAnyPopulatedValue(row.treatmentGiven)) {
+      errors.push(`AI-01 Handover patient at index ${i} has empty clinical summary and no clinical content.`);
+    }
+
+    // Resolve THIS patient's own isolated source record (AI-11)
+    let patientSource = scrubbedSource;
+    if (partitioned.isMultiPatient || (context?.sourcePatients && context.sourcePatients.length > 0)) {
+      const candidateKeys = [
+        typeof row.id === "string" ? row.id.trim().toLowerCase() : "",
+        normalizeBedKey(row.bedNo),
+      ].filter(Boolean);
+
+      let matched: { key: string; label: string; sourceText: string } | undefined;
+      for (const ck of candidateKeys) {
+        if (sourceByKey.has(ck)) {
+          matched = sourceByKey.get(ck);
+          break;
+        }
+      }
+
+      if (!matched) {
+        errors.push(
+          `AI-11 unmatched Handover patient at index ${i} (bed="${row.bedNo || ""}", id="${row.id || ""}") has no corresponding source record.`
+        );
+        continue;
+      }
+      matchedSourceKeys.add(matched.key);
+      patientSource = matched.sourceText;
+    } else if (eligibleSources.length === 1) {
+      matchedSourceKeys.add(eligibleSources[0].key);
+      patientSource = eligibleSources[0].sourceText;
+    }
+
+    // Validate THIS row STRICTLY against THIS patient's own source record ONLY!
+    errors.push(...checkMedicationHonesty(patientSource, row));
+    errors.push(...checkNegativeFindingsAndAllergyPreservation(patientSource, row));
+    errors.push(...checkParameterBoundVitalsAndLabs(patientSource, row));
+  }
+
+  // AI-10: Ensure NO eligible documented patient was silently omitted
+  if (eligibleSources.length > 0) {
+    for (const sp of eligibleSources) {
+      if (!matchedSourceKeys.has(sp.key)) {
+        errors.push(`AI-10 omitted eligible documented handover patient: "${sp.label}".`);
+      }
+    }
   }
 
   return { valid: errors.length === 0, errors, warnings, sanitizedData: parsed };
+}
+
+// ── Task 4: MATE Interpretation Validator (AI-09, AI-02, AI-01) ────────────
+
+function extractExplicitBedTokens(text: string): string[] {
+  const beds: string[] = [];
+  let m: RegExpExecArray | null;
+  const re1 = /\bbed\s*(?:no\.?|number|#)?\s*[-#:]?\s*(\d{1,3}\s*[a-z]?)\b/gi;
+  while ((m = re1.exec(text)) !== null) {
+    beds.push(m[1].replace(/\s+/g, "").toLowerCase());
+  }
+  const re2 = /\b(?:patient|pt)\s+in\s+(?:bed\s*)?(\d{1,3}\s*[a-z]?)\b/gi;
+  while ((m = re2.exec(text)) !== null) {
+    const b = m[1].replace(/\s+/g, "").toLowerCase();
+    if (!beds.includes(b)) beds.push(b);
+  }
+  return beds;
+}
+
+function extractExplicitDisplayIds(text: string): string[] {
+  const ids: string[] = [];
+  let m: RegExpExecArray | null;
+  const re = /\b(?:case\s*(?:no\.?|number|#|id)?\s*[:\-]?\s*(\d{6,}|C-\d{3,})|(C-\d{3,})|(\d{9}))\b/gi;
+  while ((m = re.exec(text)) !== null) {
+    const val = (m[1] || m[2] || m[3] || "").trim().toLowerCase();
+    if (val && !ids.includes(val)) ids.push(val);
+  }
+  return ids;
 }
 
 export function validateMateInterpretationOutput(
@@ -398,45 +1599,165 @@ export function validateMateInterpretationOutput(
 ): ClinicalValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const schema = getTaskSchema("mate_interpret")!;
 
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks)) {
-    return { valid: false, errors: ["MATE interpretation missing required tasks array."], warnings };
+  // AI-02: Complete runtime schema validation (strict enums, nested types, no unexpected keys)
+  errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
+  if (errors.length > 0) {
+    return { valid: false, errors, warnings };
   }
 
   const sanitized = sanitizeInterpretation(parsed);
 
-  // Patient-target safety check:
-  // If clinician explicitly named a bed ("bed 4", "bed 12") that differs from currentBed,
-  // interpreter must NOT misbind target to "CURRENT".
-  const explicitBedMatch = scrubbedSource.match(/\bbed\s*[-#:]?\s*(\d+[a-z]?)\b/i);
-  if (explicitBedMatch) {
-    const requestedBed = explicitBedMatch[1].toLowerCase();
-    const currentBed = String(context?.currentBed || "").replace(/^bed\s*/i, "").trim().toLowerCase();
-    if (currentBed && requestedBed !== currentBed && sanitized.patientReference?.type === "CURRENT") {
+  // AI-01: Reject empty interpretation when utterance clearly contains an explicit clinical/operational request
+  const explicitActionRequest =
+    /\b(?:update|add|document|record|give|open|show|list|count|summari[sz]e|explain|pending|remind|bed\s*\d)\b/i.test(
+      scrubbedSource
+    );
+  if (
+    explicitActionRequest &&
+    sanitized.tasks.length === 0 &&
+    !sanitized.needsClarification &&
+    !sanitized.conversationalReply
+  ) {
+    errors.push("AI-01 empty MATE interpretation for an explicit clinician command.");
+  }
+
+  // Validate each task through ErMate's canonical validateAndBuildMateTask()
+  for (const task of sanitized.tasks) {
+    const envelope = validateAndBuildMateTask({
+      plannedTask: task,
+      actorUid: context?.uid || "validation-actor",
+      hospitalId: context?.workspaceId || null,
+      conversationId: context?.requestId || "validation-conv",
+      deterministicCaseId: context?.focusCaseId || null,
+      deterministicBedNo: context?.currentBed || null,
+      scribeSessionId: null,
+      contextGeneration: 1,
+      sourceUtterance: scrubbedSource,
+    });
+    if (!envelope.isValid) {
+      errors.push(`AI-09 MATE task validation rejected: ${envelope.rejectionReason || "invalid task"}`);
+    }
+  }
+
+  // AI-09: Workspace isolation check
+  if (context?.workspaceId && context?.caseWorkspaceId && context.workspaceId !== context.caseWorkspaceId) {
+    errors.push("AI-09 cross-workspace target rejected: case workspace does not match authenticated user workspace.");
+  }
+
+  // AI-09: Explicit Bed target integrity — reject BOTH wrong BED (e.g., Bed 4 -> BED=8) AND wrong CURRENT/NONE/RECENT!
+  const explicitBeds = extractExplicitBedTokens(scrubbedSource);
+  const currentBed = normalizeBedKey(context?.currentBed);
+  const ref = sanitized.patientReference;
+
+  if (explicitBeds.length === 1) {
+    const requestedBed = explicitBeds[0];
+    if (ref?.type === "BED") {
+      const outputBed = normalizeBedKey(String(ref.value ?? ""));
+      if (!outputBed || outputBed !== requestedBed) {
+        errors.push(
+          `AI-09 patient-target mismatch: utterance explicitly targeted Bed ${requestedBed}, but model bound BED=${outputBed || "empty"}.`
+        );
+      }
+    } else if (ref?.type === "CURRENT") {
+      if (!currentBed || requestedBed !== currentBed) {
+        errors.push(
+          `AI-09 patient-target misbinding: utterance explicitly targeted Bed ${requestedBed}, not current Bed ${currentBed || "none"}.`
+        );
+      }
+    } else if (
+      sanitized.tasks.some((t) =>
+        [
+          "DOCUMENT_CLINICAL_UPDATE",
+          "CASE_SUMMARY",
+          "CASE_EXPLAIN",
+          "CASE_COMPLETENESS",
+          "OPEN_CASE",
+          "OPEN_CASE_SECTION",
+          "CREATE_REASSESSMENT_REMINDER",
+        ].includes(t.type)
+      ) &&
+      !sanitized.needsClarification
+    ) {
       errors.push(
-        `Patient-target misbinding: utterance explicitly targeted Bed ${requestedBed}, not current Bed ${currentBed}.`
+        `AI-09 patient-target mismatch: utterance explicitly named Bed ${requestedBed}, but model returned patientReference type "${ref?.type || "NONE"}".`
       );
     }
   }
 
-  // Write task without clear patient reference when multiple/no current patient must clarify
-  const hasWriteTask = sanitized.tasks.some((t) => t.accessMode === "WRITE");
-  if (
-    hasWriteTask &&
-    !context?.currentBed &&
-    !context?.currentDisplayId &&
-    (!sanitized.patientReference || sanitized.patientReference.type === "NONE") &&
-    !sanitized.needsClarification
-  ) {
-    errors.push("Write task emitted without target patient resolution or clarification request.");
+  // AI-09: Explicit Display ID integrity
+  const explicitDisplayIds = extractExplicitDisplayIds(scrubbedSource);
+  if (explicitDisplayIds.length === 1 && ref?.type === "DISPLAY_ID") {
+    const outDisp = String(ref.value || "").trim().toLowerCase();
+    if (outDisp !== explicitDisplayIds[0]) {
+      errors.push(
+        `AI-09 display ID mismatch: utterance targeted "${explicitDisplayIds[0]}", but model bound DISPLAY_ID="${outDisp}".`
+      );
+    }
   }
 
-  // Never allow reasoning-only Q&A hallucinations inside command router tasks
-  const leak = hasPlaceholderLeak(sanitized);
-  if (leak) errors.push(`Placeholder leaked into MATE output: "${leak.slice(0, 60)}"`);
+  // AI-09: Stage 0 write-target authorization gate (reuses src/mate/mateWriteTargetGate.ts & matePatientDisambiguator.ts)
+  const hasWriteTask = sanitized.tasks.some((t) => t.accessMode === "WRITE");
+  if (hasWriteTask) {
+    const explicitRefInUtterance = hasExplicitPatientReference(scrubbedSource);
+    const hasContextCase = Boolean(context?.currentBed || context?.currentDisplayId || context?.inUseCaseId);
+    const focusAuthorized =
+      typeof context?.focusAuthorized === "boolean"
+        ? context.focusAuthorized
+        : context?.focusCaseId || context?.inUseCaseId
+          ? isFocusAuthorized(context?.focusCaseId, context?.inUseCaseId)
+          : true;
+
+    if (
+      shouldAskWhichPatient({
+        clinicalWrite: true,
+        text: scrubbedSource,
+        explicitNewCase: false,
+        hasContextCase,
+        focusAuthorized,
+        pasteFlow: false,
+      }) &&
+      !sanitized.needsClarification
+    ) {
+      errors.push(
+        "AI-09 write-target authorization failed: unreferenced clinical write without authorized patient focus must ask for clarification."
+      );
+    }
+
+    if (
+      !explicitRefInUtterance &&
+      !hasContextCase &&
+      isImplicitPatientReference(ref) &&
+      !sanitized.needsClarification
+    ) {
+      errors.push("AI-09 write task emitted without target patient resolution or clarification request.");
+    }
+
+    // Disambiguation check when census cases are provided
+    if (Array.isArray(context?.censusCases) && context.censusCases.length > 0 && !sanitized.needsClarification) {
+      const resolution = resolveInterpretedPatient({
+        reference: ref,
+        activeCase: context.inUseCaseId
+          ? (context.censusCases.find((c: any) => c.id === context.inUseCaseId) || null)
+          : null,
+        censusCases: context.censusCases as any,
+        allowImplicitFallback: focusAuthorized && !isImplicitPatientReference(ref) ? true : focusAuthorized,
+      });
+      if (resolution.status === "AMBIGUOUS" || resolution.status === "NOT_FOUND") {
+        errors.push(`AI-09 patient disambiguation blocked write (${resolution.status}): clarification required.`);
+      }
+    }
+  }
+
+  if (hasPlaceholderLeak(sanitized)) {
+    errors.push("Placeholder leaked into MATE output.");
+  }
 
   return { valid: errors.length === 0, errors, warnings, sanitizedData: sanitized };
 }
+
+// ── Unified Dispatcher ─────────────────────────────────────────────────────
 
 export function validateClinicalTaskOutput(
   taskId: ClinicalAiTaskId,
@@ -452,10 +1773,9 @@ export function validateClinicalTaskOutput(
     };
   }
 
-  // Text / Markdown responses (HPI prose, Clinical Q&A, ABG text)
   if (taskId === "case_sheet_hpi") {
     const trimmed = (rawText || "").trim();
-    if (!trimmed) return { valid: false, errors: ["Empty HPI output."], warnings: [] };
+    if (!trimmed) return { valid: false, errors: ["AI-01 empty HPI output."], warnings: [] };
     if (!numbersAreFromCase(trimmed, scrubbedSource)) {
       return { valid: false, errors: ["HPI introduced numeric value absent from source case."], warnings: [] };
     }
@@ -471,8 +1791,9 @@ export function validateClinicalTaskOutput(
     if (!trimmed || trimmed.length < 10) {
       return { valid: false, errors: ["Clinical reasoning response is empty or trivially short."], warnings: [] };
     }
-    const leak = hasPlaceholderLeak(trimmed);
-    if (leak) return { valid: false, errors: [`Placeholder leaked: "${leak.slice(0, 60)}"`], warnings: [] };
+    if (hasPlaceholderLeak(trimmed)) {
+      return { valid: false, errors: ["Placeholder leaked into clinical reasoning output."], warnings: [] };
+    }
     return { valid: true, errors: [], warnings: [], sanitizedData: { text: trimmed } };
   }
 
@@ -482,14 +1803,18 @@ export function validateClinicalTaskOutput(
     return { valid: false, errors: [parsedRes.error], warnings: [] };
   }
 
-  if (taskId === "case_sheet_extract" || taskId === "mate_clinical_extract") {
+  if (
+    taskId === "case_sheet_extract" ||
+    taskId === "case_sheet_extract_complex" ||
+    taskId === "mate_clinical_extract"
+  ) {
     return validateCaseSheetExtractionOutput(parsedRes.data, scrubbedSource, context);
   }
-  if (taskId === "discharge_summary") {
+  if (taskId === "discharge_summary" || taskId === "advanced_documentation") {
     return validateDischargeSummaryOutput(parsedRes.data, scrubbedSource, context);
   }
   if (taskId === "handover_parse" || taskId === "handover_compile" || taskId === "handover_refine") {
-    return validateHandoverOutput(taskId, parsedRes.data, scrubbedSource);
+    return validateHandoverOutput(taskId, parsedRes.data, scrubbedSource, context);
   }
   if (taskId === "mate_interpret") {
     return validateMateInterpretationOutput(parsedRes.data, scrubbedSource, context);

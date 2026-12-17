@@ -3,25 +3,42 @@
  *
  * Explicit model catalog and task-specific routing / safety policies for ErMate.
  *
- * Step 1 Verified Capability Snapshot (16 Dec 2026):
- * - Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`): Official IDs & no-temperature
- *   (`output_config`) rule verified via platform.claude.com; ANTHROPIC_API_KEY unset in sandbox.
- * - OpenAI (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`): Official IDs & Responses/Chat params
- *   verified via platform.openai.com; OPENAI_API_KEY unset in sandbox.
- * - Google (`gemini-4-hydrogen`, `gemini-4-neon`): Both present in v1beta/models via live
- *   GEMINI_API_KEY. `gemini-4-hydrogen` confirmed working live via ai.interactions.create;
- *   `gemini-4-neon` returns 429 Free Tier limit=0 (requires paid tier).
+ * Part D Candidate Model Matrix (opt-in ONLY via `AI_POLICY_MODE=candidate_modernized` or explicit request mode):
+ * - Fast extraction & MATE (`case_sheet_extract`, `case_sheet_hpi`, `mate_interpret`, `mate_clinical_extract`):
+ *     GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen
+ * - Complex extraction, Discharge Summary & Handover (`case_sheet_extract_complex`, `discharge_summary`,
+ *   `handover_parse`, `handover_refine`):
+ *     GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon (quota-gated)
+ * - Advanced documentation (`advanced_documentation`):
+ *     GPT-6.3 Astra (benchmark-gated) -> Claude Sonnet 5.5 -> Gemini Neon (quota-gated)
+ * - Clinical Q&A & ABG reasoning (`clinical_qa`, `case_sheet_clinical_abg`, `handover_compile`):
+ *     Strict Claude Sonnet-only (`claude-sonnet-5-5` -> `claude-sonnet-4-6`; OpenAI & Google strictly forbidden)
+ * - Non-AI deterministic workflows (`NO_AI_WORKFLOWS`): NEVER routed to LLMs.
  *
- * Step 5 Boundary: Production default mode remains `production_baseline` until Phase 2 switchover.
+ * Production Boundary:
+ *   Default mode remains `production_baseline`. Candidate policies are NEVER active by default.
  */
 
 import type {
+  ClinicalAiContext,
   ClinicalAiProvider,
   ClinicalAiTaskId,
   ModelSpec,
   PolicyMode,
   TaskPolicy,
 } from "./types.ts";
+
+/**
+ * Workflows that MUST remain deterministic and NEVER invoke external AI models.
+ */
+export const NO_AI_WORKFLOWS = [
+  "deterministic_mate_commands",
+  "registry_handover_compilation",
+  "handover_exports",
+  "handover_logging",
+] as const;
+
+export type NoAiWorkflowId = (typeof NO_AI_WORKFLOWS)[number];
 
 export const MODEL_CATALOG: Record<string, ModelSpec> = {
   // ── OpenAI GPT-6 (Candidate Modernized) ─────────────────────────
@@ -60,6 +77,7 @@ export const MODEL_CATALOG: Record<string, ModelSpec> = {
     defaultEffort: "medium",
     supportsStructuredSchema: true,
     maxOutputTokensCap: 32768,
+    requiresBenchmarkGate: true,
   },
 
   // ── Anthropic Claude 5.5 (Candidate Modernized) ─────────────────
@@ -90,7 +108,7 @@ export const MODEL_CATALOG: Record<string, ModelSpec> = {
   },
 
   // ── Google Gemini 4 (Candidate Modernized) ──────────────────────
-  // Gemini 4 uses ai.interactions.create with store:false & thinking_level (no temperature).
+  // Gemini 4 uses ai.interactions.create with store:false & thinking_level (never "minimal").
   "gemini-4-hydrogen": {
     id: "gemini-4-hydrogen",
     displayName: "Gemini Hydrogen",
@@ -114,6 +132,7 @@ export const MODEL_CATALOG: Record<string, ModelSpec> = {
     defaultEffort: "medium",
     supportsStructuredSchema: true,
     maxOutputTokensCap: 16384,
+    requiresQuotaConfirmation: true,
   },
 
   // ── Production Baseline Models (Active Locked Defaults) ─────────
@@ -207,6 +226,21 @@ const BASELINE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     maxOutputTokens: 3500,
     modelLadder: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
   },
+  case_sheet_extract_complex: {
+    taskId: "case_sheet_extract_complex",
+    category: "extraction",
+    mode: "production_baseline",
+    description: "Complex multi-section Case Sheet extraction (GPT-4o -> Claude Sonnet 4.6; Gemini forbidden)",
+    allowedProviders: ["openai", "anthropic"],
+    forbiddenProviders: ["google"],
+    allowImageInput: false,
+    requireDeidentification: true,
+    temperature: 0.0,
+    perAttemptTimeoutMs: 35_000,
+    totalBudgetMs: 75_000,
+    maxOutputTokens: 4500,
+    modelLadder: ["gpt-4o", "claude-sonnet-4-6"],
+  },
   case_sheet_hpi: {
     taskId: "case_sheet_hpi",
     category: "synthesis",
@@ -252,6 +286,21 @@ const BASELINE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     totalBudgetMs: 90_000,
     maxOutputTokens: 4500,
     modelLadder: ["claude-sonnet-4-6", "gpt-4o", "claude-sonnet-4-5-20250929"],
+  },
+  advanced_documentation: {
+    taskId: "advanced_documentation",
+    category: "synthesis",
+    mode: "production_baseline",
+    description: "Advanced clinical documentation synthesis (Claude Sonnet -> GPT-4o; Gemini forbidden in baseline)",
+    allowedProviders: ["anthropic", "openai"],
+    forbiddenProviders: ["google"],
+    allowImageInput: false,
+    requireDeidentification: true,
+    temperature: 0.0,
+    perAttemptTimeoutMs: 45_000,
+    totalBudgetMs: 90_000,
+    maxOutputTokens: 4500,
+    modelLadder: ["claude-sonnet-4-6", "gpt-4o"],
   },
   handover_parse: {
     taskId: "handover_parse",
@@ -353,63 +402,111 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
   case_sheet_extract: {
     ...BASELINE_POLICIES.case_sheet_extract,
     mode: "candidate_modernized",
-    description: "Candidate: Case Sheet extraction (GPT-6 Luna -> Claude Haiku 5.5 -> GPT-6.2 Sol; Gemini forbidden)",
-    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gpt-6.2-sol"],
+    description: "Candidate: Standard Case Sheet extraction (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+  },
+  case_sheet_extract_complex: {
+    ...BASELINE_POLICIES.case_sheet_extract_complex,
+    mode: "candidate_modernized",
+    description: "Candidate: Complex Case Sheet extraction (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated])",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   case_sheet_hpi: {
     ...BASELINE_POLICIES.case_sheet_hpi,
     mode: "candidate_modernized",
-    description: "Candidate: Case Sheet HPI synthesis (GPT-6 Luna -> Claude Haiku 5.5)",
-    modelLadder: ["gpt-6-luna", "claude-haiku-5-5"],
+    description: "Candidate: Case Sheet HPI synthesis (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   case_sheet_clinical_abg: {
     ...BASELINE_POLICIES.case_sheet_clinical_abg,
     mode: "candidate_modernized",
-    description: "Candidate: Case Sheet ABG reasoning (Claude Sonnet 5.5 -> Sonnet 4.6; Sonnet-only)",
+    description: "Candidate: Case Sheet ABG reasoning (Claude Sonnet 5.5 -> Sonnet 4.6; strict Sonnet-only)",
+    allowedProviders: ["anthropic"],
+    forbiddenProviders: ["openai", "google"],
+    allowedModels: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
     modelLadder: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
   },
   discharge_summary: {
     ...BASELINE_POLICIES.discharge_summary,
     mode: "candidate_modernized",
-    description: "Candidate: Discharge Summary (Claude Sonnet 5.5 -> GPT-6.2 Sol -> GPT-6.3 Astra; Gemini forbidden)",
-    modelLadder: ["claude-sonnet-5-5", "gpt-6.2-sol", "gpt-6.3-astra"],
+    description: "Candidate: Discharge Summary (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+  },
+  advanced_documentation: {
+    ...BASELINE_POLICIES.advanced_documentation,
+    mode: "candidate_modernized",
+    description: "Candidate: Advanced documentation (GPT-6.3 Astra [benchmark-gated] -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated])",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
+    modelLadder: ["gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   handover_parse: {
     ...BASELINE_POLICIES.handover_parse,
     mode: "candidate_modernized",
-    description: "Candidate: Handover structured parse (Claude Haiku 5.5 -> Claude Sonnet 5.5 -> Gemini Neon Pro fallback)",
-    modelLadder: ["claude-haiku-5-5", "claude-sonnet-5-5", "gemini-4-neon"],
+    description: "Candidate: Handover structured parse (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
     longInputThresholdChars: 8000,
-    longInputModelId: "claude-sonnet-5-5",
+    longInputModelId: "gpt-6.2-sol",
   },
   handover_compile: {
     ...BASELINE_POLICIES.handover_compile,
     mode: "candidate_modernized",
-    description: "Candidate: Handover compilation (Claude Sonnet 5.5 -> Sonnet 4.6; Sonnet-only)",
+    description: "Candidate: Handover compilation (Claude Sonnet 5.5 -> Sonnet 4.6; strict Sonnet-only)",
+    allowedProviders: ["anthropic"],
+    forbiddenProviders: ["openai", "google"],
+    allowedModels: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
     modelLadder: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
   },
   handover_refine: {
     ...BASELINE_POLICIES.handover_refine,
     mode: "candidate_modernized",
-    description: "Candidate: Handover refinement (Claude Sonnet 5.5 -> Gemini Neon; Hydrogen NOT allowed for clinical synthesis unless explicitly permitted)",
-    modelLadder: ["claude-sonnet-5-5", "gemini-4-neon"],
+    description: "Candidate: Handover refinement (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   mate_interpret: {
     ...BASELINE_POLICIES.mate_interpret,
     mode: "candidate_modernized",
-    description: "Candidate: MATE command interpretation (GPT-6 Luna -> Claude Haiku 5.5 -> Claude Sonnet 5.5; no Gemini)",
-    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "claude-sonnet-5-5"],
+    description: "Candidate: MATE command interpretation (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   mate_clinical_extract: {
     ...BASELINE_POLICIES.mate_clinical_extract,
     mode: "candidate_modernized",
-    description: "Candidate: MATE clinical extraction (GPT-6 Luna -> Claude Haiku 5.5; no Gemini)",
-    modelLadder: ["gpt-6-luna", "claude-haiku-5-5"],
+    description: "Candidate: MATE clinical extraction (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
+    allowedProviders: ["openai", "anthropic", "google"],
+    forbiddenProviders: [],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   clinical_qa: {
     ...BASELINE_POLICIES.clinical_qa,
     mode: "candidate_modernized",
-    description: "Candidate: Preserved Sonnet-only Clinical Q&A (Claude Sonnet 5.5 -> Claude Sonnet 4.6; Gemini/OpenAI strictly forbidden)",
+    description: "Candidate: Preserved Sonnet-only Clinical Q&A (Claude Sonnet 5.5 -> Claude Sonnet 4.6; OpenAI/Google strictly forbidden)",
+    allowedProviders: ["anthropic"],
+    forbiddenProviders: ["openai", "google"],
+    allowedModels: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
     modelLadder: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
   },
 };
@@ -423,9 +520,18 @@ export function getModelSpec(modelId: string): ModelSpec | undefined {
   return MODEL_CATALOG[modelId];
 }
 
+export function isGeminiNeonQuotaConfirmed(ctx?: ClinicalAiContext): boolean {
+  return ctx?.geminiNeonQuotaConfirmed === true || process.env.GEMINI_NEON_QUOTA_CONFIRMED === "true";
+}
+
+export function isAstraBenchmarkApproved(ctx?: ClinicalAiContext): boolean {
+  return ctx?.benchmarkGateApproved === true || process.env.AI_ASTRA_BENCHMARK_APPROVED === "true";
+}
+
 export function validateModelForTaskPolicy(
   policy: TaskPolicy,
-  modelId: string
+  modelId: string,
+  ctx?: ClinicalAiContext
 ): { allowed: boolean; reason?: string; spec?: ModelSpec } {
   const spec = MODEL_CATALOG[modelId];
   if (!spec) {
@@ -443,6 +549,12 @@ export function validateModelForTaskPolicy(
       reason: `Provider "${spec.provider}" is not in allowedProviders for task "${policy.taskId}".`,
     };
   }
+  if (policy.allowedModels && policy.allowedModels.length > 0 && !policy.allowedModels.includes(spec.id)) {
+    return {
+      allowed: false,
+      reason: `Model "${modelId}" is not in allowedModels for task "${policy.taskId}".`,
+    };
+  }
   if (policy.sonnetOnly) {
     if (spec.provider !== "anthropic" || !/sonnet/i.test(spec.id)) {
       return {
@@ -451,23 +563,42 @@ export function validateModelForTaskPolicy(
       };
     }
   }
-  // Never allow Gemini Hydrogen/Flash-tier models on reasoning or handover Pro-only tasks
-  if (
-    spec.provider === "google" &&
-    (policy.category === "reasoning" || policy.taskId === "discharge_summary" || policy.taskId === "handover_compile")
-  ) {
+  // Never allow Gemini on reasoning or Sonnet-only compilation tasks
+  if (spec.provider === "google" && (policy.category === "reasoning" || policy.taskId === "handover_compile")) {
     return {
       allowed: false,
       reason: `Google Gemini is strictly restricted from ${policy.taskId}.`,
     };
   }
-  if (spec.provider === "google" && (policy.taskId === "handover_parse" || policy.taskId === "handover_refine")) {
+  // Pro-tier Gemini restriction on complex clinical synthesis/handover tasks (Hydrogen forbidden)
+  if (
+    spec.provider === "google" &&
+    (policy.taskId === "handover_parse" ||
+      policy.taskId === "handover_refine" ||
+      policy.taskId === "discharge_summary" ||
+      policy.taskId === "case_sheet_extract_complex" ||
+      policy.taskId === "advanced_documentation")
+  ) {
     if (spec.tier !== "pro_fallback") {
       return {
         allowed: false,
-        reason: `Task "${policy.taskId}" only permits Pro-tier Gemini fallback, not "${modelId}".`,
+        reason: `Task "${policy.taskId}" only permits Pro-tier Gemini fallback (Gemini Neon), not "${modelId}".`,
       };
     }
+  }
+  // Gemini Neon requires confirmed paid-tier quota before live fallback use
+  if (spec.requiresQuotaConfirmation && !isGeminiNeonQuotaConfirmed(ctx)) {
+    return {
+      allowed: false,
+      reason: `Model "${modelId}" requires confirmed paid-tier quota (GEMINI_NEON_QUOTA_CONFIRMED=true) before routing.`,
+    };
+  }
+  // GPT-6.3 Astra requires benchmark approval before activation
+  if (spec.requiresBenchmarkGate && !isAstraBenchmarkApproved(ctx)) {
+    return {
+      allowed: false,
+      reason: `Model "${modelId}" is gated behind benchmark approval (AI_ASTRA_BENCHMARK_APPROVED=true).`,
+    };
   }
   return { allowed: true, spec };
 }

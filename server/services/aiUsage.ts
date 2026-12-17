@@ -41,7 +41,7 @@ export interface AiUsageEvent {
   latencyMs?: number;
 }
 
-interface UsageScope { req?: any; uid?: string | null; feature?: string }
+interface UsageScope { req?: any; uid?: string | null; feature?: string; fetchLoggedCount?: number }
 const scope = new AsyncLocalStorage<UsageScope>();
 
 /** Express middleware: mount before every route so later middleware (requireAuth) fills req.user. */
@@ -52,6 +52,40 @@ export function aiUsageContextMiddleware(req: any, _res: any, next: () => void) 
 /** For work outside an Express request (the realtime voice WebSocket). */
 export function runWithAiUsageContext<T>(ctx: { uid: string | null; feature: string }, fn: () => T): T {
   return scope.run({ uid: ctx.uid, feature: ctx.feature }, fn);
+}
+
+/**
+ * AI-17: Executes an async provider attempt inside an isolated usage scope that counts
+ * how many actual HTTP requests were logged by the global fetch hook (both on success and failure).
+ * Allows server/aiEngine/engine.ts to guarantee 1 HTTP call = 1 usage record with zero duplication.
+ */
+export async function runWithAiUsageTracking<T>(
+  ctx: { uid?: string | null; feature: string },
+  fn: () => Promise<T>
+): Promise<
+  | { ok: true; value: T; fetchLoggedCount: number }
+  | { ok: false; error: unknown; fetchLoggedCount: number }
+> {
+  const parent = scope.getStore();
+  const child: UsageScope = {
+    req: parent?.req,
+    uid: ctx.uid !== undefined ? ctx.uid : parent?.uid,
+    feature: ctx.feature || parent?.feature,
+    fetchLoggedCount: 0,
+  };
+  try {
+    const value = await scope.run(child, fn);
+    return { ok: true, value, fetchLoggedCount: child.fetchLoggedCount || 0 };
+  } catch (error) {
+    return { ok: false, error, fetchLoggedCount: child.fetchLoggedCount || 0 };
+  }
+}
+
+function markFetchHookLogged(): void {
+  const st = scope.getStore();
+  if (st && typeof st.fetchLoggedCount === "number") {
+    st.fetchLoggedCount += 1;
+  }
 }
 
 function currentScope(): { uid: string | null; feature: string } {
@@ -256,6 +290,7 @@ export function installAiUsageFetchHook(): void {
     try {
       res = await original(input, init);
     } catch (err) {
+      markFetchHookLogged();
       logAiUsage({ provider: match.provider, model: match.pathModel || requestJson(init)?.model || "unknown", ok: false, latencyMs: Date.now() - started });
       throw err;
     }
@@ -264,6 +299,7 @@ export function installAiUsageFetchHook(): void {
       const latencyMs = Date.now() - started;
       const m = match;
       if (m.provider === "sarvam") {
+        markFetchHookLogged();
         const reqJson = requestJson(init);
         logAiUsage({
           provider: "sarvam",
@@ -276,9 +312,12 @@ export function installAiUsageFetchHook(): void {
       }
       const type = res.headers.get("content-type") || "";
       if (!res.ok || !type.includes("json")) {
+        markFetchHookLogged();
         logAiUsage({ provider: m.provider, model: m.pathModel || requestJson(init)?.model || "unknown", ok: res.ok, httpStatus: res.status, latencyMs });
         return res;
       }
+      // Mark synchronously before async body parsing so enclosing engine scope knows the fetch hook owns this call's usage record.
+      markFetchHookLogged();
       const copy = res.clone();
       const reqJson = requestJson(init);
       copy.json()
