@@ -186,7 +186,9 @@ function classify(url: string): { provider: AiProvider; kind: string; pathModel?
   }
   if (host === "generativelanguage.googleapis.com" || host.endsWith("-aiplatform.googleapis.com")) {
     const m = path.match(/models\/([^:/]+):(generateContent|streamGenerateContent|embedContent)/);
-    return m ? { provider: "google", kind: "gemini", pathModel: m[1] } : null;
+    if (m) return { provider: "google", kind: "gemini", pathModel: m[1] };
+    if (/\/v1[^/]*\/interactions\b/.test(path)) return { provider: "google", kind: "gemini_interactions" };
+    return null;
   }
   if (host === "api.sarvam.ai") {
     if (path.startsWith("/speech-to-text/job")) return null;            // batch plumbing — logged once in sarvamBatch.ts
@@ -225,6 +227,14 @@ function parseUsage(kind: string, provider: AiProvider, body: any, reqJson: any,
     return { model, inputTokens: num(u.prompt_tokens) || num(u.input_tokens), outputTokens: num(u.completion_tokens) || num(u.output_tokens) };
   }
   if (provider === "google") {
+    if (kind === "gemini_interactions") {
+      const u = body?.usage || {};
+      return {
+        model: String(body?.model || reqJson?.model || pathModel || "unknown"),
+        inputTokens: num(u.total_input_tokens),
+        outputTokens: num(u.total_output_tokens) + num(u.total_thought_tokens),
+      };
+    }
     const u = body?.usageMetadata || {};
     return { model: String(pathModel || body?.modelVersion || model), inputTokens: num(u.promptTokenCount), outputTokens: num(u.candidatesTokenCount) + num(u.thoughtsTokenCount) };
   }

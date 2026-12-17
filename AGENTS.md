@@ -45,6 +45,18 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-16] — ErMate: Clinical AI Engine Modernization (Phase 1 Foundation, Audit & Benchmark)
+- **Step 1 AI Route & Model Audit (see `CLINICAL_AI_MIGRATION_LOG.md` for full table)**:
+  - Audited active routes across `server.ts`, `server/routes/extraction.routes.ts`, `server/routes/mate.routes.ts`, `server/routes/hpi.routes.ts`, `server/routes/icu.routes.ts`, `server/routes/opd.routes.ts`, and `server/aiDiagnosis.ts`.
+  - Documented Express mount ordering (`extractionRouter` mounted at `server.ts:209` ahead of inline routes): `POST /api/handover/parse-structured` in `extraction.routes.ts:55` shadows duplicate `server.ts:3183`, while `server/handover.routes.ts` is unmounted dead code; duplicate discharge routes coexist (`/api/ai-discharge`, `/api/discharge-summary`, `/api/discharge-summary/generate`).
+  - Verified SDK & 2026 model capabilities: OpenAI (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`), Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5` — require omitting `temperature`/`top_p` and using `output_config`), and Google (`gemini-4-hydrogen` confirmed live via `ai.interactions.create` returning `output_text` + `usage.total_input_tokens`; `gemini-4-neon` present in `v1beta/models` but 429 Free Tier `limit: 0`). `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` are unset in the current sandbox; production defaults remain unchanged (`production_baseline`).
+- **Step 2 & 3 Shared Server-Side AI Foundation (`server/aiEngine/*`, `server/services/aiPrices.ts`, `server/services/aiUsage.ts`)**:
+  - Built `server/aiEngine/{types,policies,circuitBreaker,schemas,validators,adapters,engine,index}.ts` supporting `production_baseline` and opt-in `candidate_modernized` policies across Case Sheet, Discharge Summary, Handover, MATE, and preserved Sonnet-only Clinical Q&A.
+  - Enforced single-pass `deidentifyText()` + immutable SHA-256 prompt digest parity across fallbacks, strict task-level provider allowlists/Sonnet-only guards/unapproved-image rejection, per-model circuit breakers, zero fan-out on primary success, structural + clinical validation (`validateNarrativeFacts`, `sanitizeInterpretation`, `isTentativeOrPlannedIntervention`, negative-finding & normal-scope checks, SBAR-label ban, pediatric routing checks), provider-level token/INR accounting (`aiPrices.ts`, `/interactions` hook in `aiUsage.ts`), and single-charge `claimSingleCharge()` billing receipts.
+- **Verification**:
+  - `verify_clinical_ai_benchmark.ts`: **39 passed, 0 failed** (fault-injection, clinical safety, billing, and `/interactions` hook checks).
+  - Executed **22/22** core AI/Case Sheet/Discharge/MATE/Credit/Usage suites + **13/13** `verify_handover_*.ts` suites + `node guardAgainstGemini.js` + `npx tsc --noEmit`. Production defaults remain untouched (`production_baseline`).
+
 ### [2026-12-16] — ErMate: Handover Stale-Export Warning Retention & WhatsApp Default Restoration (`6aafc04` cherry-picked onto `df590e9`)
 - **Cherry-picked `varaher/ErMate` branch `handover-stale-export-whatsapp-2d8a1af` (`6aafc043105f3a027b1b70a8cd7b2e1abe44d49f`) cleanly onto `df590e93a4e7f5073c353d43aa06fd3e0a9c13fd` (cherry-pick SHA `37f416ec44bcddc494931d47e7e817e75dbbeaa9`, 13 files, zero conflicts)**:
 - **Stale-Patient Export Retention & Confirmation Gate (`src/utils/handoverSnapshot.ts`, `src/components/HandoverView.tsx`, `src/utils/handoverCanonical.ts`, `src/utils/handoverModel.ts`, `src/utils/handoverPrintHtml.ts`, `src/utils/handoverLog.ts`, `src/utils/printWithTip.ts`, `server.ts`)**:

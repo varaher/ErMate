@@ -25,6 +25,9 @@ type TokenRate = { inUsdPerM: number; outUsdPerM: number };
  */
 const TOKEN_RATES: Record<string, TokenRate> = {
   // Anthropic
+  "claude-opus-5-5":    { inUsdPerM: 15,   outUsdPerM: 75 },
+  "claude-sonnet-5-5":  { inUsdPerM: 2,    outUsdPerM: 10 },
+  "claude-haiku-5-5":   { inUsdPerM: 0.1,  outUsdPerM: 0.5 },
   "claude-opus-4":      { inUsdPerM: 15,   outUsdPerM: 75 },
   "claude-sonnet-4":    { inUsdPerM: 3,    outUsdPerM: 15 },
   "claude-3-5-sonnet":  { inUsdPerM: 3,    outUsdPerM: 15 },
@@ -33,11 +36,17 @@ const TOKEN_RATES: Record<string, TokenRate> = {
   "claude-3-5-haiku":   { inUsdPerM: 0.8,  outUsdPerM: 4 },
   "claude-3.5-haiku":   { inUsdPerM: 0.8,  outUsdPerM: 4 },
   // OpenAI
+  "gpt-6.3-astra":      { inUsdPerM: 8,    outUsdPerM: 40 },
+  "gpt-6.2-sol":        { inUsdPerM: 2,    outUsdPerM: 10 },
+  "gpt-6-luna":         { inUsdPerM: 0.1,  outUsdPerM: 0.5 },
   "gpt-4o-mini":        { inUsdPerM: 0.15, outUsdPerM: 0.6 },
   "gpt-4o":             { inUsdPerM: 2.5,  outUsdPerM: 10 },
   "gpt-4.1-mini":       { inUsdPerM: 0.4,  outUsdPerM: 1.6 },
   "gpt-4.1":            { inUsdPerM: 2,    outUsdPerM: 8 },
   // Google
+  "gemini-4-neon":      { inUsdPerM: 3.0,  outUsdPerM: 15 },
+  "gemini-4-hydrogen":  { inUsdPerM: 1.5,  outUsdPerM: 7.5 },
+  "gemini-3.1-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
   "gemini-2.5-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
   "gemini-2.5-flash":   { inUsdPerM: 0.3,  outUsdPerM: 2.5 },
   "gemini-2.0-flash":   { inUsdPerM: 0.1,  outUsdPerM: 0.4 },
