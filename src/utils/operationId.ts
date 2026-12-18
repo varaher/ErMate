@@ -93,3 +93,30 @@ export function createIdempotentHeaders(
     },
   };
 }
+
+export const ALREADY_COMPLETED_MESSAGE =
+  "This request already completed earlier with no additional credits charged. Refresh to view the latest result, or submit again to start a new request.";
+
+/**
+ * Shared client recovery helper for `409 ALREADY_COMPLETED` responses returned
+ * when a prior completed operation is replayed after server restart / cache eviction.
+ * Clears the stale client operation ID so the next intentional submission rotates cleanly.
+ */
+export function handleAlreadyCompletedOperation(
+  scopeKey: string,
+  status: number,
+  body: any
+): { isAlreadyCompleted: boolean; message?: string } {
+  if (status === 409 && (body?.code === "ALREADY_COMPLETED" || body?.alreadyCompleted === true)) {
+    clearClientOperationId(scopeKey);
+    return {
+      isAlreadyCompleted: true,
+      message:
+        typeof body?.error === "string" && body.error.trim()
+          ? `${body.error.trim()} Refresh to view the latest result, or submit again to start a new request.`
+          : ALREADY_COMPLETED_MESSAGE,
+    };
+  }
+  return { isAlreadyCompleted: false };
+}
+

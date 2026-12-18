@@ -30,7 +30,13 @@ import {
   mapDischargeOutputToContract,
   mapHandoverOutputToContract,
 } from '../aiEngine/mappers.ts';
-import { executeMeteredClinicalTask } from '../aiEngine/routeBilling.ts';
+import { computeBillingPayloadHash } from '../aiEngine/billing.ts';
+import {
+  executeMeteredClinicalTask,
+  extractStableRequestId,
+  resolveServerWorkspaceId,
+  withExecutionIdempotency,
+} from '../aiEngine/routeBilling.ts';
 import type { HandoverSourcePatient } from '../aiEngine/types.ts';
 import {
   buildDischargeSystemPrompt,
@@ -63,6 +69,8 @@ export interface HandoverImageValidationResult {
   error?: string;
   imagePreserved: boolean;
   mimeType?: string;
+  /** Server-computed SHA-256 hex digest of the approved image bytes (never trusts client string). */
+  imageSha256?: string;
 }
 
 /**
@@ -201,6 +209,7 @@ export function validateHandoverImageTransmissionRequest(
     mode: hasText ? 'combined_approved_image' : 'image_only_approved',
     imagePreserved: true,
     mimeType: rawMime,
+    imageSha256: expectedSha,
   };
 }
 
@@ -479,63 +488,154 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
         });
       }
 
+      const activeDb = deps.db || db;
+      const uid = String(req.user?.uid || '').trim();
+      const requestId = extractStableRequestId(req);
+      const workspaceId = await resolveServerWorkspaceId(activeDb, req);
+      const reviewObj =
+        imageDeidentificationReview && typeof imageDeidentificationReview === 'object'
+          ? (imageDeidentificationReview as HandoverImageDeidentificationReview)
+          : null;
+      const imagePayloadHash = computeBillingPayloadHash({
+        route: 'handover_parse_image',
+        mode: imgCheck.mode,
+        imageSha256: imgCheck.imageSha256,
+        mimeType: imgCheck.mimeType || mimeType || 'image/jpeg',
+        rawText: hasText ? rawText : '',
+        redactionMethod: reviewObj?.redactionMethod || null,
+      });
+
       try {
-        const parsedData = await runImageVision({
-          image,
-          mimeType: imgCheck.mimeType || mimeType || 'image/jpeg',
-          textPrompt,
-          systemInstruction,
-          schema,
+        const idempOutcome = await withExecutionIdempotency<{
+          httpStatus: number;
+          body: Record<string, any>;
+        }>({
+          db: activeDb,
+          uid,
+          workspaceId,
+          taskId: 'handover_parse',
+          requestId,
+          action: 'handover_parse',
+          payloadHash: imagePayloadHash,
+          execute: async () => {
+            try {
+              const parsedData = await runImageVision({
+                image,
+                mimeType: imgCheck.mimeType || mimeType || 'image/jpeg',
+                textPrompt,
+                systemInstruction,
+                schema,
+              });
+
+              if (parsedData && typeof parsedData === 'object') {
+                return {
+                  shouldComplete: true,
+                  finalizeCost: 0,
+                  value: {
+                    httpStatus: 200,
+                    body: {
+                      success: true,
+                      imageProcessed: true,
+                      processingMode: hasText ? 'combined_image_and_text' : 'image_only',
+                      data: parsedData,
+                      extracted: parsedData,
+                    },
+                  },
+                };
+              }
+
+              // AI-21: Empty/malformed vision output on an approved image must NEVER silently fall back to text
+              return {
+                shouldComplete: false,
+                value: {
+                  httpStatus: 502,
+                  body: {
+                    success: false,
+                    code: 'IMAGE_PROCESSING_FAILED',
+                    error:
+                      'Approved clinical image could not be extracted. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+                    imageProcessed: false,
+                    imagePreserved: true,
+                    canRetryImage: true,
+                    canContinueTextOnly: hasText,
+                    requiresClinicianReview: true,
+                    billing: { chargeable: false, reason: 'image_processing_failed' },
+                  },
+                },
+              };
+            } catch (imgErr: any) {
+              const safeErrMsg = sanitizeDiagnosticMessage(imgErr?.message || String(imgErr));
+              const isTimeout =
+                imgErr?.code === 'TIMEOUT' ||
+                imgErr?.name === 'AbortError' ||
+                /\b(?:timeout|timed\s*out|deadline\s+exceeded)\b/i.test(safeErrMsg);
+              console.warn(
+                `[Parse-Structured] Approved image vision failed (explicit failure, no silent text fallback):`,
+                safeErrMsg
+              );
+              return {
+                shouldComplete: false,
+                value: {
+                  httpStatus: isTimeout ? 504 : 502,
+                  body: {
+                    success: false,
+                    code: isTimeout ? 'IMAGE_PROCESSING_TIMEOUT' : 'IMAGE_PROCESSING_FAILED',
+                    error: isTimeout
+                      ? 'Approved clinical image processing timed out. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.'
+                      : 'Approved clinical image processing failed. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+                    imageProcessed: false,
+                    imagePreserved: true,
+                    canRetryImage: true,
+                    canContinueTextOnly: hasText,
+                    requiresClinicianReview: true,
+                    billing: {
+                      chargeable: false,
+                      reason: isTimeout ? 'image_processing_timeout' : 'image_processing_failed',
+                    },
+                  },
+                },
+              };
+            }
+          },
         });
 
-        if (parsedData && typeof parsedData === 'object') {
-          return res.json({
-            success: true,
-            imageProcessed: true,
-            processingMode: hasText ? 'combined_image_and_text' : 'image_only',
-            data: parsedData,
-            extracted: parsedData,
+        if (idempOutcome.status === 'conflict') {
+          return res.status(409).json({
+            success: false,
+            code: idempOutcome.code || 'IDEMPOTENCY_CONFLICT',
+            error: idempOutcome.message || 'This image request identifier conflicts with different clinical input.',
+            imageProcessed: false,
+            imagePreserved: true,
+            billing: { chargeable: false, reason: 'idempotency_conflict' },
+          });
+        }
+        if (idempOutcome.status === 'already_completed') {
+          return res.status(409).json({
+            success: false,
+            code: 'ALREADY_COMPLETED',
+            alreadyCompleted: true,
+            duplicate: true,
+            error: idempOutcome.message || 'This operation has already completed; no additional credits were charged.',
+            imageProcessed: false,
+            imagePreserved: true,
+            billing: { chargeable: false, reason: 'already_completed', committed: true, duplicate: true },
           });
         }
 
-        // AI-21: Empty/malformed vision output on an approved image must NEVER silently fall back to text
-        return res.status(502).json({
+        const out = idempOutcome.value!;
+        return res.status(out.httpStatus).json(out.body);
+      } catch (outerErr: any) {
+        console.warn('[Parse-Structured] Image idempotency wrapper error:', sanitizeDiagnosticMessage(outerErr?.message || String(outerErr)));
+        return res.status(503).json({
           success: false,
           code: 'IMAGE_PROCESSING_FAILED',
-          error:
-            'Approved clinical image could not be extracted. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+          error: 'Could not safely coordinate image processing. Your input has been preserved; please retry.',
           imageProcessed: false,
           imagePreserved: true,
           canRetryImage: true,
           canContinueTextOnly: hasText,
           requiresClinicianReview: true,
           billing: { chargeable: false, reason: 'image_processing_failed' },
-        });
-      } catch (imgErr: any) {
-        const safeErrMsg = sanitizeDiagnosticMessage(imgErr?.message || String(imgErr));
-        const isTimeout =
-          imgErr?.code === 'TIMEOUT' ||
-          imgErr?.name === 'AbortError' ||
-          /\b(?:timeout|timed\s*out|deadline\s+exceeded)\b/i.test(safeErrMsg);
-        console.warn(
-          `[Parse-Structured] Approved image vision failed (explicit failure, no silent text fallback):`,
-          safeErrMsg
-        );
-        return res.status(isTimeout ? 504 : 502).json({
-          success: false,
-          code: isTimeout ? 'IMAGE_PROCESSING_TIMEOUT' : 'IMAGE_PROCESSING_FAILED',
-          error: isTimeout
-            ? 'Approved clinical image processing timed out. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.'
-            : 'Approved clinical image processing failed. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
-          imageProcessed: false,
-          imagePreserved: true,
-          canRetryImage: true,
-          canContinueTextOnly: hasText,
-          requiresClinicianReview: true,
-          billing: {
-            chargeable: false,
-            reason: isTimeout ? 'image_processing_timeout' : 'image_processing_failed',
-          },
         });
       }
     }
@@ -621,6 +721,7 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
       return res.status(status).json({
         success: false,
         code: aiRes.safeError?.code || 'HANDOVER_PARSE_FAILED',
+        ...(aiRes.safeError?.code === 'ALREADY_COMPLETED' ? { alreadyCompleted: true, duplicate: true } : {}),
         error:
           aiRes.safeError?.message ||
           'Handover extraction could not be clinically validated. Review or clarify patient entries manually.',
@@ -777,6 +878,7 @@ export function createDischargeSummaryHandler(deps: ExtractionRouteDeps = {}) {
       return res.status(status).json({
         success: false,
         code: aiRes.safeError?.code || 'DISCHARGE_SUMMARY_FAILED',
+        ...(aiRes.safeError?.code === 'ALREADY_COMPLETED' ? { alreadyCompleted: true, duplicate: true } : {}),
         error:
           aiRes.safeError?.message ||
           'Discharge summary failed clinical validation or AI availability. Complete clinician documentation manually.',
@@ -881,6 +983,7 @@ export function createDischargeSummaryGenerateHandler(deps: ExtractionRouteDeps 
       return res.status(status).json({
         success: false,
         code: aiRes.safeError?.code || 'DISCHARGE_SUMMARY_FAILED',
+        ...(aiRes.safeError?.code === 'ALREADY_COMPLETED' ? { alreadyCompleted: true, duplicate: true } : {}),
         error:
           aiRes.safeError?.message ||
           'Discharge summary failed clinical validation or AI availability. Complete clinician documentation manually.',

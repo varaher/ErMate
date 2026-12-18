@@ -56,9 +56,14 @@ import {
 } from "../aiEngine/mappers.ts";
 import { deidentifyCaseDataForPrompt, sanitizeDiagnosticMessage } from "../aiEngine/privacy.ts";
 import {
+  buildBillingIdempotencyKey,
+  computeBillingPayloadHash,
+} from "../aiEngine/billing.ts";
+import {
   executeMeteredClinicalTask,
   extractStableRequestId,
   resolveServerWorkspaceId,
+  withExecutionIdempotency,
 } from "../aiEngine/routeBilling.ts";
 import type {
   ClinicalAiContext,
@@ -79,6 +84,12 @@ function billingSummary(res: ClinicalAiResponse<any>) {
     committed: res.billing.committed,
     idempotencyKey: res.billing.idempotencyKey,
   };
+}
+
+function alreadyCompletedFields(aiRes: ClinicalAiResponse<any>) {
+  return aiRes.safeError?.code === "ALREADY_COMPLETED"
+    ? { alreadyCompleted: true, duplicate: true }
+    : {};
 }
 
 function failureHttpStatus(aiRes: ClinicalAiResponse<any>, workspaceConflict: boolean): number {
@@ -391,6 +402,7 @@ export function createScribeExtractHandler(deps: Phase2HandlerDeps = {}) {
       return res.status(status).json({
         success: false,
         code: aiRes.safeError?.code || "CLINICAL_EXTRACTION_FAILED",
+        ...alreadyCompletedFields(aiRes),
         error:
           aiRes.safeError?.message ||
           "Clinical extraction could not be verified. Please review and enter details manually.",
@@ -475,6 +487,7 @@ export function createVoiceDictationHandler(deps: Phase2HandlerDeps = {}) {
       return res.status(status).json({
         success: false,
         code: aiRes.safeError?.code || "VOICE_DICTATION_FAILED",
+        ...alreadyCompletedFields(aiRes),
         error:
           aiRes.safeError?.message ||
           "Voice dictation parsing failed clinical validation or AI availability. Please enter details manually.",
@@ -567,246 +580,328 @@ export function createScribeChatHandler(deps: Phase2HandlerDeps = {}) {
 
     const extractCfg = resolveSectionExecutionConfig("case_sheet", "case_sheet_extract");
     const qaCfg = resolveSectionExecutionConfig("case_sheet", "clinical_qa");
-
-    let latestExtractRes: ClinicalAiResponse<any> | null = null;
-    let latestReasoningRes: ClinicalAiResponse<any> | null = null;
+    const turnTaskId = safeBody.fromMate === true ? "mate_clinical_extract" : "case_sheet_extract";
+    const msgs = Array.isArray(safeBody.messages) ? safeBody.messages : [];
+    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    const payloadHash = computeBillingPayloadHash({
+      route: "scribe_chat",
+      userInput,
+      caseId: String(safeBody.caseId || "C-default"),
+      caseWorkspaceId,
+      patientAgeYears: safeBody.patientAgeYears ?? null,
+      includeReasoning: safeBody.includeReasoning === true,
+      fromMate: safeBody.fromMate === true,
+      messageCount: msgs.length,
+      lastMessagePreview: lastMsg ? String(lastMsg.content || lastMsg.text || "").slice(0, 200) : "",
+    });
 
     try {
-      const turnRes = await processScribeChatTurn(
-        userInput,
-        safeBody.patientAgeYears ?? null,
-        safeBody.caseContext || {},
-        String(safeBody.caseId || "C-default"),
-        Array.isArray(safeBody.messages) ? safeBody.messages : [],
-        {
-          callExtractionModel: async ({ deidentifiedInput, patientAgeYears, pendingClarification }) => {
-            const taskId = safeBody.fromMate === true ? "mate_clinical_extract" : "case_sheet_extract";
-            const aiRes = await executeClinicalAiTask<Record<string, any>>(
-              {
-                taskId,
-                mode: extractCfg.mode,
-                overrideModelLadder: extractCfg.overrideModelLadder,
-                sourceText: deidentifiedInput,
-                buildPrompt: (scrubbed) => ({
-                  systemPrompt: buildCaseSheetSystemPrompt(pendingClarification),
-                  userPrompt: `De-identified Clinical Turn:\n"""\n${scrubbed}\n"""`,
-                }),
-                context: {
-                  uid: uid || null,
-                  workspaceId,
-                  caseWorkspaceId,
-                  requestId: `${requestId}:extract`,
+      const idempOutcome = await withExecutionIdempotency<{
+        httpStatus: number;
+        body: Record<string, any>;
+      }>({
+        db,
+        uid,
+        workspaceId,
+        taskId: turnTaskId,
+        requestId,
+        action: "scribe_chat",
+        payloadHash,
+        execute: async () => {
+          let latestExtractRes: ClinicalAiResponse<any> | null = null;
+          let latestReasoningRes: ClinicalAiResponse<any> | null = null;
+
+          const turnRes = await processScribeChatTurn(
+            userInput,
+            safeBody.patientAgeYears ?? null,
+            safeBody.caseContext || {},
+            String(safeBody.caseId || "C-default"),
+            msgs,
+            {
+              callExtractionModel: async ({ deidentifiedInput, patientAgeYears, pendingClarification }) => {
+                const taskId = turnTaskId;
+                const aiRes = await executeClinicalAiTask<Record<string, any>>(
+                  {
+                    taskId,
+                    mode: extractCfg.mode,
+                    overrideModelLadder: extractCfg.overrideModelLadder,
+                    sourceText: deidentifiedInput,
+                    buildPrompt: (scrubbed) => ({
+                      systemPrompt: buildCaseSheetSystemPrompt(pendingClarification),
+                      userPrompt: `De-identified Clinical Turn:\n"""\n${scrubbed}\n"""`,
+                    }),
+                    context: {
+                      uid: uid || null,
+                      workspaceId,
+                      caseWorkspaceId,
+                      requestId: `${requestId}:extract`,
+                      patientAgeYears: typeof patientAgeYears === "number" ? patientAgeYears : null,
+                      establishedDemographics: safeBody.establishedDemographics,
+                      isPediatric: typeof safeBody.isPediatric === "boolean" ? safeBody.isPediatric : undefined,
+                    },
+                  },
+                  deps.engineOptions
+                );
+                latestExtractRes = aiRes;
+                if (!aiRes.ok || !aiRes.data) {
+                  throw new Error(aiRes.safeError?.message || "Clinical extraction validation failed.");
+                }
+                const contract = mapCaseSheetOutputToExtractionContract(aiRes.data, {
                   patientAgeYears: typeof patientAgeYears === "number" ? patientAgeYears : null,
                   establishedDemographics: safeBody.establishedDemographics,
-                  isPediatric: typeof safeBody.isPediatric === "boolean" ? safeBody.isPediatric : undefined,
-                },
+                });
+                return {
+                  ...aiRes.data,
+                  chiefComplaint: contract.chiefComplaint,
+                  presentingComplaint: contract.presentingComplaint,
+                  hpi: contract.hpi,
+                  symptoms: contract.symptoms,
+                  events: contract.events,
+                  vitals: contract.vitals,
+                  vitalsHistory: contract.vitalsHistory,
+                  allergies: contract.allergies,
+                  pastMedicalHistory:
+                    typeof contract.pastHistory === "string"
+                      ? contract.pastHistory
+                      : Array.isArray(contract.pastHistory)
+                      ? contract.pastHistory.join(", ")
+                      : null,
+                  pmh:
+                    typeof contract.pastHistory === "string"
+                      ? contract.pastHistory
+                      : Array.isArray(contract.pastHistory)
+                      ? contract.pastHistory.join(", ")
+                      : null,
+                  drugs: contract.drugs,
+                  treatment: contract.drugs.map(formatClinicalItemSafe).filter(Boolean),
+                  labs: contract.labs,
+                  imaging: contract.imaging,
+                  procedures: contract.procedures,
+                  plan: contract.plan,
+                  differentials: contract.differentials,
+                  diagnosis: contract.diagnosis,
+                  age: contract.demographics.age,
+                  sex: contract.demographics.sex,
+                  airway: contract.primarySurvey?.airway ?? null,
+                  breathing: contract.primarySurvey?.breathing ?? null,
+                  circulation: contract.primarySurvey?.circulation ?? null,
+                  disability: contract.primarySurvey?.disability ?? null,
+                  exposure: contract.primarySurvey?.exposure ?? null,
+                  generalExamination: contract.secondarySurvey?.general ?? contract.secondarySurvey?.generalExamination ?? null,
+                  cvsExamination: contract.secondarySurvey?.cvs ?? contract.secondarySurvey?.cvsExamination ?? null,
+                  respiratoryExamination: contract.secondarySurvey?.respiratory ?? contract.secondarySurvey?.respiratoryExamination ?? null,
+                  abdomenExamination: contract.secondarySurvey?.abdomen ?? contract.secondarySurvey?.abdomenExamination ?? null,
+                  cnsExamination: contract.secondarySurvey?.cns ?? contract.secondarySurvey?.cnsExamination ?? null,
+                  extremitiesExamination: contract.secondarySurvey?.extremities ?? contract.secondarySurvey?.extremitiesExamination ?? null,
+                  psychologicalAssessment: !contract.pediatricSafety.isPediatric
+                    ? (contract.secondarySurvey?.psychologicalAssessment ?? null)
+                    : null,
+                } as any;
               },
-              deps.engineOptions
-            );
-            latestExtractRes = aiRes;
-            if (!aiRes.ok || !aiRes.data) {
-              throw new Error(aiRes.safeError?.message || "Clinical extraction validation failed.");
-            }
-            const contract = mapCaseSheetOutputToExtractionContract(aiRes.data, {
-              patientAgeYears: typeof patientAgeYears === "number" ? patientAgeYears : null,
-              establishedDemographics: safeBody.establishedDemographics,
-            });
+              callClinicalReasoningModel: async ({ deidentifiedInput, caseContext, chatHistory }) => {
+                const safeCase = deidentifyCaseDataForPrompt(caseContext || {});
+                const historyBlock = Array.isArray(chatHistory) && chatHistory.length > 0
+                  ? chatHistory
+                      .slice(-6)
+                      .map((m: any) => `[${m?.role === "user" || m?.sender === "user" ? "Doctor" : "ErMate"}]: ${deidentifyText(String(m?.content || m?.text || "")).deidentified}`)
+                      .join("\n")
+                  : "(First turn)";
+
+                // Strictly Sonnet-only clinical Q&A policy (no OpenAI / no Gemini)
+                const qaRes = await executeClinicalAiTask<{ text: string }>(
+                  {
+                    taskId: "clinical_qa",
+                    mode: qaCfg.mode,
+                    sourceText: deidentifiedInput,
+                    buildPrompt: (scrubbed) => ({
+                      systemPrompt:
+                        "You are an Emergency Medicine Clinical Decision Support assistant (Claude Sonnet ONLY). Respond with calibrated, conditional JSON {summary, differentials, watchFor, references}. Never invent patient facts.",
+                      userPrompt: `CASE CONTEXT:\n${JSON.stringify(safeCase)}\n\nHISTORY:\n${historyBlock}\n\nDOCTOR QUESTION:\n"${scrubbed}"`,
+                    }),
+                    context: {
+                      uid: uid || null,
+                      workspaceId,
+                      caseWorkspaceId,
+                      requestId: `${requestId}:qa`,
+                    },
+                  },
+                  deps.engineOptions
+                );
+                latestReasoningRes = qaRes;
+                if (!qaRes.ok || !qaRes.data?.text) {
+                  throw new Error(qaRes.safeError?.message || "Sonnet clinical reference unavailable.");
+                }
+                const rawText = qaRes.data.text;
+                try {
+                  const clean = rawText.replace(/```json\n?|\n?```/g, "").trim();
+                  const parsed = JSON.parse(clean);
+                  return {
+                    summary: parsed.summary || rawText,
+                    differentials: Array.isArray(parsed.differentials) ? parsed.differentials : [],
+                    watchFor: Array.isArray(parsed.watchFor) ? parsed.watchFor : [],
+                    references: Array.isArray(parsed.references) ? parsed.references : [],
+                  };
+                } catch {
+                  return {
+                    summary: rawText,
+                    differentials: [],
+                    watchFor: [],
+                    references: [],
+                  };
+                }
+              },
+            },
+            { includeReasoning: safeBody.includeReasoning === true }
+          );
+
+          const primaryAiRes = latestExtractRes || latestReasoningRes;
+          const creditExempt = locals.creditCheckStatus === "free";
+          const aiSucceededChargeably =
+            primaryAiRes !== null &&
+            primaryAiRes.ok === true &&
+            primaryAiRes.verificationStatus === "verified_ai_success" &&
+            primaryAiRes.billing.chargeable === true;
+
+          // If extraction was attempted and failed (with no deterministic patch), reject honestly and charge 0
+          const extractFailedHard =
+            latestExtractRes !== null &&
+            !latestExtractRes.ok &&
+            turnRes.extractionMessage?.type === "error";
+
+          if (extractFailedHard && !turnRes.reasoningMessage?.clinicalReasoning) {
             return {
-              ...aiRes.data,
-              chiefComplaint: contract.chiefComplaint,
-              presentingComplaint: contract.presentingComplaint,
-              hpi: contract.hpi,
-              symptoms: contract.symptoms,
-              events: contract.events,
-              vitals: contract.vitals,
-              vitalsHistory: contract.vitalsHistory,
-              allergies: contract.allergies,
-              pastMedicalHistory:
-                typeof contract.pastHistory === "string"
-                  ? contract.pastHistory
-                  : Array.isArray(contract.pastHistory)
-                  ? contract.pastHistory.join(", ")
-                  : null,
-              pmh:
-                typeof contract.pastHistory === "string"
-                  ? contract.pastHistory
-                  : Array.isArray(contract.pastHistory)
-                  ? contract.pastHistory.join(", ")
-                  : null,
-              drugs: contract.drugs,
-              treatment: contract.drugs.map(formatClinicalItemSafe).filter(Boolean),
-              labs: contract.labs,
-              imaging: contract.imaging,
-              procedures: contract.procedures,
-              plan: contract.plan,
-              differentials: contract.differentials,
-              diagnosis: contract.diagnosis,
-              age: contract.demographics.age,
-              sex: contract.demographics.sex,
-              airway: contract.primarySurvey?.airway ?? null,
-              breathing: contract.primarySurvey?.breathing ?? null,
-              circulation: contract.primarySurvey?.circulation ?? null,
-              disability: contract.primarySurvey?.disability ?? null,
-              exposure: contract.primarySurvey?.exposure ?? null,
-              generalExamination: contract.secondarySurvey?.general ?? contract.secondarySurvey?.generalExamination ?? null,
-              cvsExamination: contract.secondarySurvey?.cvs ?? contract.secondarySurvey?.cvsExamination ?? null,
-              respiratoryExamination: contract.secondarySurvey?.respiratory ?? contract.secondarySurvey?.respiratoryExamination ?? null,
-              abdomenExamination: contract.secondarySurvey?.abdomen ?? contract.secondarySurvey?.abdomenExamination ?? null,
-              cnsExamination: contract.secondarySurvey?.cns ?? contract.secondarySurvey?.cnsExamination ?? null,
-              extremitiesExamination: contract.secondarySurvey?.extremities ?? contract.secondarySurvey?.extremitiesExamination ?? null,
-              psychologicalAssessment: !contract.pediatricSafety.isPediatric
-                ? (contract.secondarySurvey?.psychologicalAssessment ?? null)
-                : null,
-            } as any;
-          },
-          callClinicalReasoningModel: async ({ deidentifiedInput, caseContext, chatHistory }) => {
-            const safeCase = deidentifyCaseDataForPrompt(caseContext || {});
-            const historyBlock = Array.isArray(chatHistory) && chatHistory.length > 0
-              ? chatHistory
-                  .slice(-6)
-                  .map((m: any) => `[${m?.role === "user" || m?.sender === "user" ? "Doctor" : "ErMate"}]: ${deidentifyText(String(m?.content || m?.text || "")).deidentified}`)
-                  .join("\n")
-              : "(First turn)";
-
-            // Strictly Sonnet-only clinical Q&A policy (no OpenAI / no Gemini)
-            const qaRes = await executeClinicalAiTask<{ text: string }>(
-              {
-                taskId: "clinical_qa",
-                mode: qaCfg.mode,
-                sourceText: deidentifiedInput,
-                buildPrompt: (scrubbed) => ({
-                  systemPrompt:
-                    "You are an Emergency Medicine Clinical Decision Support assistant (Claude Sonnet ONLY). Respond with calibrated, conditional JSON {summary, differentials, watchFor, references}. Never invent patient facts.",
-                  userPrompt: `CASE CONTEXT:\n${JSON.stringify(safeCase)}\n\nHISTORY:\n${historyBlock}\n\nDOCTOR QUESTION:\n"${scrubbed}"`,
-                }),
-                context: {
-                  uid: uid || null,
-                  workspaceId,
-                  caseWorkspaceId,
-                  requestId: `${requestId}:qa`,
+              shouldComplete: false,
+              value: {
+                httpStatus: failureHttpStatus(latestExtractRes!, false),
+                body: {
+                  success: false,
+                  code: latestExtractRes!.safeError?.code || "CLINICAL_VALIDATION_FAILED",
+                  error:
+                    latestExtractRes!.safeError?.message ||
+                    "Could not extract validated clinical update.",
+                  verificationStatus: latestExtractRes!.verificationStatus,
+                  requiresClinicianReview: true,
+                  missingDocumentedFacts: latestExtractRes!.missingDocumentedFacts || [],
+                  billing: billingSummary(latestExtractRes!),
+                  ...turnRes,
                 },
               },
-              deps.engineOptions
-            );
-            latestReasoningRes = qaRes;
-            if (!qaRes.ok || !qaRes.data?.text) {
-              throw new Error(qaRes.safeError?.message || "Sonnet clinical reference unavailable.");
-            }
-            const rawText = qaRes.data.text;
-            try {
-              const clean = rawText.replace(/```json\n?|\n?```/g, "").trim();
-              const parsed = JSON.parse(clean);
+            };
+          }
+
+          let finalizeCost = 0;
+          if (!creditExempt && db && uid && primaryAiRes && aiSucceededChargeably) {
+            const outerIdempKey = buildBillingIdempotencyKey({
+              uid,
+              workspaceId,
+              taskId: turnTaskId,
+              requestId,
+            });
+            const chatCharge = await chargeCreditsIdempotently(db, {
+              uid,
+              workspaceId,
+              taskId: turnTaskId,
+              requestId,
+              action: "scribe_chat",
+              cost: CREDIT_COSTS.scribe_chat,
+              payloadHash,
+              receipt: {
+                ...primaryAiRes.billing,
+                uid,
+                workspaceId,
+                taskId: turnTaskId,
+                requestId,
+                idempotencyKey: outerIdempKey,
+              },
+            });
+            if (chatCharge.skippedReason === "insufficient_credits") {
               return {
-                summary: parsed.summary || rawText,
-                differentials: Array.isArray(parsed.differentials) ? parsed.differentials : [],
-                watchFor: Array.isArray(parsed.watchFor) ? parsed.watchFor : [],
-                references: Array.isArray(parsed.references) ? parsed.references : [],
-              };
-            } catch {
-              return {
-                summary: rawText,
-                differentials: [],
-                watchFor: [],
-                references: [],
+                shouldComplete: false,
+                value: {
+                  httpStatus: 402,
+                  body: {
+                    success: false,
+                    code: "INSUFFICIENT_CREDITS",
+                    error: "Insufficient AI credits to complete this paid clinical request.",
+                    billing: { chargeable: false, reason: "insufficient_credits", committed: false },
+                  },
+                },
               };
             }
-          },
+            if (chatCharge.skippedReason === "payload_mismatch") {
+              return {
+                shouldComplete: false,
+                value: {
+                  httpStatus: 409,
+                  body: {
+                    success: false,
+                    code: "IDEMPOTENCY_CONFLICT",
+                    error: "This request identifier was already used with different clinical input.",
+                    billing: { chargeable: false, reason: "payload_mismatch", committed: false },
+                  },
+                },
+              };
+            }
+            if (!chatCharge.duplicate && (chatCharge.charged <= 0 || Boolean(chatCharge.skippedReason))) {
+              return {
+                shouldComplete: false,
+                value: {
+                  httpStatus: 503,
+                  body: {
+                    success: false,
+                    code: "BILLING_TRANSACTION_FAILED",
+                    error: "Credit accounting could not be verified. Please retry this operation.",
+                    billing: { chargeable: false, reason: "billing_failed", committed: false },
+                  },
+                },
+              };
+            }
+            finalizeCost = chatCharge.charged;
+          }
+
+          return {
+            shouldComplete: true,
+            finalizeCost,
+            value: {
+              httpStatus: 200,
+              body: {
+                success: true,
+                pipelineVersion: "phase2-clinical-ai-engine",
+                verificationStatus: primaryAiRes?.verificationStatus || "verified_ai_success",
+                requiresClinicianReview: primaryAiRes?.requiresClinicianReview || false,
+                provider: primaryAiRes?.provider,
+                model: primaryAiRes?.model,
+                billing: primaryAiRes
+                  ? billingSummary(primaryAiRes)
+                  : { chargeable: false, reason: "deterministic_fast_path", committed: false },
+                ...turnRes,
+              },
+            },
+          };
         },
-        { includeReasoning: safeBody.includeReasoning === true }
-      );
-
-      const primaryAiRes = latestExtractRes || latestReasoningRes;
-      const creditExempt = locals.creditCheckStatus === "free";
-      const aiSucceededChargeably =
-        primaryAiRes !== null &&
-        primaryAiRes.ok === true &&
-        primaryAiRes.verificationStatus === "verified_ai_success" &&
-        primaryAiRes.billing.chargeable === true;
-
-      // If extraction was attempted and failed (with no deterministic patch), reject honestly and charge 0
-      const extractFailedHard =
-        latestExtractRes !== null &&
-        !latestExtractRes.ok &&
-        turnRes.extractionMessage?.type === "error";
-
-      if (extractFailedHard && !turnRes.reasoningMessage?.clinicalReasoning) {
-        return res.status(failureHttpStatus(latestExtractRes!, false)).json({
-          success: false,
-          code: latestExtractRes!.safeError?.code || "CLINICAL_VALIDATION_FAILED",
-          error:
-            latestExtractRes!.safeError?.message ||
-            "Could not extract validated clinical update.",
-          verificationStatus: latestExtractRes!.verificationStatus,
-          requiresClinicianReview: true,
-          missingDocumentedFacts: latestExtractRes!.missingDocumentedFacts || [],
-          billing: billingSummary(latestExtractRes!),
-          ...turnRes,
-        });
-      }
-
-      if (!creditExempt && db && uid && primaryAiRes && aiSucceededChargeably) {
-        const singleTaskReq = {
-          uid,
-          workspaceId,
-          taskId: primaryAiRes.taskId,
-          requestId,
-          action: "scribe_chat",
-          cost: CREDIT_COSTS.scribe_chat,
-          receipt: {
-            ...primaryAiRes.billing,
-            uid,
-            workspaceId,
-            requestId,
-            idempotencyKey: undefined,
-          },
-        };
-        // Rebuild deterministic idempotency key for outer requestId
-        const { buildBillingIdempotencyKey } = await import("../aiEngine/billing.ts");
-        singleTaskReq.receipt.idempotencyKey = buildBillingIdempotencyKey({
-          uid,
-          workspaceId,
-          taskId: primaryAiRes.taskId,
-          requestId,
-        });
-        const chatCharge = await chargeCreditsIdempotently(db, singleTaskReq);
-        if (chatCharge.skippedReason === "insufficient_credits") {
-          return res.status(402).json({
-            success: false,
-            code: "INSUFFICIENT_CREDITS",
-            error: "Insufficient AI credits to complete this paid clinical request.",
-            billing: { chargeable: false, reason: "insufficient_credits", committed: false },
-          });
-        }
-        if (chatCharge.skippedReason === "payload_mismatch") {
-          return res.status(409).json({
-            success: false,
-            code: "IDEMPOTENCY_CONFLICT",
-            error: "This request identifier was already used with different clinical input.",
-            billing: { chargeable: false, reason: "payload_mismatch", committed: false },
-          });
-        }
-        if (!chatCharge.duplicate && (chatCharge.charged <= 0 || Boolean(chatCharge.skippedReason))) {
-          return res.status(503).json({
-            success: false,
-            code: "BILLING_TRANSACTION_FAILED",
-            error: "Credit accounting could not be verified. Please retry this operation.",
-            billing: { chargeable: false, reason: "billing_failed", committed: false },
-          });
-        }
-      }
-
-      return res.json({
-        success: true,
-        pipelineVersion: "phase2-clinical-ai-engine",
-        verificationStatus: primaryAiRes?.verificationStatus || "verified_ai_success",
-        requiresClinicianReview: primaryAiRes?.requiresClinicianReview || false,
-        provider: primaryAiRes?.provider,
-        model: primaryAiRes?.model,
-        billing: primaryAiRes
-          ? billingSummary(primaryAiRes)
-          : { chargeable: false, reason: "deterministic_fast_path", committed: false },
-        ...turnRes,
       });
+
+      if (idempOutcome.status === "conflict") {
+        return res.status(409).json({
+          success: false,
+          code: idempOutcome.code || "IDEMPOTENCY_CONFLICT",
+          error: idempOutcome.message || "Request identifier conflict.",
+          billing: { chargeable: false, reason: "idempotency_conflict", committed: false },
+        });
+      }
+      if (idempOutcome.status === "already_completed") {
+        return res.status(409).json({
+          success: false,
+          code: "ALREADY_COMPLETED",
+          alreadyCompleted: true,
+          duplicate: true,
+          error: idempOutcome.message || "This operation has already completed; no additional credits were charged.",
+          billing: { chargeable: false, reason: "already_completed", committed: true, duplicate: true },
+        });
+      }
+
+      const payload = idempOutcome.value!;
+      return res.status(payload.httpStatus).json(payload.body);
     } catch (err: any) {
       return res.status(503).json({
         success: false,
@@ -1292,6 +1387,7 @@ export function createAiDischargeHandler(deps: Phase2HandlerDeps = {}) {
       return res.status(failureHttpStatus(aiRes, workspaceConflict)).json({
         success: false,
         code: aiRes.safeError?.code || "DISCHARGE_SUMMARY_FAILED",
+        ...alreadyCompletedFields(aiRes),
         error:
           aiRes.safeError?.message ||
           "Discharge summary failed clinical validation or AI availability. Complete clinician documentation manually.",
@@ -1403,6 +1499,7 @@ export function createHandoverCompileSheetHandler(deps: Phase2HandlerDeps = {}) 
       return res.status(failureHttpStatus(aiRes, workspaceConflict)).json({
         success: false,
         code: aiRes.safeError?.code || "HANDOVER_COMPILE_FAILED",
+        ...alreadyCompletedFields(aiRes),
         error: "AI refinement unavailable — the sheet keeps ErMate's own rows.",
         rows: [],
         verificationStatus: aiRes.verificationStatus,
@@ -1513,6 +1610,7 @@ export function createHandoverChatHandler(deps: Phase2HandlerDeps = {}) {
       return res.status(failureHttpStatus(aiRes, workspaceConflict)).json({
         success: false,
         code: aiRes.safeError?.code || "HANDOVER_CHAT_FAILED",
+        ...alreadyCompletedFields(aiRes),
         error:
           "Clinical handover assistant could not validate the response safely. Please continue entering patient details manually.",
         verificationStatus: aiRes.verificationStatus,

@@ -532,10 +532,16 @@ export function isAstraBenchmarkApproved(_ctx?: ClinicalAiContext): boolean {
   return process.env.AI_ASTRA_BENCHMARK_APPROVED === "true";
 }
 
+export interface IsolatedBenchmarkEvaluationOption {
+  authorizedBy: "isolated_benchmark_runner";
+  allowedModelIds: string[];
+}
+
 export function validateModelForTaskPolicy(
   policy: TaskPolicy,
   modelId: string,
-  ctx?: ClinicalAiContext
+  ctx?: ClinicalAiContext,
+  isolatedBenchmarkEvaluation?: IsolatedBenchmarkEvaluationOption
 ): { allowed: boolean; reason?: string; spec?: ModelSpec } {
   const spec = MODEL_CATALOG[modelId];
   if (!spec) {
@@ -590,15 +596,21 @@ export function validateModelForTaskPolicy(
       };
     }
   }
-  // Gemini Neon requires confirmed paid-tier quota before live fallback use
-  if (spec.requiresQuotaConfirmation && !isGeminiNeonQuotaConfirmed(ctx)) {
+
+  const benchmarkBypassAllowed =
+    isolatedBenchmarkEvaluation?.authorizedBy === "isolated_benchmark_runner" &&
+    Array.isArray(isolatedBenchmarkEvaluation.allowedModelIds) &&
+    isolatedBenchmarkEvaluation.allowedModelIds.includes(spec.id);
+
+  // Gemini Neon requires confirmed paid-tier quota before production fallback use
+  if (spec.requiresQuotaConfirmation && !isGeminiNeonQuotaConfirmed(ctx) && !benchmarkBypassAllowed) {
     return {
       allowed: false,
       reason: `Model "${modelId}" requires confirmed paid-tier quota (GEMINI_NEON_QUOTA_CONFIRMED=true) before routing.`,
     };
   }
-  // GPT-6.3 Astra requires benchmark approval before activation
-  if (spec.requiresBenchmarkGate && !isAstraBenchmarkApproved(ctx)) {
+  // GPT-6.3 Astra requires benchmark approval before production activation
+  if (spec.requiresBenchmarkGate && !isAstraBenchmarkApproved(ctx) && !benchmarkBypassAllowed) {
     return {
       allowed: false,
       reason: `Model "${modelId}" is gated behind benchmark approval (AI_ASTRA_BENCHMARK_APPROVED=true).`,

@@ -124,8 +124,14 @@ function costFor(e: AiUsageEvent): { costInr: number; basis: CostBasis; priceKno
 }
 
 let testSink: ((row: any, daily: any) => Promise<any>) | null = null;
+let warnedIsolatedDrop = false;
 /** Tests only: capture rows instead of writing to Firestore. */
 export function setAiUsageSinkForTests(fn: ((row: any, daily: any) => Promise<any>) | null) { testSink = fn; }
+
+/** True when running inside an isolated benchmark process where production Firestore telemetry is forbidden. */
+export function isBenchmarkTelemetryIsolated(): boolean {
+  return process.env.AI_BENCHMARK_ISOLATED === "true";
+}
 
 /** Log one vendor call. Fire-and-forget: returns immediately, swallows every error. */
 export function logAiUsage(e: AiUsageEvent): void {
@@ -165,10 +171,23 @@ export function logAiUsage(e: AiUsageEvent): void {
       labels: { [fm]: { feature, provider: e.provider, model } },
     };
 
-    (testSink ? testSink(row, daily) : Promise.all([
+    if (testSink) {
+      testSink(row, daily).catch(err => console.warn("[ai-usage] local sink failed (not blocking):", err?.message || err));
+      return;
+    }
+
+    if (isBenchmarkTelemetryIsolated()) {
+      if (!warnedIsolatedDrop) {
+        warnedIsolatedDrop = true;
+        console.warn("[ai-usage] AI_BENCHMARK_ISOLATED=true with no local sink set; dropping telemetry instead of writing to Firestore.");
+      }
+      return;
+    }
+
+    Promise.all([
       db.collection("aiUsageEvents").add(row),
       db.collection("aiUsageDaily").doc(day).set(daily, { merge: true }),
-    ])).catch(err => console.warn("[ai-usage] log write failed (not blocking):", err?.message || err));
+    ]).catch(err => console.warn("[ai-usage] log write failed (not blocking):", err?.message || err));
   } catch (err: any) {
     console.warn("[ai-usage] log failed (not blocking):", err?.message || err);
   }

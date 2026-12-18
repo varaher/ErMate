@@ -31,7 +31,7 @@ import {
   mergeDischargeMedications
 } from "../utils/dischargeSyncEngine";
 import { authenticatedFetch } from "../services/authenticatedFetch";
-import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
+import { clearClientOperationId, createIdempotentHeaders, handleAlreadyCompletedOperation } from "../utils/operationId";
 import DischargeOutcomeFields, { OutcomeChecklistNote } from "./DischargeOutcomeFields";
 import { copyTextToClipboard } from "../utils/copyToClipboard";
 import { withVitalUnit, type VitalKind } from "../utils/vitalUnits";
@@ -603,7 +603,12 @@ export default function DischargeSummaryView({
           setAiError("⚠️ AI models were unavailable — this draft was generated from case data using a deterministic template, not AI reasoning. Please review carefully before finalizing.");
         }
       } else {
-        setAiError("Failed to generate AI draft. Please try again.");
+        const alreadyDone = handleAlreadyCompletedOperation(opScope, response.status, resData);
+        if (alreadyDone.isAlreadyCompleted) {
+          setAiError(alreadyDone.message || "This request already completed earlier.");
+        } else {
+          setAiError(resData?.error || "Failed to generate AI draft. Please try again.");
+        }
       }
     } catch (err) {
       console.error("AI Discharge Draft error:", err);

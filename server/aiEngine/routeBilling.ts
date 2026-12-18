@@ -198,6 +198,185 @@ export async function resolveServerWorkspaceId(db: any, req: AuthRequest): Promi
   return tokenHospital;
 }
 
+export interface ExecutionIdempotencyResult<T> {
+  status: "executed" | "replayed" | "conflict" | "already_completed";
+  code?: "IDEMPOTENCY_CONFLICT" | "REQUEST_IN_PROGRESS" | "ALREADY_COMPLETED";
+  message?: string;
+  duplicate: boolean;
+  idempotencyKey: string;
+  balanceAfter?: number;
+  value?: T;
+}
+
+const genericInFlightByDb = new WeakMap<object, Map<string, { payloadHash: string; promise: Promise<ExecutionIdempotencyResult<any>> }>>();
+const genericCompletedByDb = new WeakMap<object, Map<string, { payloadHash: string; value: any; cachedAt: number }>>();
+
+function getGenericDbScopeMaps(db: any) {
+  const key = db && typeof db === "object" ? (db as object) : DB_SENTINEL;
+  let inFlight = genericInFlightByDb.get(key);
+  if (!inFlight) {
+    inFlight = new Map();
+    genericInFlightByDb.set(key, inFlight);
+  }
+  let completed = genericCompletedByDb.get(key);
+  if (!completed) {
+    completed = new Map();
+    genericCompletedByDb.set(key, completed);
+  }
+  return { inFlight, completed };
+}
+
+/**
+ * Shared pre-execution idempotency coordinator for non-`executeMeteredClinicalTask`
+ * endpoints (e.g., full `/api/scribe-chat` turn and approved Handover vision OCR).
+ * Reuses `buildBillingIdempotencyKey`, `claimExecutionIdempotency`, and
+ * `finalizeExecutionIdempotency` so duplicate concurrency, payload mismatches, and
+ * cold-cache restart replays behave identically across every AI route.
+ */
+export async function withExecutionIdempotency<T>(params: {
+  db: any;
+  uid: string;
+  workspaceId?: string | null;
+  taskId: ClinicalAiTaskId;
+  requestId: string;
+  action?: string;
+  payloadHash: string;
+  execute: () => Promise<{
+    value: T;
+    shouldComplete: boolean;
+    finalizeCost?: number;
+  }>;
+}): Promise<ExecutionIdempotencyResult<T>> {
+  const { db, uid, workspaceId, taskId, requestId, action, payloadHash, execute } = params;
+  const idempotencyKey = buildBillingIdempotencyKey({ uid, workspaceId, taskId, requestId });
+  const { inFlight, completed } = getGenericDbScopeMaps(db);
+
+  const existingFlight = inFlight.get(idempotencyKey);
+  if (existingFlight) {
+    if (existingFlight.payloadHash !== payloadHash) {
+      return {
+        status: "conflict",
+        code: "IDEMPOTENCY_CONFLICT",
+        message: "This request identifier is already in use for different clinical input.",
+        duplicate: false,
+        idempotencyKey,
+      };
+    }
+    const shared = await existingFlight.promise;
+    return {
+      ...shared,
+      status: shared.status === "executed" ? "replayed" : shared.status,
+      duplicate: true,
+    };
+  }
+
+  const runPromise = (async (): Promise<ExecutionIdempotencyResult<T>> => {
+    try {
+      const cached = completed.get(idempotencyKey);
+      if (cached && Date.now() - cached.cachedAt < REPLAY_TTL_MS) {
+        if (cached.payloadHash !== payloadHash) {
+          return {
+            status: "conflict",
+            code: "IDEMPOTENCY_CONFLICT",
+            message: "This request identifier was already used with different clinical input.",
+            duplicate: false,
+            idempotencyKey,
+          };
+        }
+        return {
+          status: "replayed",
+          duplicate: true,
+          idempotencyKey,
+          value: cached.value,
+        };
+      }
+
+      const claim = await claimExecutionIdempotency(db, {
+        uid,
+        workspaceId,
+        taskId,
+        requestId,
+        action,
+        payloadHash,
+      });
+
+      if (claim.status === "conflict") {
+        const code = claim.reason === "payload_mismatch" ? "IDEMPOTENCY_CONFLICT" : "REQUEST_IN_PROGRESS";
+        const message =
+          claim.reason === "payload_mismatch"
+            ? "This request identifier was already used with different clinical input."
+            : "A duplicate clinical request with this identifier is currently in progress.";
+        return { status: "conflict", code, message, duplicate: false, idempotencyKey };
+      }
+
+      if (claim.status === "completed") {
+        return {
+          status: "already_completed",
+          code: "ALREADY_COMPLETED",
+          message: "This operation has already completed; no additional credits were charged.",
+          duplicate: true,
+          idempotencyKey,
+          balanceAfter: claim.balanceAfter,
+        };
+      }
+
+      const outcome = await execute();
+      if (outcome.shouldComplete) {
+        await finalizeExecutionIdempotency(db, {
+          uid,
+          workspaceId,
+          taskId,
+          requestId,
+          action,
+          payloadHash,
+          status: "completed",
+          cost: outcome.finalizeCost ?? 0,
+        }).catch(() => undefined);
+        if (completed.size >= MAX_REPLAY_ENTRIES) {
+          const oldest = completed.keys().next().value;
+          if (oldest) completed.delete(oldest);
+        }
+        completed.set(idempotencyKey, { payloadHash, value: outcome.value, cachedAt: Date.now() });
+      } else {
+        await finalizeExecutionIdempotency(db, {
+          uid,
+          workspaceId,
+          taskId,
+          requestId,
+          action,
+          payloadHash,
+          status: "failed_released",
+          cost: 0,
+        }).catch(() => undefined);
+      }
+
+      return {
+        status: "executed",
+        duplicate: false,
+        idempotencyKey,
+        value: outcome.value,
+      };
+    } catch (err) {
+      await finalizeExecutionIdempotency(db, {
+        uid,
+        workspaceId,
+        taskId,
+        requestId,
+        action,
+        payloadHash,
+        status: "failed_released",
+        cost: 0,
+      }).catch(() => undefined);
+      throw err;
+    } finally {
+      inFlight.delete(idempotencyKey);
+    }
+  })();
+
+  inFlight.set(idempotencyKey, { payloadHash, promise: runPromise });
+  return runPromise;
+}
+
 export async function executeMeteredClinicalTask<T = any>(
   params: RouteExecutionParams<T>
 ): Promise<RouteExecutionResult<T>> {

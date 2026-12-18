@@ -24,7 +24,12 @@ import { logAiUsage, runWithAiUsageTracking } from "../services/aiUsage.ts";
 import { DEFAULT_ADAPTERS, ProviderAdapterError, type AdapterRegistry } from "./adapters.ts";
 import { buildBillingIdempotencyKey } from "./billing.ts";
 import { ModelCircuitBreaker } from "./circuitBreaker.ts";
-import { getDefaultPolicyMode, getTaskPolicy, validateModelForTaskPolicy } from "./policies.ts";
+import {
+  getDefaultPolicyMode,
+  getTaskPolicy,
+  validateModelForTaskPolicy,
+  type IsolatedBenchmarkEvaluationOption,
+} from "./policies.ts";
 import {
   sanitizeClinicalAiContext,
   sanitizeDiagnosticMessage,
@@ -48,6 +53,8 @@ export interface EngineOptions {
   adapters?: Partial<AdapterRegistry>;
   circuitBreaker?: ModelCircuitBreaker;
   now?: () => number;
+  /** Test/benchmark-runner-only option; NEVER populated from HTTP requests or client context. */
+  isolatedBenchmarkEvaluation?: IsolatedBenchmarkEvaluationOption;
 }
 
 const DEFAULT_BREAKER = new ModelCircuitBreaker();
@@ -273,7 +280,7 @@ export async function executeClinicalAiTask<T = any>(
 
   const permittedSpecs = [];
   for (const modelId of candidateLadder) {
-    const check = validateModelForTaskPolicy(policy, modelId, safeCtx);
+    const check = validateModelForTaskPolicy(policy, modelId, safeCtx, opts.isolatedBenchmarkEvaluation);
     if (!check.allowed || !check.spec) {
       lastErrorCode = "POLICY_BLOCKED";
       lastSafeError = check.reason || `Model ${modelId} blocked by clinical policy.`;
@@ -395,6 +402,9 @@ export async function executeClinicalAiTask<T = any>(
             inputTokens: res.inputTokens,
             outputTokens: res.outputTokens,
             thoughtTokens: res.thoughtTokens || 0,
+            cachedInputTokens: res.cachedInputTokens,
+            cacheCreationInputTokens: res.cacheCreationInputTokens,
+            cacheReadInputTokens: res.cacheReadInputTokens,
             estimatedCostInr: costInr,
             costKnown: known,
             promptDigestSha256,
@@ -419,6 +429,9 @@ export async function executeClinicalAiTask<T = any>(
           inputTokens: res.inputTokens,
           outputTokens: res.outputTokens,
           thoughtTokens: res.thoughtTokens || 0,
+          cachedInputTokens: res.cachedInputTokens,
+          cacheCreationInputTokens: res.cacheCreationInputTokens,
+          cacheReadInputTokens: res.cacheReadInputTokens,
           estimatedCostInr: costInr,
           costKnown: known,
           promptDigestSha256,

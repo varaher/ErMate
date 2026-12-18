@@ -7,7 +7,7 @@ import type { RefinementSuggestion } from "../utils/handoverAssessment";
 import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone, classifyMedications, formatStructuredInvestigationResult, extractOxygenDeliveryFromCase, extractLatestVitalsFromCase, formatHandoverPlainText } from "../utils/handoverModel";
 import { buildCanonicalRegistryRow, buildCanonicalQuickPasteRow, sortRowsByBedNumber as canonicalSortRowsByBedNumber, type HandoverTableRow as CanonicalHandoverTableRow } from "../utils/handoverCanonical";
 import { buildMultiPatientHandoverStateUpdates } from "../utils/handoverMultiPatientIntake";
-import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
+import { clearClientOperationId, createIdempotentHeaders, handleAlreadyCompletedOperation } from "../utils/operationId";
 import {
   type HandoverSnapshotState,
   type HandoverSourceType,
@@ -683,6 +683,10 @@ function HandoverViewInner({
       const data = await res.json();
 
       if (!res.ok || !data.success || !data.summary) {
+        const alreadyDone = handleAlreadyCompletedOperation(opScope, res.status, data);
+        if (alreadyDone.isAlreadyCompleted) {
+          throw new Error(alreadyDone.message);
+        }
         if (res.status >= 400 && res.status < 500 && res.status !== 409 && res.status !== 429) {
           clearClientOperationId(opScope);
         }
@@ -1887,7 +1891,16 @@ function extractLatestVitalsWithTime(
         body: JSON.stringify({ patients: items, requestId: compileOpId }),
       });
       const json = await res.json();
-      if (res.ok) clearClientOperationId(compileScope);
+      if (res.ok) {
+        clearClientOperationId(compileScope);
+      } else {
+        const alreadyDone = handleAlreadyCompletedOperation(compileScope, res.status, json);
+        if (alreadyDone.isAlreadyCompleted) {
+          setActionSuccessMsg(alreadyDone.message || "This request already completed earlier.");
+          setTimeout(() => setActionSuccessMsg(null), 5000);
+          return;
+        }
+      }
       // Discard out-of-order or stale responses from an earlier request or replaced snapshot
       if (reqSeq !== refineReqSeqRef.current) return;
       const latestSnap = snapshotsRef.current[capturedSourceType];
@@ -2238,6 +2251,11 @@ function extractLatestVitalsWithTime(
       // Explicit rejection or unverified incomplete response: preserve composer input and NEVER fabricate fallback cards
       if (!intake.ok) {
         if (!response.ok || resData?.isHeuristicFallback === false || resData?.requiresClinicianReview || resData?.code) {
+          const alreadyDone = handleAlreadyCompletedOperation(parseScope, response.status, resData);
+          if (alreadyDone.isAlreadyCompleted) {
+            setAiParseError(alreadyDone.message || "This request already completed earlier.");
+            return;
+          }
           if (response.status >= 400 && response.status < 500 && response.status !== 409 && response.status !== 429) {
             clearClientOperationId(parseScope);
           }

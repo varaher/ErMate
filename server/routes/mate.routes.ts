@@ -34,7 +34,11 @@ import {
 import { mapMateOutputToContract } from "../aiEngine/mappers.ts";
 import { resolveServerWorkspaceId } from "../aiEngine/routeBilling.ts";
 import { db as defaultDb } from "../../src/lib/firebase-admin.ts";
-import { appendHeldUpdate, isFocusAuthorized } from "../../src/mate/mateWriteTargetGate.ts";
+import {
+  appendHeldUpdate,
+  checkCaseRevisionFreshness,
+  isFocusAuthorized,
+} from "../../src/mate/mateWriteTargetGate.ts";
 
 const router = Router();
 
@@ -458,22 +462,14 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
         const primaryId = inUseCaseId || focusCaseId;
         const primaryDoc = primaryId ? verifiedCaseDocs.get(primaryId) : null;
         if (primaryDoc) {
-          if (
-            safeBody.expectedCaseRevision !== undefined &&
-            safeBody.expectedCaseRevision !== null &&
-            primaryDoc.revision !== undefined &&
-            primaryDoc.revision !== null &&
-            String(safeBody.expectedCaseRevision).trim() !== String(primaryDoc.revision).trim()
-          ) {
-            return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
-          }
-          if (
-            typeof safeBody.expectedUpdatedAt === "string" &&
-            safeBody.expectedUpdatedAt.trim() &&
-            typeof primaryDoc.updatedAt === "string" &&
-            primaryDoc.updatedAt.trim() &&
-            safeBody.expectedUpdatedAt.trim() !== primaryDoc.updatedAt.trim()
-          ) {
+          const fresh = checkCaseRevisionFreshness(
+            {
+              expectedRevision: safeBody.expectedCaseRevision,
+              expectedUpdatedAt: safeBody.expectedUpdatedAt,
+            },
+            primaryDoc
+          );
+          if (!fresh.fresh) {
             return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
           }
         }
@@ -536,6 +532,8 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
       });
 
       // Verify any disambiguated target case against DB as well (prevents census spoofing)
+      // AND re-verify revision/updatedAt freshness at the FINAL write authorization boundary
+      // after async model interpretation completes.
       if (activeDb && contract.disambiguation?.caseId && !verifiedCaseDocs.has(contract.disambiguation.caseId)) {
         const disId = contract.disambiguation.caseId;
         const disSnap = await activeDb.collection("cases").doc(disId).get();
@@ -543,8 +541,49 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
           if (!isLocalDraftCaseId(disId, explicitNewDraft)) {
             return res.status(403).json(buildPolicyBlockedResponse("Resolved target patient is inaccessible."));
           }
-        } else if (!canActorAccessCaseDoc(disSnap.data() || {}, actorUid, actorWorkspace, isPlatformAdmin)) {
-          return res.status(403).json(buildPolicyBlockedResponse("Resolved target patient belongs to another workspace."));
+        } else {
+          const disData = disSnap.data() || {};
+          if (!canActorAccessCaseDoc(disData, actorUid, actorWorkspace, isPlatformAdmin)) {
+            return res.status(403).json(buildPolicyBlockedResponse("Resolved target patient belongs to another workspace."));
+          }
+          const disFresh = checkCaseRevisionFreshness(
+            {
+              expectedRevision: safeBody.expectedCaseRevision,
+              expectedUpdatedAt: safeBody.expectedUpdatedAt,
+            },
+            disData
+          );
+          if (!disFresh.fresh) {
+            return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
+          }
+        }
+      }
+
+      if (
+        activeDb &&
+        contract.writeAuthorization.authorized === true &&
+        (safeBody.expectedCaseRevision !== undefined && safeBody.expectedCaseRevision !== null ||
+          (typeof safeBody.expectedUpdatedAt === "string" && safeBody.expectedUpdatedAt.trim()))
+      ) {
+        const finalTargetId = contract.disambiguation?.caseId || inUseCaseId || focusCaseId;
+        if (finalTargetId && !isLocalDraftCaseId(finalTargetId, explicitNewDraft)) {
+          const latestSnap = await activeDb.collection("cases").doc(finalTargetId).get();
+          if (latestSnap?.exists) {
+            const latestDoc = latestSnap.data() || {};
+            if (!canActorAccessCaseDoc(latestDoc, actorUid, actorWorkspace, isPlatformAdmin)) {
+              return res.status(403).json(buildPolicyBlockedResponse("Target patient access changed during processing."));
+            }
+            const finalFresh = checkCaseRevisionFreshness(
+              {
+                expectedRevision: safeBody.expectedCaseRevision,
+                expectedUpdatedAt: safeBody.expectedUpdatedAt,
+              },
+              latestDoc
+            );
+            if (!finalFresh.fresh) {
+              return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
+            }
+          }
         }
       }
 

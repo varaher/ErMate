@@ -11,7 +11,7 @@
  */
 
 import { authenticatedFetch, AuthRequiredError } from "../services/authenticatedFetch.ts";
-import { createIdempotentHeaders, clearClientOperationId } from "../utils/operationId.ts";
+import { createIdempotentHeaders, clearClientOperationId, handleAlreadyCompletedOperation } from "../utils/operationId.ts";
 import type {
   MateClientContract,
   MateInterpretation,
@@ -92,6 +92,21 @@ export async function interpretWithServer(
       }
       const errJson = await res.json().catch(() => ({}));
       const code = typeof errJson?.code === "string" ? errJson.code : undefined;
+      const alreadyDone = handleAlreadyCompletedOperation("mate_interpret", res.status, errJson);
+      if (alreadyDone.isAlreadyCompleted) {
+        return {
+          success: false,
+          policyCode: "ALREADY_COMPLETED",
+          errorMessage: alreadyDone.message,
+          mateContract: errJson?.mateContract || null,
+          data: {
+            conversationalReply: alreadyDone.message || "This request already completed earlier.",
+            tasks: [],
+            needsClarification: false,
+            confidence: "LOW",
+          },
+        };
+      }
       const isPolicyBlocked = res.status === 403 || code === "POLICY_BLOCKED" || errJson?.isPolicyBlocked === true;
       const isStaleContext = res.status === 409 || code === "STALE_CONTEXT";
       clearClientOperationId("mate_interpret");

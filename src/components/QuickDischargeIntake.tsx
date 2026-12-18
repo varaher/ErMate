@@ -8,7 +8,7 @@ import { generateInternalCaseId } from "../utils/caseIdentity";
 import { authenticatedFetch } from "../services/authenticatedFetch";
 import { setCriticalFlag } from "../utils/criticalOps";
 import { buildQuickCaseFieldsFromSheet } from "../mate/quicksheetcase";
-import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
+import { clearClientOperationId, createIdempotentHeaders, handleAlreadyCompletedOperation } from "../utils/operationId";
 
 /** Longest outside record accepted in one import (about 10,000 words). */
 export const MAX_IMPORT_CHARS = 60000;
@@ -209,11 +209,16 @@ export default function QuickDischargeIntake({
       });
 
       if (!response.ok) {
+        const errBody = await response.json().catch(() => ({}));
+        const alreadyDone = handleAlreadyCompletedOperation(opScope, response.status, errBody);
+        if (alreadyDone.isAlreadyCompleted) {
+          throw new Error(alreadyDone.message);
+        }
         if (response.status >= 400 && response.status < 500 && response.status !== 409 && response.status !== 429) {
           clearClientOperationId(opScope);
         }
         throw new Error(
-          `Clinical extraction failed (HTTP ${response.status}).`
+          errBody?.error || `Clinical extraction failed (HTTP ${response.status}).`
         );
       }
 

@@ -318,3 +318,27 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
   - `node guardAgainstGemini.js`: **0 violations**; `npx tsc --noEmit -p .`: **exit 0**; `npm run build` (`vite build` + `esbuild dist/server.cjs`): **exit 0**
   - **NOT RUN**: Live OpenAI / Anthropic / Gemini APIs, live Firebase Emulator / Firestore contention, live browser click-through & physical print tests, production flag activation / deployment (**HOLD**).
 
+---
+
+## 11. Phase 3A — Isolated Clinical AI Benchmark Preparation (18 Dec 2026)
+
+**Release Status**: **HOLD** — `production_baseline` remains active, all 4 `AI_ENGINE_*_ENABLED` flags remain `false`, `AI_ASTRA_BENCHMARK_APPROVED` and `GEMINI_NEON_QUOTA_CONFIRMED` remain unset, zero paid API calls were executed, and zero production Firestore/credit/aiUsage writes occurred. *(Workspace has no `.git` directory; local commit SHA cannot be computed.)*
+
+### A. Confirmed Audit Fixes (`3A-01`–`3A-07`)
+- **3A-01 (`server/aiEngine/adapters.ts`, `types.ts`, `engine.ts`)**: OpenAI Responses API omits `temperature` when reasoning is enabled and captures reasoning/cache tokens across OpenAI, Anthropic, and Google.
+- **3A-02 (`server/aiEngine/policies.ts`, `engine.ts`)**: Added `isolatedBenchmarkEvaluation` option for isolated Astra/Neon benchmarking without mutating production env gates or bypassing provider/model/Sonnet-only rules.
+- **3A-03 (`server/aiEngine/routeBilling.ts`, `server/routes/phase2Handlers.ts`)**: Wrapped complete `/api/scribe-chat` turn in reusable `withExecutionIdempotency` with SHA-256 `payloadHash` binding.
+- **3A-04 (`phase2Handlers.ts`, `extraction.routes.ts`, `src/utils/operationId.ts`, 7 frontend callers)**: Explicit `alreadyCompleted: true, duplicate: true` metadata on `409 ALREADY_COMPLETED` and shared `handleAlreadyCompletedOperation` recovery (checked before `isStaleContext` in `mateInterpreterClient.ts`).
+- **3A-05 (`server/routes/extraction.routes.ts`)**: Approved Handover image route enforces `withExecutionIdempotency` bound to server-computed `imageSha256`.
+- **3A-06 (`src/mate/mateWriteTargetGate.ts`, `server/routes/mate.routes.ts`, `VoiceScribeChatView.tsx`, `src/App.tsx`)**: Shared `checkCaseRevisionFreshness` enforced post-interpretation in `/api/mate/interpret` and inside `runTransaction` in `App.tsx` `handleSaveExtractedVoiceCase`.
+- **3A-07 (`server/services/aiUsage.ts`)**: `isBenchmarkTelemetryIsolated()` drops telemetry when `AI_BENCHMARK_ISOLATED=true` and no local sink is set.
+
+### B. Isolated Benchmark Runner Dry-Run Output (`clinical_ai_benchmark_runner.ts`)
+- **Planned Calls (1 run/pair, `single_model`, `candidate_modernized`)**: **26 calls** across 9 synthetic clinician-reviewed fixtures and 8 models (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`, `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-sonnet-4-6`, `gemini-4-hydrogen`, `gemini-4-neon`).
+- **Max Estimated Expenditure (USD/INR = 88)**: **₹41.15 ($0.4676)** for 1 run/pair (or **~₹123.45 / $1.4028** for 3 repeatability runs/pair).
+- **Provider Key Availability (no values exposed)**: `OPENAI_API_KEY`: unset, `ANTHROPIC_API_KEY`: unset, `GEMINI_API_KEY`: present.
+- **Status Separation**: `KEY_UNSET`, `POLICY_BLOCKED`, `QUOTA_OR_RATE_LIMIT`, and `MODEL_UNAVAILABLE` are classified separately and never scored as clinically inferior.
+- **Verification**: `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `verify_mate_dictation_flow.ts` (**29/29**), `verify_mate_stage0_write_target.ts` (**46/46**), `verify_whatsapp_share.ts` (**ALL PASS**), `verify_server_import_safety.ts` (**12/12**), **13/13** `verify_handover_*.ts`, `guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
+- **Reports Generated**: `benchmark-results/latest-benchmark-report.json` and `benchmark-results/latest-benchmark-report.md`.
+
+

@@ -34,6 +34,7 @@ import { isClinicalProfileComplete, hasHospitalLocation, canPersistClinicalData 
 import { newObservationMeta } from "./utils/observationId"; // ← NEW
 import { useMateEvents } from "./hooks/useMateEvents"; // ← NEW
 import { diffForWrite } from "./utils/changedFields";
+import { checkCaseRevisionFreshness } from "./mate/mateWriteTargetGate";
 import OnboardingProfileView from "./components/OnboardingProfileView";
 import { authenticatedFetch } from "./services/authenticatedFetch";
 
@@ -4628,7 +4629,7 @@ const handleDeleteAllCases = async () => {
 
   const handleSaveExtractedVoiceCase = async (
     extracted: any, 
-    options?: { autoNavigate?: boolean; existingCaseId?: string | null }
+    options?: { autoNavigate?: boolean; existingCaseId?: string | null; expectedCaseRevision?: number | null; expectedUpdatedAt?: string | null }
   ): Promise<string> => {
     const shouldNavigate = options?.autoNavigate !== false;
     const existingId = options?.existingCaseId;
@@ -4709,7 +4710,35 @@ const handleDeleteAllCases = async () => {
 
     try {
       const cleanCase = sanitizeForFirestore(newCase);
-      await setDoc(doc(db, "cases", newCase.id), cleanCase, { merge: true });
+      const hasRevisionExpectation =
+        isExistingPersistent &&
+        ((typeof options?.expectedCaseRevision === "number" && Number.isFinite(options.expectedCaseRevision)) ||
+          (typeof options?.expectedUpdatedAt === "string" && options.expectedUpdatedAt.trim().length > 0));
+      if (hasRevisionExpectation) {
+        const caseRef = doc(db, "cases", newCase.id);
+        await runTransaction(db, async (tx) => {
+          const liveSnap = await tx.get(caseRef);
+          if (liveSnap.exists()) {
+            const freshness = checkCaseRevisionFreshness(
+              {
+                expectedRevision: options?.expectedCaseRevision ?? null,
+                expectedUpdatedAt: options?.expectedUpdatedAt ?? null,
+              },
+              liveSnap.data()
+            );
+            if (!freshness.fresh) {
+              const staleErr: any = new Error(
+                freshness.reason || "This patient chart changed on another screen. Please refresh before saving."
+              );
+              staleErr.code = "STALE_CONTEXT";
+              throw staleErr;
+            }
+          }
+          tx.set(caseRef, cleanCase, { merge: true });
+        });
+      } else {
+        await setDoc(doc(db, "cases", newCase.id), cleanCase, { merge: true });
+      }
       if (newCase.workspaceType === "hospital" && newCase.departmentId) {
         try {
           await setDoc(doc(db, "departments", newCase.departmentId, "cases", newCase.id), cleanCase, { merge: true });
@@ -4719,6 +4748,10 @@ const handleDeleteAllCases = async () => {
       }
     } catch (err: any) {
       console.error("Error saving extracted voice case:", err);
+      if (err?.code === "STALE_CONTEXT") {
+        triggerNotification("Chart Updated Elsewhere", err.message, "warning");
+        throw err;
+      }
       if (!err?.message?.includes("offline") && !err?.message?.includes("unavailable")) {
         handleFirestoreError(err, OperationType.WRITE, "cases");
       }

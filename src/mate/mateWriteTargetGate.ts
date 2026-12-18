@@ -65,3 +65,45 @@ export function appendHeldUpdate(prev: HeldUpdate | null, text: string, generati
   if (prev.text.includes(t)) return prev;
   return { ...prev, text: `${prev.text}\n${t}` };
 }
+
+export interface CaseRevisionExpectation {
+  expectedRevision?: number | string | null;
+  expectedUpdatedAt?: string | null;
+}
+
+/**
+ * Pure freshness check shared by server MATE final authorization and client case write
+ * boundaries. Returns `{ fresh: false, reason }` whenever an expected revision or
+ * updatedAt timestamp conflicts with the authoritative stored case document.
+ */
+export function checkCaseRevisionFreshness(
+  expectation: CaseRevisionExpectation | null | undefined,
+  currentDoc: Record<string, any> | null | undefined
+): { fresh: boolean; reason?: string } {
+  if (!expectation || !currentDoc) return { fresh: true };
+
+  if (
+    expectation.expectedRevision !== undefined &&
+    expectation.expectedRevision !== null &&
+    String(expectation.expectedRevision).trim() !== "" &&
+    currentDoc.revision !== undefined &&
+    currentDoc.revision !== null &&
+    String(currentDoc.revision).trim() !== "" &&
+    String(expectation.expectedRevision).trim() !== String(currentDoc.revision).trim()
+  ) {
+    return { fresh: false, reason: "revision_mismatch" };
+  }
+
+  if (
+    typeof expectation.expectedUpdatedAt === "string" &&
+    expectation.expectedUpdatedAt.trim() &&
+    typeof currentDoc.updatedAt === "string" &&
+    currentDoc.updatedAt.trim() &&
+    expectation.expectedUpdatedAt.trim() !== currentDoc.updatedAt.trim()
+  ) {
+    return { fresh: false, reason: "updated_at_mismatch" };
+  }
+
+  return { fresh: true };
+}
+

@@ -71,7 +71,7 @@ import { hasExplicitPatientReference, isFocusAuthorized, isImplicitPatientRefere
 import { detectPatientAnnouncement, detectExplicitNewCaseIntent, bedFromUnmatchedReference, shouldStartCaseForVacantBed, groundPatientReference, isLongClinicalPaste, looksLikeFullCaseSheet, shouldHoldPastedSheet, classifyPendingSheetReply } from "../mate/mateNewCaseIntent";
 import { computeCensusOrientation, formatErOverviewMessage } from "../mate/mateOrientation";
 import { authenticatedFetch } from "../services/authenticatedFetch";
-import { createIdempotentHeaders, clearClientOperationId } from "../utils/operationId";
+import { createIdempotentHeaders, clearClientOperationId, handleAlreadyCompletedOperation } from "../utils/operationId";
 import { splitEdits, applyEdits, editableFields, diffEdits, collectEditedPaths, isChildCapture, getRows, diffRowEdits, ROW_LISTS, EDITS_KEY, type EditRow } from "../lib/extractionedits";
 
 type ChatMode = "dictation" | "discuss";
@@ -137,7 +137,7 @@ interface VoiceScribeChatViewProps {
   onOpenCaseSection?: (caseId: string, sectionId: string) => void;
   onNavigateToTab?: (tabId: string) => void;
   onCaseSheetUpdated?: (fields: any) => void;
-  onSaveExtractedCase?: (extracted: any, options?: { autoNavigate?: boolean; existingCaseId?: string }) => Promise<string>;
+  onSaveExtractedCase?: (extracted: any, options?: { autoNavigate?: boolean; existingCaseId?: string; expectedCaseRevision?: number | null; expectedUpdatedAt?: string | null }) => Promise<string>;
   onPrepareDischarge?: (extractedData: any, messageId: string, caseId: string) => Promise<void>;
   onPreviewCaseSheet?: (extracted: any, options?: { existingCaseId?: string | null; msgId?: string; contributingMsgIds?: string[]; scribeSessionId?: string | null }) => void | Promise<void>;
   onPreviewDischargeSummary?: (extracted: any, options?: { existingCaseId?: string | null; msgId?: string; contributingMsgIds?: string[]; scribeSessionId?: string | null; standalone?: boolean }) => void | Promise<void>;
@@ -1439,7 +1439,12 @@ export default function VoiceScribeChatView({
     try {
       if (onSaveExtractedCase) {
         // Navigation occurs automatically upon successful persistence
-        await onSaveExtractedCase(extractionData, { existingCaseId: activeCaseId || undefined, autoNavigate: true });
+        await onSaveExtractedCase(extractionData, {
+          existingCaseId: activeCaseId || undefined,
+          autoNavigate: true,
+          expectedCaseRevision: typeof (caseBeforeApply as any)?.revision === "number" ? (caseBeforeApply as any).revision : null,
+          expectedUpdatedAt: typeof (caseBeforeApply as any)?.updatedAt === "string" ? (caseBeforeApply as any).updatedAt : null,
+        });
       } else if (onCaseSheetUpdated) {
         onCaseSheetUpdated(extractionData);
       }
@@ -2076,6 +2081,10 @@ export default function VoiceScribeChatView({
             });
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
+              const alreadyDone = handleAlreadyCompletedOperation("scribe_chat_standalone", res.status, data);
+              if (alreadyDone.isAlreadyCompleted) {
+                throw new Error(alreadyDone.message);
+              }
               if (res.status !== 500 && res.status !== 502 && res.status !== 503 && res.status !== 504) {
                 clearClientOperationId("scribe_chat_standalone");
               }
@@ -3235,6 +3244,10 @@ export default function VoiceScribeChatView({
           return;
         }
         if (!res.ok) {
+          const alreadyDone = handleAlreadyCompletedOperation("scribe_chat", res.status, data);
+          if (alreadyDone.isAlreadyCompleted) {
+            throw new Error(alreadyDone.message);
+          }
           if (res.status !== 500 && res.status !== 502 && res.status !== 503 && res.status !== 504) {
             clearClientOperationId("scribe_chat");
           }
@@ -3711,12 +3724,23 @@ export default function VoiceScribeChatView({
                       if (unappliedMessages.length > 0) {
                         const mergedExtraction = getMergedUnappliedExtraction(messages);
                         const caseBeforeApplyAll = (activeCaseId && allCases?.find(c => c.id === activeCaseId)) || caseData || null;
-                        await onSaveExtractedCase(mergedExtraction, { existingCaseId: activeCaseId || undefined, autoNavigate: true });
+                        await onSaveExtractedCase(mergedExtraction, {
+                          existingCaseId: activeCaseId || undefined,
+                          autoNavigate: true,
+                          expectedCaseRevision: typeof (caseBeforeApplyAll as any)?.revision === "number" ? (caseBeforeApplyAll as any).revision : null,
+                          expectedUpdatedAt: typeof (caseBeforeApplyAll as any)?.updatedAt === "string" ? (caseBeforeApplyAll as any).updatedAt : null,
+                        });
                         setMessages(prev => prev.map(m => m.extractionData ? { ...m, extractionApplied: true } : m));
                         announceCriticalAfterApply(caseBeforeApplyAll, mergedExtraction);
                       } else {
                         if (messages.filter(m => m.extractionData).length === 0) {
-                          await onSaveExtractedCase({}, { existingCaseId: activeCaseId || undefined, autoNavigate: true });
+                          const caseBeforeInit = (activeCaseId && allCases?.find(c => c.id === activeCaseId)) || caseData || null;
+                          await onSaveExtractedCase({}, {
+                            existingCaseId: activeCaseId || undefined,
+                            autoNavigate: true,
+                            expectedCaseRevision: typeof (caseBeforeInit as any)?.revision === "number" ? (caseBeforeInit as any).revision : null,
+                            expectedUpdatedAt: typeof (caseBeforeInit as any)?.updatedAt === "string" ? (caseBeforeInit as any).updatedAt : null,
+                          });
                         }
                       }
                     } catch (e) {

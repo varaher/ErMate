@@ -1,6 +1,6 @@
 import { isLmpApplicable } from "../utils/historyFields";
 import { withCaseSummaryHpi } from "../utils/caseSummaryHpi";
-import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
+import { clearClientOperationId, createIdempotentHeaders, handleAlreadyCompletedOperation } from "../utils/operationId";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import VoiceRecorder from "./shared/VoiceRecorder";
 import { 
@@ -1417,6 +1417,7 @@ export default function CaseSheetView({
         setDischargeSyncStatus("synced");
         return finalizedCase;
       } else {
+        handleAlreadyCompletedOperation(opScope, response.status, resData);
         setDischargeSyncStatus("error");
       }
     } catch (err) {

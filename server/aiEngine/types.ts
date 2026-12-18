@@ -200,6 +200,9 @@ export interface AdapterCallResult {
   inputTokens: number;
   outputTokens: number;
   thoughtTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  cacheReadInputTokens?: number;
   httpStatus?: number;
   latencyMs: number;
 }
@@ -215,6 +218,9 @@ export interface AttemptRecord {
   inputTokens: number;
   outputTokens: number;
   thoughtTokens: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  cacheReadInputTokens?: number;
   estimatedCostInr: number;
   costKnown: boolean;
   promptDigestSha256: string;

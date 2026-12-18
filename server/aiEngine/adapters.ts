@@ -265,15 +265,15 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
     const maxOut = Math.min(params.maxOutputTokens, params.model.maxOutputTokensCap);
 
     if (params.model.preferResponsesApi) {
+      const effectiveEffort = params.effort || params.model.defaultEffort;
+      const reasoningEnabled = Boolean(effectiveEffort && effectiveEffort !== "none");
       const req: any = {
         model: params.model.id,
         input: params.userPrompt,
         max_output_tokens: maxOut,
         ...(params.systemPrompt ? { instructions: params.systemPrompt } : {}),
-        ...(params.model.supportsTemperature ? { temperature: params.temperature } : {}),
-        ...(params.effort || params.model.defaultEffort
-          ? { reasoning: { effort: params.effort || params.model.defaultEffort } }
-          : {}),
+        ...(params.model.supportsTemperature && !reasoningEnabled ? { temperature: params.temperature } : {}),
+        ...(effectiveEffort ? { reasoning: { effort: effectiveEffort } } : {}),
       };
       if (params.jsonSchema && params.model.supportsStructuredSchema) {
         req.text = {
@@ -345,6 +345,8 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
         finishReason: res?.status || "completed",
         inputTokens: Number(res?.usage?.input_tokens || 0),
         outputTokens: Number(res?.usage?.output_tokens || 0),
+        thoughtTokens: Number(res?.usage?.output_tokens_details?.reasoning_tokens || 0),
+        cachedInputTokens: Number(res?.usage?.input_tokens_details?.cached_tokens || 0),
         httpStatus: 200,
         latencyMs,
       };
@@ -401,6 +403,8 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
       finishReason: choice?.finish_reason || "stop",
       inputTokens: Number(completion?.usage?.prompt_tokens || 0),
       outputTokens: Number(completion?.usage?.completion_tokens || 0),
+      thoughtTokens: Number(completion?.usage?.completion_tokens_details?.reasoning_tokens || 0),
+      cachedInputTokens: Number(completion?.usage?.prompt_tokens_details?.cached_tokens || 0),
       httpStatus: 200,
       latencyMs,
     };
@@ -510,16 +514,21 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
     }
 
     const u = msg?.usage || {};
+    const cacheCreationInputTokens = Number(u.cache_creation_input_tokens || 0);
+    const cacheReadInputTokens = Number(u.cache_read_input_tokens || 0);
     const inputTokens =
       Number(u.input_tokens || 0) +
-      Number(u.cache_creation_input_tokens || 0) +
-      Number(u.cache_read_input_tokens || 0);
+      cacheCreationInputTokens +
+      cacheReadInputTokens;
 
     return {
       rawText,
       finishReason: msg?.stop_reason || "end_turn",
       inputTokens,
       outputTokens: Number(u.output_tokens || 0),
+      cachedInputTokens: cacheReadInputTokens,
+      cacheCreationInputTokens,
+      cacheReadInputTokens,
       httpStatus: 200,
       latencyMs,
     };
@@ -647,6 +656,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
         inputTokens: Number(u.total_input_tokens || 0),
         outputTokens: Number(u.total_output_tokens || 0),
         thoughtTokens: Number(u.total_thought_tokens || 0),
+        cachedInputTokens: Number(u.total_cached_tokens || 0),
         httpStatus: 200,
         latencyMs,
       };
@@ -707,6 +717,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       inputTokens: Number(u.promptTokenCount || 0),
       outputTokens: Number(u.candidatesTokenCount || 0),
       thoughtTokens: Number(u.thoughtsTokenCount || 0),
+      cachedInputTokens: Number(u.cachedContentTokenCount || 0),
       httpStatus: 200,
       latencyMs,
     };

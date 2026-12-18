@@ -11,7 +11,7 @@
  */
 import { auth } from "../firebase";
 import type { ClinicalCase } from "../types";
-import { clearClientOperationId, createIdempotentHeaders } from "./operationId";
+import { clearClientOperationId, createIdempotentHeaders, handleAlreadyCompletedOperation } from "./operationId";
 
 const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
@@ -78,7 +78,14 @@ export async function withCaseSummaryHpi<T extends ClinicalCase>(
       signal: ctrl.signal,
     });
     const data: any = await res.json().catch(() => ({}));
-    if (res.ok) clearClientOperationId(opScope);
+    if (res.ok) {
+      clearClientOperationId(opScope);
+    } else {
+      const alreadyDone = handleAlreadyCompletedOperation(opScope, res.status, data);
+      if (alreadyDone.isAlreadyCompleted) {
+        return { case: c, changed: false, reason: alreadyDone.message || "already completed" };
+      }
+    }
     const hpi = text(data?.hpi);
     if (!res.ok || !hpi) return { case: c, changed: false, reason: data?.reason || data?.error || "no HPI returned" };
     if (hpi === text(c.sampleHistory?.hpi)) return { case: c, changed: false, reason: "unchanged" };
