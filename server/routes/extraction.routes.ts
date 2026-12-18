@@ -3,6 +3,7 @@
 // File: server/routes/extraction.routes.ts
 // ============================================================
 
+import { createHash } from 'node:crypto';
 import { Router, type Request, type Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import {
@@ -18,6 +19,168 @@ import { meterCredits } from '../services/creditMeter.ts';
 import { db } from '../../src/lib/firebase-admin.ts';
 import { sanitizeDiagnosticMessage, validateOutboundPayloadNoPhi } from '../aiEngine/privacy.ts';
 const router = Router();
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_REDACTION_METHODS = new Set(['cropped_redacted', 'no_phi_visible', 'deidentified_copy']);
+const MAX_REVIEW_AGE_MS = 15 * 60 * 1000;
+const MAX_FUTURE_SKEW_MS = 2 * 60 * 1000;
+
+export interface HandoverImageDeidentificationReview {
+  reviewedByClinician?: boolean;
+  phiRemovedConfirmed?: boolean;
+  redactionMethod?: string;
+  imageSha256?: string;
+  reviewedAt?: string;
+}
+
+export interface HandoverImageValidationResult {
+  allowed: boolean;
+  mode: 'text_only' | 'image_only_approved' | 'combined_approved_image' | 'blocked';
+  httpStatus?: number;
+  code?: 'EMPTY_INPUT' | 'UNAPPROVED_IMAGE_BLOCKED' | 'IMAGE_ATTESTATION_INVALID' | 'INVALID_IMAGE_MIME';
+  error?: string;
+  imagePreserved: boolean;
+  mimeType?: string;
+}
+
+/**
+ * AI-15 & AI-21: Server-side validation for Handover Quick Paste image transmission.
+ *
+ * Enforces:
+ * 1. Text-only requests proceed directly to the de-identified text pipeline.
+ * 2. Any request with an attached image (image-only OR combined image+text) is BLOCKED
+ *    unless explicit clinician de-identification review is supplied — NEVER silently
+ *    dropping the image to fall through to text.
+ * 3. Client-supplied boolean `imageApprovedForTransmission: true` ALONE is NEVER
+ *    treated as proof of de-identification; requires structured attestation + matching
+ *    SHA-256 hash of the attached image + fresh review timestamp (<= 15 min).
+ */
+export function validateHandoverImageTransmissionRequest(
+  body: {
+    image?: unknown;
+    mimeType?: unknown;
+    rawText?: unknown;
+    imageApprovedForTransmission?: unknown;
+    imageDeidentificationReview?: HandoverImageDeidentificationReview | unknown;
+  },
+  now: Date = new Date()
+): HandoverImageValidationResult {
+  const hasText = typeof body?.rawText === 'string' && body.rawText.trim().length > 0;
+  const hasImage = typeof body?.image === 'string' && body.image.length > 10;
+
+  if (!hasText && !hasImage) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 400,
+      code: 'EMPTY_INPUT',
+      error: 'No text or image provided for handover extraction',
+      imagePreserved: false,
+    };
+  }
+
+  if (!hasImage) {
+    return {
+      allowed: true,
+      mode: 'text_only',
+      imagePreserved: false,
+    };
+  }
+
+  const imageStr = body.image as string;
+  const rawMime = typeof body?.mimeType === 'string' && body.mimeType.trim() ? body.mimeType.trim().toLowerCase() : 'image/jpeg';
+  if (!ALLOWED_IMAGE_MIME_TYPES.has(rawMime)) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 400,
+      code: 'INVALID_IMAGE_MIME',
+      error: 'Unsupported clinical image format. Upload JPEG, PNG, or WebP, or paste de-identified text instead.',
+      imagePreserved: true,
+    };
+  }
+
+  if (body?.imageApprovedForTransmission !== true) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 403,
+      code: 'UNAPPROVED_IMAGE_BLOCKED',
+      error:
+        'Clinical images cannot be sent to external AI without explicit de-identification review. Review and redact patient identifiers, or remove the image and submit de-identified text instead.',
+      imagePreserved: true,
+    };
+  }
+
+  const review =
+    body?.imageDeidentificationReview && typeof body.imageDeidentificationReview === 'object'
+      ? (body.imageDeidentificationReview as HandoverImageDeidentificationReview)
+      : null;
+
+  if (!review) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 403,
+      code: 'IMAGE_ATTESTATION_INVALID',
+      error:
+        'Image approval requires a structured clinician de-identification review bound to the attached image. Please complete the image review checklist or remove the image and enter text instead.',
+      imagePreserved: true,
+    };
+  }
+
+  if (
+    review.reviewedByClinician !== true ||
+    review.phiRemovedConfirmed !== true ||
+    typeof review.redactionMethod !== 'string' ||
+    !ALLOWED_REDACTION_METHODS.has(review.redactionMethod)
+  ) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 403,
+      code: 'IMAGE_ATTESTATION_INVALID',
+      error:
+        'Incomplete image de-identification review. Confirm clinician review, PHI redaction, and redaction method before submitting.',
+      imagePreserved: true,
+    };
+  }
+
+  const reviewedMs = typeof review.reviewedAt === 'string' ? Date.parse(review.reviewedAt) : NaN;
+  const nowMs = now.getTime();
+  if (!Number.isFinite(reviewedMs) || nowMs - reviewedMs > MAX_REVIEW_AGE_MS || reviewedMs - nowMs > MAX_FUTURE_SKEW_MS) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 403,
+      code: 'IMAGE_ATTESTATION_INVALID',
+      error:
+        'Image de-identification review expired. Please review the attached image again before transmitting.',
+      imagePreserved: true,
+    };
+  }
+
+  const expectedSha = createHash('sha256').update(imageStr, 'utf8').digest('hex');
+  const providedSha = typeof review.imageSha256 === 'string' ? review.imageSha256.trim().toLowerCase() : '';
+  if (!/^[a-f0-9]{64}$/.test(providedSha) || providedSha !== expectedSha) {
+    return {
+      allowed: false,
+      mode: 'blocked',
+      httpStatus: 403,
+      code: 'IMAGE_ATTESTATION_INVALID',
+      error:
+        'Image de-identification review does not match the attached image. Please re-review the current image or switch to text-only entry.',
+      imagePreserved: true,
+    };
+  }
+
+  return {
+    allowed: true,
+    mode: hasText ? 'combined_approved_image' : 'image_only_approved',
+    imagePreserved: true,
+    mimeType: rawMime,
+  };
+}
 
 // ── Route 1: Voice dictation → case extraction ────────────────
 // Called after Sarvam transcribes the audio
@@ -58,31 +221,41 @@ router.post(
   requireAuth,
   meterCredits('handover_parse', () => db),
   async (req: AuthRequest, res: Response) => {
-    const { image, mimeType, rawText, doctorName, patientName, imageApprovedForTransmission } = req.body;
+    const {
+      image,
+      mimeType,
+      rawText,
+      doctorName,
+      patientName,
+      imageApprovedForTransmission,
+      imageDeidentificationReview,
+    } = req.body;
 
     const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
     const hasImage = typeof image === 'string' && image.length > 10;
 
-    if (!hasText && !hasImage) {
-      return res.status(400).json({
+    // AI-15 & AI-21: Strict server-side image approval gate (never silently drops attached image)
+    const imgCheck = validateHandoverImageTransmissionRequest({
+      image,
+      mimeType,
+      rawText,
+      imageApprovedForTransmission,
+      imageDeidentificationReview,
+    });
+
+    if (!imgCheck.allowed) {
+      return res.status(imgCheck.httpStatus || 403).json({
         success: false,
-        error: 'No text or image provided for handover extraction',
+        code: imgCheck.code,
+        error: imgCheck.error,
+        imagePreserved: imgCheck.imagePreserved,
+        requiresImageReview: imgCheck.code === 'UNAPPROVED_IMAGE_BLOCKED' || imgCheck.code === 'IMAGE_ATTESTATION_INVALID',
       });
     }
 
-    console.log('[Route] parse-structured — text length:', hasText ? rawText.length : 0, 'hasImage:', hasImage);
+    console.log('[Route] parse-structured — text length:', hasText ? rawText.length : 0, 'hasImage:', hasImage, 'mode:', imgCheck.mode);
 
-    // AI-15: Never transmit unapproved clinical document images to external AI models.
-    if (hasImage && imageApprovedForTransmission !== true) {
-      if (!hasText) {
-        return res.status(403).json({
-          success: false,
-          code: 'UNAPPROVED_IMAGE_BLOCKED',
-          error: 'Clinical images require explicit de-identification approval before external AI processing. Paste de-identified clinical text instead.',
-        });
-      }
-      // Fall through to the de-identified text pipeline without transmitting the image.
-    } else if (hasImage) {
+    if (hasImage) {
       try {
         const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey) {

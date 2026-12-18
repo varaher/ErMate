@@ -36,6 +36,11 @@ import { cleanFragment, repeatsText, splitFragments, hasDocumentedResult, format
 import ShareWhatsAppDialog from "./ShareWhatsAppDialog";
 import { formatHandoverWhatsApp, type HandoverShareRow } from "../utils/whatsappShare";
 import { formatAge } from "../utils/ageLabel";
+import {
+  computeImageSha256Hex,
+  type ImageDeidentificationReview,
+  type ImageRedactionMethod,
+} from "../utils/handoverImageApproval";
 import { 
   Users, ClipboardCopy, FileText, Printer, Plus, Trash2, Edit2, Pencil,
   CheckCircle, HelpCircle, Download, Check, RefreshCw, Layers, LayoutList,
@@ -954,6 +959,13 @@ function HandoverViewInner({
   const [isAiParsing, setIsAiParsing] = useState(false);
   const [handoverImgBase64, setHandoverImgBase64] = useState<string | null>(null);
   const [handoverImgName, setHandoverImgName] = useState<string | null>(null);
+  const [handoverImgMimeType, setHandoverImgMimeType] = useState<string>("image/jpeg");
+  // AI-21: Explicit clinician de-identification review & approval states (never auto-approved)
+  const [imageApprovalOpen, setImageApprovalOpen] = useState(false);
+  const [imgReviewedChecked, setImgReviewedChecked] = useState(false);
+  const [imgPhiRemovedChecked, setImgPhiRemovedChecked] = useState(false);
+  const [imgRedactionMethod, setImgRedactionMethod] = useState<ImageRedactionMethod>("cropped_redacted");
+  const [imageRejectionBanner, setImageRejectionBanner] = useState<string | null>(null);
   const [showScribeMoreMenu, setShowScribeMoreMenu] = useState(false);
   const scribeMoreMenuRef = useRef<HTMLDivElement>(null);
 
@@ -2076,31 +2088,34 @@ function extractLatestVitalsWithTime(
     };
   };
 
-  const handleScribeChatSend = async (textToSend: string, imageBase64: string | null, imageMimeName: string | null) => {
+  const handleScribeChatSend = async (
+    textToSend: string,
+    imageBase64: string | null,
+    imageMimeName: string | null,
+    explicitApproval?: {
+      imageApprovedForTransmission: true;
+      imageDeidentificationReview: ImageDeidentificationReview;
+    }
+  ) => {
     if (!textToSend.trim() && !imageBase64) return;
+
+    // AI-21: Any attached image (image-only OR combined image+text) MUST go through
+    // explicit clinician de-identification review. Never auto-approve or silently drop image.
+    if (imageBase64 && !explicitApproval) {
+      setImgReviewedChecked(false);
+      setImgPhiRemovedChecked(false);
+      setImageRejectionBanner(null);
+      setImageApprovalOpen(true);
+      return;
+    }
 
     const userText = textToSend.trim();
     const currentTimestamp = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 
-    // 1. Create and add User Message to chat
-    const userMsg: ScribeChatMessage = {
-      id: `user-${Date.now()}`,
-      sender: "user",
-      text: userText || undefined,
-      image: imageBase64 || undefined,
-      imageName: imageMimeName || undefined,
-      timestamp: currentTimestamp
-    };
-
-    setChatMessages(prev => [...prev, userMsg]);
     setIsAiParsing(true);
     setAiParseError(null);
     setAiParseSuccessMsg(null);
-
-    // Clear immediate inputs so the user feels the message has "sent"
-    setQpRawNotes("");
-    setHandoverImgBase64(null);
-    setHandoverImgName(null);
+    setImageRejectionBanner(null);
 
     try {
       const extractedMeta = extractPatientNameAndTimestamp(userText);
@@ -2110,13 +2125,52 @@ function extractLatestVitalsWithTime(
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           image: imageBase64,
-          mimeType: "image/jpeg",
+          mimeType: imageBase64 ? (handoverImgMimeType || "image/jpeg") : undefined,
           rawText: userText,
+          imageApprovedForTransmission: explicitApproval?.imageApprovedForTransmission === true,
+          imageDeidentificationReview: explicitApproval?.imageDeidentificationReview,
           doctorName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
           patientName: extractedMeta.name && extractedMeta.name !== "Bed Patient" ? extractedMeta.name : undefined
         })
       });
       const resData = await response.json();
+
+      // AI-21: If server rejects an image or PHI payload, RETAIN text & image for correction/retry
+      // and do NOT fabricate a fallback placeholder card.
+      if (
+        !response.ok &&
+        (response.status === 403 ||
+          response.status === 422 ||
+          resData?.code === "UNAPPROVED_IMAGE_BLOCKED" ||
+          resData?.code === "IMAGE_ATTESTATION_INVALID" ||
+          resData?.code === "INVALID_IMAGE_MIME" ||
+          resData?.code === "PHI_BLOCKED" ||
+          resData?.requiresImageReview)
+      ) {
+        setImageRejectionBanner(
+          resData?.error ||
+            "Clinical image cannot be transmitted without explicit de-identification review. Review/redact identifiers or remove the image and enter text instead."
+        );
+        return;
+      }
+
+      // Submission accepted — record user message and clear composer only after non-blocked response
+      const userMsg: ScribeChatMessage = {
+        id: `user-${Date.now()}`,
+        sender: "user",
+        text: userText || undefined,
+        image: imageBase64 || undefined,
+        imageName: imageMimeName || undefined,
+        timestamp: currentTimestamp
+      };
+      setChatMessages(prev => [...prev, userMsg]);
+      setQpRawNotes("");
+      setHandoverImgBase64(null);
+      setHandoverImgName(null);
+      setImageApprovalOpen(false);
+      setImgReviewedChecked(false);
+      setImgPhiRemovedChecked(false);
+
       if (resData.phiProtected && resData.phiProtected.count > 0) {
         setPhiShieldInfo(resData.phiProtected);
       }
@@ -4579,24 +4633,195 @@ function extractLatestVitalsWithTime(
 
             {/* Chat Input Area */}
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-3">
-              
+
+              {/* AI-21: Rejection / Privacy Notice Banner (retains user text & attached image) */}
+              {imageRejectionBanner && (
+                <div
+                  data-testid="handover-image-rejection-banner"
+                  className="p-3 rounded-xl border border-amber-300 bg-amber-50 dark:bg-amber-950/40 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <div className="flex-1">
+                      <p className="font-bold">Image Transmission Blocked — Your Input Is Preserved</p>
+                      <p className="mt-0.5 leading-relaxed">{imageRejectionBanner}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setImageRejectionBanner(null)}
+                      className="text-amber-700 hover:text-amber-900 p-0.5"
+                      aria-label="Dismiss image notice"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {handoverImgBase64 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImgReviewedChecked(false);
+                          setImgPhiRemovedChecked(false);
+                          setImageApprovalOpen(true);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-[11px]"
+                      >
+                        Review & Redact Image
+                      </button>
+                    )}
+                    {handoverImgBase64 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHandoverImgBase64(null);
+                          setHandoverImgName(null);
+                          setImageRejectionBanner(null);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold text-[11px]"
+                      >
+                        Remove Image & Enter Text Instead
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* AI-21: Explicit Clinician Image De-identification Review Modal */}
+              {imageApprovalOpen && handoverImgBase64 && (
+                <div
+                  data-testid="handover-image-approval-modal"
+                  className="p-4 rounded-xl border-2 border-indigo-300 dark:border-indigo-700 bg-indigo-50/70 dark:bg-slate-900 space-y-3 shadow-sm"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-600" />
+                        Clinical Image De-identification Review Required
+                      </h4>
+                      <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+                        Raw case sheet photos may contain patient names, UHIDs, phone numbers, or hospital labels and cannot be sent automatically. Confirm that identifiers are cropped/redacted, or switch to safe text-only entry.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-3 p-2 bg-white dark:bg-slate-950 rounded-lg border border-slate-200 dark:border-slate-800">
+                    <img
+                      src={`data:${handoverImgMimeType || "image/jpeg"};base64,${handoverImgBase64}`}
+                      alt="Attached clinical document preview"
+                      className="w-16 h-16 object-cover rounded border"
+                    />
+                    <div className="text-[11px] space-y-1 flex-1 min-w-0">
+                      <p className="font-bold text-slate-800 dark:text-slate-200 truncate">{handoverImgName || "clinical_document.jpg"}</p>
+                      <label className="block text-[10px] font-semibold text-slate-500">
+                        De-identification method:
+                        <select
+                          value={imgRedactionMethod}
+                          onChange={(e) => setImgRedactionMethod(e.target.value as ImageRedactionMethod)}
+                          className="mt-1 block w-full rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 py-1 text-[11px] text-slate-800 dark:text-slate-100"
+                        >
+                          <option value="cropped_redacted">Identifiers cropped or blacked out</option>
+                          <option value="no_phi_visible">No patient or hospital identifiers visible</option>
+                          <option value="deidentified_copy">Manually de-identified copy</option>
+                        </select>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 text-[11px] text-slate-800 dark:text-slate-200">
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={imgReviewedChecked}
+                        onChange={(e) => setImgReviewedChecked(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>I have inspected this image directly before sending.</span>
+                    </label>
+                    <label className="flex items-start gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={imgPhiRemovedChecked}
+                        onChange={(e) => setImgPhiRemovedChecked(e.target.checked)}
+                        className="mt-0.5"
+                      />
+                      <span>Patient name, UHID/MRN, phone number, Aadhaar, and hospital identifiers are removed or absent.</span>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={!imgReviewedChecked || !imgPhiRemovedChecked || isAiParsing}
+                      onClick={async () => {
+                        if (!handoverImgBase64 || !imgReviewedChecked || !imgPhiRemovedChecked) return;
+                        const sha = await computeImageSha256Hex(handoverImgBase64);
+                        const review: ImageDeidentificationReview = {
+                          reviewedByClinician: true,
+                          phiRemovedConfirmed: true,
+                          redactionMethod: imgRedactionMethod,
+                          imageSha256: sha,
+                          reviewedAt: new Date().toISOString(),
+                        };
+                        setImageApprovalOpen(false);
+                        await handleScribeChatSend(qpRawNotes, handoverImgBase64, handoverImgName, {
+                          imageApprovedForTransmission: true,
+                          imageDeidentificationReview: review,
+                        });
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-[11px]"
+                    >
+                      Approve & Send Redacted Image
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setHandoverImgBase64(null);
+                        setHandoverImgName(null);
+                        setImageApprovalOpen(false);
+                        setImgReviewedChecked(false);
+                        setImgPhiRemovedChecked(false);
+                        if (qpRawNotes.trim()) {
+                          handleScribeChatSend(qpRawNotes, null, null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-[11px]"
+                    >
+                      {qpRawNotes.trim() ? "Remove Image & Send Text Only" : "Remove Image & Enter Text Instead"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setImageApprovalOpen(false);
+                        setImgReviewedChecked(false);
+                        setImgPhiRemovedChecked(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-200/60 dark:hover:bg-slate-800 font-semibold text-[11px]"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Media Thumbnail Indicator */}
               {handoverImgBase64 && (
                 <div className="flex items-center gap-2 p-1.5 bg-slate-50 dark:bg-slate-900 rounded-xl border max-w-xs">
                   <img 
-                    src={`data:image/jpeg;base64,${handoverImgBase64}`} 
+                    src={`data:${handoverImgMimeType || "image/jpeg"};base64,${handoverImgBase64}`} 
                     alt="Ready upload thumbnail" 
                     className="w-10 h-10 object-cover rounded-lg border shadow-3xs" 
                   />
                   <div className="flex-1 min-w-0 text-[10px]">
                     <p className="text-slate-700 dark:text-slate-300 font-bold truncate">{handoverImgName || "casesheet_image.jpg"}</p>
-                    <p className="text-slate-400">Attached for Scribe OCR Analysis</p>
+                    <p className="text-amber-600 dark:text-amber-400">Requires de-identification review before send</p>
                   </div>
                   <button 
                     type="button"
                     onClick={() => {
                       setHandoverImgBase64(null);
                       setHandoverImgName(null);
+                      setImageApprovalOpen(false);
+                      setImageRejectionBanner(null);
                     }}
                     className="text-red-500 hover:text-red-700 p-1 font-bold"
                   >
@@ -4651,6 +4876,11 @@ function extractLatestVitalsWithTime(
                       const file = e.target.files?.[0];
                       if (file) {
                         setHandoverImgName(file.name);
+                        setHandoverImgMimeType(file.type || "image/jpeg");
+                        setImageRejectionBanner(null);
+                        setImageApprovalOpen(false);
+                        setImgReviewedChecked(false);
+                        setImgPhiRemovedChecked(false);
                         const reader = new FileReader();
                         reader.onloadend = () => {
                           const base64String = reader.result?.toString().split(",")[1];

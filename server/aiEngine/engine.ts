@@ -268,6 +268,8 @@ export async function executeClinicalAiTask<T = any>(
   let totalCostInr = 0;
   let lastErrorCode: AdapterErrorCode = "PROVIDER_ERROR";
   let lastSafeError = "Clinical AI is temporarily unavailable. Manual clinical documentation remains active.";
+  let lastMissingFacts: string[] = [];
+  let lastClarificationRequired = false;
 
   const permittedSpecs = [];
   for (const modelId of candidateLadder) {
@@ -398,6 +400,8 @@ export async function executeClinicalAiTask<T = any>(
             promptDigestSha256,
           });
           lastErrorCode = "CLINICAL_VALIDATION_FAILED";
+          lastMissingFacts = validation.missingDocumentedFacts || [];
+          lastClarificationRequired = Boolean(validation.clarificationRequired);
           lastSafeError = sanitizeDiagnosticMessage(
             `AI output failed clinical safety validation: ${validation.errors[0]}`
           );
@@ -431,6 +435,8 @@ export async function executeClinicalAiTask<T = any>(
           mode,
           verificationStatus,
           requiresClinicianReview: requiresReview,
+          clarificationRequired: Boolean(validation.clarificationRequired),
+          missingDocumentedFacts: validation.missingDocumentedFacts || [],
           sourceCorrections: validation.sourceCorrections || [],
           data: validation.sanitizedData as T,
           rawText: res.rawText,
@@ -518,6 +524,8 @@ export async function executeClinicalAiTask<T = any>(
     mode,
     verificationStatus,
     requiresClinicianReview: true,
+    clarificationRequired: lastClarificationRequired,
+    missingDocumentedFacts: lastMissingFacts,
     sourceCorrections: [],
     deidentifiedSource: scrubbed,
     promptDigestSha256,

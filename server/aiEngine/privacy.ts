@@ -152,9 +152,31 @@ export function sanitizeClinicalAiContext(raw?: ClinicalAiContext | Record<strin
   } else if (raw.patientAgeYears === null) {
     ctx.patientAgeYears = null;
   }
+  if (typeof raw.patientAgeMonths === "number" && Number.isFinite(raw.patientAgeMonths) && raw.patientAgeMonths >= 0 && raw.patientAgeMonths <= 1560) {
+    ctx.patientAgeMonths = raw.patientAgeMonths;
+  } else if (raw.patientAgeMonths === null) {
+    ctx.patientAgeMonths = null;
+  }
+  if (typeof raw.patientAgeDays === "number" && Number.isFinite(raw.patientAgeDays) && raw.patientAgeDays >= 0 && raw.patientAgeDays <= 47450) {
+    ctx.patientAgeDays = raw.patientAgeDays;
+  } else if (raw.patientAgeDays === null) {
+    ctx.patientAgeDays = null;
+  }
 
   if (raw.patientAgeUnit && ["years", "months", "days", "weeks"].includes(String(raw.patientAgeUnit))) {
     ctx.patientAgeUnit = raw.patientAgeUnit;
+  }
+
+  if (raw.establishedDemographics && typeof raw.establishedDemographics === "object") {
+    const ed = raw.establishedDemographics;
+    ctx.establishedDemographics = {
+      age: typeof ed.age === "number" && Number.isFinite(ed.age) && ed.age >= 0 && ed.age <= 130 ? ed.age : ed.age === null ? null : undefined,
+      ageMonths: typeof ed.ageMonths === "number" && Number.isFinite(ed.ageMonths) && ed.ageMonths >= 0 && ed.ageMonths <= 1560 ? ed.ageMonths : ed.ageMonths === null ? null : undefined,
+      ageDays: typeof ed.ageDays === "number" && Number.isFinite(ed.ageDays) && ed.ageDays >= 0 && ed.ageDays <= 47450 ? ed.ageDays : ed.ageDays === null ? null : undefined,
+      ageUnit: ed.ageUnit && ["years", "months", "days", "weeks"].includes(String(ed.ageUnit)) ? ed.ageUnit : undefined,
+      sex: ed.sex !== undefined ? boundedRawToken(ed.sex, 24) : undefined,
+      weightKg: typeof ed.weightKg === "number" && Number.isFinite(ed.weightKg) && ed.weightKg > 0 && ed.weightKg <= 400 ? ed.weightKg : ed.weightKg === null ? null : undefined,
+    };
   }
 
   if (typeof raw.isPediatric === "boolean") ctx.isPediatric = raw.isPediatric;
@@ -166,8 +188,7 @@ export function sanitizeClinicalAiContext(raw?: ClinicalAiContext | Record<strin
   if (typeof raw.hasExplicitConfirmation === "boolean") ctx.hasExplicitConfirmation = raw.hasExplicitConfirmation;
   if (typeof raw.allowVisionImage === "boolean") ctx.allowVisionImage = raw.allowVisionImage;
   if (typeof raw.imageApprovedForTransmission === "boolean") ctx.imageApprovedForTransmission = raw.imageApprovedForTransmission;
-  if (typeof raw.geminiNeonQuotaConfirmed === "boolean") ctx.geminiNeonQuotaConfirmed = raw.geminiNeonQuotaConfirmed;
-  if (typeof raw.benchmarkGateApproved === "boolean") ctx.benchmarkGateApproved = raw.benchmarkGateApproved;
+  // Server-controlled model gates (geminiNeonQuotaConfirmed, benchmarkGateApproved) are deliberately NEVER accepted from request context.
 
   // Kept locally ONLY for scrubbing and outbound leak checks — never forwarded externally
   if (raw.patientName !== undefined) ctx.patientName = boundedRawToken(raw.patientName, 120);
@@ -180,6 +201,7 @@ export function sanitizeClinicalAiContext(raw?: ClinicalAiContext | Record<strin
       if (!sp || typeof sp !== "object" || typeof sp.sourceText !== "string") continue;
       list.push({
         id: typeof sp.id === "string" ? sp.id.trim().slice(0, 64) : undefined,
+        caseId: typeof sp.caseId === "string" ? sp.caseId.trim().slice(0, 64) : undefined,
         bedNo: typeof sp.bedNo === "string" ? sp.bedNo.trim().slice(0, 24) : undefined,
         eligible: typeof sp.eligible === "boolean" ? sp.eligible : true,
         sourceText: deidentifyText(sp.sourceText.slice(0, 8000)).deidentified,

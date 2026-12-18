@@ -887,24 +887,27 @@ export function extractSourceAge(sourceText: string): ParsedSourceAge | null {
   const s = String(sourceText || "");
 
   // Neonatal / days (e.g., "5dM", "5dF", "5-day-old", "5 days old", "Day 5 newborn")
-  let m = s.match(/\b(\d{1,2})\s*(?:-?\s*days?\s*old|d\s*[mf]\b|d\s+old\b)/i);
+  let m = s.match(/\b(\d{1,4})\s*(?:-?\s*days?\s*old|d\s*[mf]\b|d\s+old\b)/i);
   if (m) {
     const v = parseInt(m[1], 10);
-    return { value: v, unit: "days", ageYearsApprox: v / 365, isPediatric: true };
+    const approxYears = v / 365.25;
+    return { value: v, unit: "days", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
   // Weeks (e.g., "3-week-old", "3 weeks old", "3wM")
-  m = s.match(/\b(\d{1,2})\s*(?:-?\s*weeks?\s*old|w\s*[mf]\b|wks?\s*old\b)/i);
+  m = s.match(/\b(\d{1,3})\s*(?:-?\s*weeks?\s*old|w\s*[mf]\b|wks?\s*old\b)/i);
   if (m) {
     const v = parseInt(m[1], 10);
-    return { value: v, unit: "weeks", ageYearsApprox: v / 52, isPediatric: true };
+    const approxYears = v / 52.1429;
+    return { value: v, unit: "weeks", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
-  // Months (e.g., "4moF", "4-month-old", "4 months old", "6 mo infant")
-  m = s.match(/\b(\d{1,2})\s*(?:-?\s*months?\s*old|mos?\s*[mf]\b|mo\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?)/i);
+  // Months (e.g., "4moF", "4-month-old", "4 months old", "6 mo infant", "216 months")
+  m = s.match(/\b(\d{1,3})\s*(?:-?\s*months?\s*old|months?\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?|mos?\s*[mf]\b|mo\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?)/i);
   if (m) {
     const v = parseInt(m[1], 10);
-    return { value: v, unit: "months", ageYearsApprox: v / 12, isPediatric: true };
+    const approxYears = v / 12;
+    return { value: v, unit: "months", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
   // Years (e.g., "6yo", "6 y/o", "6-year-old", "54M", "54/F", "Age: 54")
@@ -954,11 +957,32 @@ function checkDemographicsAndPediatricSafety(
   const sourceWeightKg = srcWeights.length > 0 ? srcWeights[0] : null;
 
   // NEVER infer adulthood from model output to bypass pediatric restrictions!
+  // Established numeric age in context uses locked 0–16 inclusive pediatric cutoff.
+  const establishedYears =
+    typeof context?.establishedDemographics?.age === "number" && Number.isFinite(context.establishedDemographics.age)
+      ? context.establishedDemographics.ageUnit === "months"
+        ? Math.floor(context.establishedDemographics.age / 12)
+        : context.establishedDemographics.ageUnit === "weeks"
+        ? Math.floor(context.establishedDemographics.age / 52.1429)
+        : context.establishedDemographics.ageUnit === "days"
+        ? Math.floor(context.establishedDemographics.age / 365.25)
+        : context.establishedDemographics.age
+      : typeof context?.patientAgeYears === "number" && Number.isFinite(context.patientAgeYears)
+      ? context.patientAgeUnit === "months"
+        ? Math.floor(context.patientAgeYears / 12)
+        : context.patientAgeUnit === "weeks"
+        ? Math.floor(context.patientAgeYears / 52.1429)
+        : context.patientAgeUnit === "days"
+        ? Math.floor(context.patientAgeYears / 365.25)
+        : context.patientAgeYears
+      : null;
+
   const ctxPed =
-    context?.isPediatric === true ||
-    (context?.patientAgeUnit != null && context.patientAgeUnit !== "years") ||
-    (typeof context?.patientAgeYears === "number" && context.patientAgeYears <= 16);
-  const effectiveIsPediatric = ctxPed || (srcAge ? srcAge.isPediatric : false);
+    establishedYears !== null
+      ? establishedYears >= 0 && establishedYears <= 16
+      : context?.isPediatric === true ||
+        (context?.patientAgeUnit != null && context.patientAgeUnit !== "years");
+  const effectiveIsPediatric = establishedYears !== null ? ctxPed : ctxPed || (srcAge ? srcAge.isPediatric : false);
 
   const demo = outputObj?.demographics;
   if (demo && typeof demo === "object") {
@@ -1124,6 +1148,326 @@ function checkNegativeFindingsAndAllergyPreservation(sourceText: string, outputO
   return errors;
 }
 
+// ── AI-18: Clinical Extraction Completeness Verification ────────────────────
+
+interface CompletenessCheckResult {
+  missingFacts: string[];
+  errors: string[];
+}
+
+function collectOutputTextLower(outputObj: any): string {
+  return collectStrings(outputObj)
+    .concat(
+      outputObj && typeof outputObj === "object"
+        ? JSON.stringify(outputObj)
+            .replace(/[{}\[\]"]/g, " ")
+            .replace(/,/g, " ")
+        : ""
+    )
+    .join(" ")
+    .toLowerCase();
+}
+
+function outputHasNumericVital(outputObj: any, param: "hr" | "rr" | "spo2" | "temp" | "grbs" | "gcs", valStr: string): boolean {
+  const v = outputObj?.vitals || {};
+  const ps = outputObj?.primarySurvey || {};
+  const candidates: unknown[] = [v[param]];
+  if (param === "hr") candidates.push(ps?.circulation?.hr);
+  if (param === "rr") candidates.push(ps?.breathing?.rr);
+  if (param === "spo2") candidates.push(ps?.breathing?.spo2);
+  if (param === "temp") candidates.push(ps?.exposure?.temp);
+  if (param === "grbs") candidates.push(ps?.disability?.grbs);
+  if (param === "gcs") candidates.push(ps?.disability?.gcs, ps?.disability?.gcsTotal);
+  if (Array.isArray(outputObj?.vitalsHistory)) {
+    for (const vh of outputObj.vitalsHistory) {
+      if (vh && typeof vh === "object") candidates.push(vh[param]);
+    }
+  }
+  const targetNum = parseFloat(valStr);
+  for (const c of candidates) {
+    if (c === null || c === undefined || c === "") continue;
+    const cs = String(c).toLowerCase();
+    if (cs.includes(valStr.toLowerCase())) return true;
+    const cn = parseFloat(cs.replace(/[^0-9.\-]/g, ""));
+    if (Number.isFinite(targetNum) && Number.isFinite(cn) && Math.abs(cn - targetNum) < 0.05) return true;
+  }
+  return false;
+}
+
+function outputHasBpVital(outputObj: any, bpPair: string): boolean {
+  const v = outputObj?.vitals || {};
+  const ps = outputObj?.primarySurvey || {};
+  const norm = bpPair.replace(/\s+/g, "");
+  const candidates: string[] = [];
+  if (v.bp != null) candidates.push(String(v.bp).replace(/\s+/g, ""));
+  if (ps?.circulation?.bp != null) candidates.push(String(ps.circulation.bp).replace(/\s+/g, ""));
+  if (ps?.circulation?.sbp != null && ps?.circulation?.dbp != null) {
+    candidates.push(`${ps.circulation.sbp}/${ps.circulation.dbp}`.replace(/\s+/g, ""));
+  }
+  if (Array.isArray(outputObj?.vitalsHistory)) {
+    for (const vh of outputObj.vitalsHistory) {
+      if (vh?.bp != null) candidates.push(String(vh.bp).replace(/\s+/g, ""));
+    }
+  }
+  return candidates.some((c) => c.includes(norm));
+}
+
+/**
+ * AI-18: Source-to-output completeness check across explicitly documented clinical domains:
+ *  1. Symptoms and duration
+ *  2. Positive & negative clinical findings
+ *  3. Allergies (reinforced with AI-14)
+ *  4. Demographics (age/sex/weight)
+ *  5. Vitals (HR, BP, RR, SpO2, Temp, GRBS, GCS) + observation times + O2 delivery
+ *  6. Investigation results & pending investigations
+ *  7. Medication names, doses, routes, times & status
+ *  8. Procedures & complications
+ *  9. Diagnosis, differential diagnosis & uncertainty
+ * 10. Treatment plans & disposition
+ *
+ * Never rejects legitimate empty fields when those facts were NOT documented in source.
+ */
+export function checkClinicalExtractionCompleteness(
+  sourceText: string,
+  outputObj: any
+): CompletenessCheckResult {
+  const missingFacts: string[] = [];
+  const errors: string[] = [];
+  const s = String(sourceText || "");
+  if (!s.trim()) return { missingFacts, errors };
+
+  const outTextLower = collectOutputTextLower(outputObj);
+
+  // 1. Documented vitals (HR, BP, RR, SpO2, Temp, GRBS, GCS)
+  const hrRe = /\b(?:hr|heart\s*rate|pulse|pr)\s*[:=]?\s*(\d{2,3})\b/gi;
+  let m: RegExpExecArray | null;
+  while ((m = hrRe.exec(s)) !== null) {
+    if (!outputHasNumericVital(outputObj, "hr", m[1])) {
+      missingFacts.push(`vital HR ${m[1]}`);
+    }
+  }
+
+  const bpRe = /\b(?:bp|blood\s*pressure)\s*[:=]?\s*(\d{2,3}\s*\/\s*\d{2,3})\b/gi;
+  while ((m = bpRe.exec(s)) !== null) {
+    const bp = m[1].replace(/\s+/g, "");
+    if (!outputHasBpVital(outputObj, bp)) {
+      missingFacts.push(`vital BP ${bp}`);
+    }
+  }
+
+  const rrRe = /\b(?:rr|resp(?:iratory)?\s*rate)\s*[:=]?\s*(\d{1,2})\b/gi;
+  while ((m = rrRe.exec(s)) !== null) {
+    if (!outputHasNumericVital(outputObj, "rr", m[1])) {
+      missingFacts.push(`vital RR ${m[1]}`);
+    }
+  }
+
+  const spo2Re = /\b(?:spo2|o2\s*sat|saturation)\s*[:=]?\s*(\d{2,3})\s*%?/gi;
+  while ((m = spo2Re.exec(s)) !== null) {
+    if (!outputHasNumericVital(outputObj, "spo2", m[1])) {
+      missingFacts.push(`vital SpO2 ${m[1]}%`);
+    }
+  }
+
+  const tempRe = /\b(?:temp(?:erature)?|t)\s*[:=]?\s*(\d{2,3}(?:\.\d)?)\s*(?:°?\s*[fc])?\b/gi;
+  while ((m = tempRe.exec(s)) !== null) {
+    const tv = parseFloat(m[1]);
+    if (tv >= 32 && tv <= 110 && !outputHasNumericVital(outputObj, "temp", m[1])) {
+      missingFacts.push(`vital Temp ${m[1]}`);
+    }
+  }
+
+  const grbsRe = /\b(?:grbs|rbs|cbs|blood\s*sugar)\s*[:=]?\s*(\d{2,4})\b/gi;
+  while ((m = grbsRe.exec(s)) !== null) {
+    if (!outputHasNumericVital(outputObj, "grbs", m[1])) {
+      missingFacts.push(`vital GRBS ${m[1]}`);
+    }
+  }
+
+  const gcsRe = /\bgcs\s*[:=]?\s*(\d{1,2}(?:\s*\/\s*15)?|e\d\s*v\d\s*m\d)\b/gi;
+  while ((m = gcsRe.exec(s)) !== null) {
+    const gVal = m[1].replace(/\s+/g, "");
+    if (!outputHasNumericVital(outputObj, "gcs", gVal) && !outTextLower.includes(gVal.toLowerCase())) {
+      missingFacts.push(`vital GCS ${gVal}`);
+    }
+  }
+
+  // 2. Explicit observation time attached to vitals clause (e.g. "At 10:15 BP 90/60", "BP 90/60 at 10:15")
+  const vitalClauses = splitClinicalClauses(s);
+  for (const clause of vitalClauses) {
+    const hasVitalInClause = /\b(?:hr|bp|rr|spo2|temp|grbs|gcs|vitals?)\b/i.test(clause);
+    if (!hasVitalInClause) continue;
+    const timeMatch = clause.match(/\b(?:at|@)\s*(\d{1,2}:\d{2}(?:\s*(?:am|pm))?)\b/i);
+    if (timeMatch) {
+      const clock = timeMatch[1].trim().toLowerCase();
+      const shortClock = clock.replace(/\s*(?:am|pm)$/i, "");
+      if (!outTextLower.includes(shortClock)) {
+        missingFacts.push(`vital observation time ${timeMatch[1].trim()}`);
+      }
+    }
+  }
+
+  // 3. Symptom duration explicitly documented (e.g. "fever for 3 days", "chest pain x 2 hours", "dyspnea since 4 days")
+  const durRe = /\b(fever|chest\s+pain|chest\s+tightness|dyspnea|shortness\s+of\s+breath|cough|vomiting|headache|abdominal\s+pain|diarrhea|diarrhoea|loose\s+stools|weakness|dizziness|giddiness|pain)\s+(?:for|x|×|since|of)\s+(\d{1,3}\s*(?:min(?:ute)?s?|hrs?|hours?|days?|weeks?|wks?|months?|mos?))\b/gi;
+  while ((m = durRe.exec(s)) !== null) {
+    const numMatch = m[2].match(/\d+/);
+    const unitMatch = m[2].match(/[a-z]+/i);
+    const numStr = numMatch ? numMatch[0] : "";
+    const unitRoot = unitMatch ? unitMatch[0].toLowerCase().slice(0, 1) : "";
+    const hasDur =
+      outTextLower.includes(m[2].toLowerCase()) ||
+      (numStr && unitRoot && new RegExp(`\\b${escRe(numStr)}\\s*${escRe(unitRoot)}`, "i").test(outTextLower));
+    if (!hasDur) {
+      missingFacts.push(`symptom duration "${m[1]} ${m[2]}"`);
+    }
+  }
+
+  // 4. Explicit positive clinical exam findings
+  const positiveFindings: Array<{ label: string; re: RegExp; negRe: RegExp; outRe: RegExp }> = [
+    { label: "wheeze", re: /\bwheez(?:e|ing)\b/i, negRe: /\b(?:no|without|absent|denies)\s+(?:bilateral\s+)?wheez/i, outRe: /\bwheez/i },
+    { label: "crepitations/crackles", re: /\b(?:crepitations?|crepts|crackles)\b/i, negRe: /\b(?:no|without|absent)\s+(?:basal\s+)?(?:crepitations?|crepts|crackles)/i, outRe: /\b(?:crepitations?|crepts|crackles)/i },
+    { label: "guarding/rigidity", re: /\b(?:guarding|rigidity)\b/i, negRe: /\b(?:no|without|absent)\s+(?:guarding|rigidity)/i, outRe: /\b(?:guarding|rigidity)/i },
+    { label: "murmur", re: /\bmurmur\b/i, negRe: /\b(?:no|without|absent)\s+(?:audible\s+)?murmur/i, outRe: /\bmurmur\b/i },
+    { label: "neck stiffness", re: /\bneck\s+stiffness\b/i, negRe: /\b(?:no|without|absent)\s+neck\s+stiffness/i, outRe: /\bneck\s+stiffness\b/i },
+    { label: "hemiparesis", re: /\bhemiparesis\b/i, negRe: /\b(?:no|without|absent)\s+hemiparesis/i, outRe: /\bhemiparesis\b/i },
+    { label: "cyanosis", re: /\bcyanosis\b/i, negRe: /\b(?:no|without|absent)\s+cyanosis/i, outRe: /\bcyanosis\b/i },
+  ];
+  for (const pf of positiveFindings) {
+    if (pf.re.test(s) && !pf.negRe.test(s) && !pf.outRe.test(outTextLower)) {
+      missingFacts.push(`positive exam finding "${pf.label}"`);
+    }
+  }
+
+  // 5. Explicitly documented investigation results & pending investigations
+  const labResultRe = /\b(troponin(?:\s*[it])?|lactate|hb|hemoglobin|haemoglobin|wbc|tlc|platelets?|creatinine|urea|potassium|k\+|sodium|na\+|bilirubin|d-?dimer|bnp|crp|procalcitonin|inr)\s*[:=]?\s*([<>]?\s*\d+(?:\.\d+)?)\b/gi;
+  while ((m = labResultRe.exec(s)) !== null) {
+    const labName = m[1].trim().toLowerCase();
+    const labVal = m[2].replace(/\s+/g, "");
+    const labRoot = labName.split(/\s+/)[0].replace(/\+$/, "");
+    const hasLab = outTextLower.includes(labRoot) && outTextLower.includes(labVal.toLowerCase());
+    if (!hasLab) {
+      missingFacts.push(`investigation result "${m[1].trim()} ${labVal}"`);
+    }
+  }
+
+  const pendingInvRe = /\b(blood\s+cultures?|urine\s+cultures?|sputum\s+cultures?|troponin(?:\s*[it])?|ct\s+(?:brain|head|chest|abdomen|pa)|cxr|chest\s+x-?ray|x-?ray|echo|ecg|cbc|lft|rft|abg|vbg|mri|usg)\s+(?:is\s+|are\s+)?(pending|ordered|awaited|sent|planned)\b/gi;
+  while ((m = pendingInvRe.exec(s)) !== null) {
+    const invToken = m[1].trim().toLowerCase();
+    const firstWord = invToken.split(/\s+/)[0];
+    if (!outTextLower.includes(invToken) && !outTextLower.includes(firstWord)) {
+      missingFacts.push(`pending investigation "${m[1].trim()} ${m[2]}"`);
+    }
+  }
+
+  // 6. Documented medications: dose, route, time when explicitly given/ordered in source
+  const medEventRe = /\b(?:given|administered|started|inj\.?|tab\.?|cap\.?|syp\.?)\s+(?:(?:inj\.?|tab\.?|cap\.?|syp\.?)\s+)?([A-Za-z][A-Za-z0-9-]{2,24})\s+(\d+(?:\.\d+)?\s*(?:mg|mcg|g|gm|ml|units?|iu))\s+(iv|im|po|sc|subcut|sl|neb|pr|topical)\b(?:\s+(?:given|administered|stat)?\s*(?:at|@)\s*(\d{1,2}:\d{2}(?:\s*(?:am|pm))?))?/gi;
+  while ((m = medEventRe.exec(s)) !== null) {
+    const drug = m[1].trim();
+    const dose = m[2].trim();
+    const route = m[3].trim();
+    const time = m[4]?.trim();
+    if (/^(?:patient|presented|history|normal|stable|hours?|days?)$/i.test(drug)) continue;
+    const drugLower = drug.toLowerCase();
+    const doseNum = (dose.match(/\d+(?:\.\d+)?/) || [""])[0];
+    if (!outTextLower.includes(drugLower)) {
+      missingFacts.push(`medication "${drug} ${dose} ${route}"`);
+    } else {
+      if (doseNum && !outTextLower.includes(doseNum)) {
+        missingFacts.push(`medication dose "${dose}" for ${drug}`);
+      }
+      if (!new RegExp(`\\b${escRe(route)}\\b`, "i").test(outTextLower)) {
+        missingFacts.push(`medication route "${route}" for ${drug}`);
+      }
+      if (time) {
+        const shortTime = time.toLowerCase().replace(/\s*(?:am|pm)$/i, "");
+        if (!outTextLower.includes(shortTime)) {
+          missingFacts.push(`medication time "${time}" for ${drug}`);
+        }
+      }
+    }
+  }
+
+  // 7. Documented procedures & complications
+  const procPatterns: Array<{ label: string; re: RegExp; outRe: RegExp }> = [
+    { label: "intubation", re: /\b(?:intubat(?:ed|ion)|ett\s+inserted)\b/i, outRe: /\b(?:intubat|ett)\b/i },
+    { label: "central line", re: /\bcentral\s+(?:line|venous\s+catheter|access)\b/i, outRe: /\bcentral\s+(?:line|venous|access)|cvc\b/i },
+    { label: "chest tube / ICD", re: /\b(?:chest\s+tube|intercostal\s+drain|icd\s+insert(?:ed|ion))\b/i, outRe: /\b(?:chest\s+tube|intercostal\s+drain|icd)\b/i },
+    { label: "lumbar puncture", re: /\blumbar\s+puncture\b/i, outRe: /\b(?:lumbar\s+puncture|\blp\b)/i },
+    { label: "Foley catheter", re: /\bfoley(?:'?s)?\s+catheter\b/i, outRe: /\bfoley/i },
+    { label: "cardioversion", re: /\bcardioversion\b/i, outRe: /\bcardioversion\b/i },
+    { label: "defibrillation", re: /\bdefibrillat(?:ed|ion)\b/i, outRe: /\bdefibrillat/i },
+  ];
+  for (const proc of procPatterns) {
+    if (proc.re.test(s) && !proc.outRe.test(outTextLower)) {
+      missingFacts.push(`procedure "${proc.label}"`);
+    }
+  }
+  const compMatch = s.match(/\bcomplicated\s+by\s+([^.;\n]{3,60})/i);
+  if (compMatch) {
+    const compTokens = compMatch[1]
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.length >= 4 && !["with", "transient", "mild", "some", "post"].includes(t));
+    if (compTokens.length > 0 && !compTokens.some((tok) => outTextLower.includes(tok))) {
+      missingFacts.push(`procedure complication "${compMatch[1].trim()}"`);
+    }
+  }
+
+  // 8. Explicit diagnosis / differential diagnosis / uncertainty
+  const dxHeaderMatch = s.match(/\b(?:imp|impression|diagnosis|dx)\s*[:=-]\s*([^.\n]{2,100})/i);
+  if (dxHeaderMatch) {
+    const dxPhrase = dxHeaderMatch[1].trim();
+    const dxTokens = dxPhrase
+      .toLowerCase()
+      .replace(/[^a-z0-9\s-]/g, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 2 && !["suspected", "possible", "probable", "likely", "rule", "out", "the", "and", "for", "with"].includes(t));
+    const anyDxPresent = dxTokens.some((t) => new RegExp(`\\b${escRe(t)}\\b`, "i").test(outTextLower));
+    if (dxTokens.length > 0 && !anyDxPresent) {
+      missingFacts.push(`diagnosis "${dxPhrase}"`);
+    }
+  }
+
+  const ddMatch = s.match(/\b(?:d\/d|differentials?|r\/o|rule\s+out)\s*[:=-]?\s*([A-Za-z][A-Za-z0-9\s/-]{1,40})/i);
+  if (ddMatch) {
+    const ddPhrase = ddMatch[1].split(/[.,;\n]/)[0].trim();
+    const ddTok = ddPhrase.toLowerCase().split(/\s+/).find((t) => t.length >= 2 && !["the", "and", "for", "with"].includes(t));
+    if (ddTok && !new RegExp(`\\b${escRe(ddTok)}\\b`, "i").test(outTextLower)) {
+      missingFacts.push(`differential diagnosis "${ddPhrase}"`);
+    }
+  }
+
+  // 9. Explicit treatment plan & disposition
+  const planHeaderMatch = s.match(/\bplan\s*[:=-]\s*([^.\n]{3,100})/i);
+  if (planHeaderMatch) {
+    const planPhrase = planHeaderMatch[1].trim();
+    const planTokens = planPhrase
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !["for", "the", "and", "with", "plan", "patient"].includes(t));
+    if (planTokens.length > 0 && !planTokens.some((t) => outTextLower.includes(t))) {
+      missingFacts.push(`plan/disposition "${planPhrase}"`);
+    }
+  }
+
+  const dispMatch = s.match(/\b(admit(?:ted)?\s+to\s+(?:icu|micu|ccu|picu|nicu|ward)|discharged\s+home|lama|dama|referred\s+to\s+[A-Za-z0-9\s]{2,30})\b/i);
+  if (dispMatch) {
+    const dispCore = dispMatch[1].toLowerCase().split(/\s+/).filter((t) => t.length >= 3 && !["for", "the", "and"].includes(t));
+    if (dispCore.length > 0 && !dispCore.some((t) => outTextLower.includes(t))) {
+      missingFacts.push(`disposition "${dispMatch[1].trim()}"`);
+    }
+  }
+
+  if (missingFacts.length > 0) {
+    errors.push(
+      `AI-18 incomplete extraction: explicitly documented source fact(s) omitted (${missingFacts.join(", ")}). Clinician review required.`
+    );
+  }
+
+  return { missingFacts, errors };
+}
+
 // ── Task 1: Case Sheet & MATE Clinical Extraction Validator ─────────────────
 
 export function validateCaseSheetExtractionOutput(
@@ -1146,6 +1490,8 @@ export function validateCaseSheetExtractionOutput(
   const hasFacts = sourceHasDocumentedClinicalFacts(scrubbedSource);
   const extractedContentPresent =
     hasAnyPopulatedValue(parsed.chiefComplaint) ||
+    hasAnyPopulatedValue(parsed.presentingComplaint) ||
+    hasAnyPopulatedValue(parsed.hpi) ||
     (Array.isArray(parsed.symptoms) && parsed.symptoms.length > 0) ||
     (Array.isArray(parsed.events) && parsed.events.length > 0) ||
     hasAnyPopulatedValue(parsed.vitals) ||
@@ -1157,9 +1503,11 @@ export function validateCaseSheetExtractionOutput(
     (Array.isArray(parsed.orderedMedications) && parsed.orderedMedications.length > 0) ||
     (Array.isArray(parsed.labs) && parsed.labs.length > 0) ||
     (Array.isArray(parsed.imaging) && parsed.imaging.length > 0) ||
+    (Array.isArray(parsed.procedures) && parsed.procedures.length > 0) ||
     (Array.isArray(parsed.plan) && parsed.plan.length > 0) ||
     hasAnyPopulatedValue(parsed.disposition) ||
-    hasAnyPopulatedValue(parsed.diagnosis);
+    hasAnyPopulatedValue(parsed.diagnosis) ||
+    hasAnyPopulatedValue(parsed.provisionalDiagnosis);
 
   if (hasFacts && !extractedContentPresent) {
     errors.push("AI-01 silently empty extraction rejected: source contains documented clinical facts.");
@@ -1185,8 +1533,18 @@ export function validateCaseSheetExtractionOutput(
   // AI-14: Allergies & negative findings preservation
   errors.push(...checkNegativeFindingsAndAllergyPreservation(scrubbedSource, parsed));
 
+  // AI-18: Source-to-output completeness check for explicitly documented clinical facts
+  const completeness = checkClinicalExtractionCompleteness(scrubbedSource, parsed);
+  errors.push(...completeness.errors);
+
   if (errors.length > 0) {
-    return { valid: false, errors, warnings };
+    return {
+      valid: false,
+      errors,
+      warnings,
+      requiresClinicianReview: completeness.missingFacts.length > 0 || errors.length > 0,
+      missingDocumentedFacts: completeness.missingFacts.length > 0 ? completeness.missingFacts : undefined,
+    };
   }
 
   // AI-14: Source-backed correction for unambiguously extractable omitted material facts (weight & O2 delivery)
@@ -1209,7 +1567,7 @@ export function validateCaseSheetExtractionOutput(
   const srcO2 = extractOxygenDeliveryFromCase({ notes: [{ content: scrubbedSource }] }) ||
     (scrubbedSource.match(/\b((?:on\s+)?\d+\s*l(?:\/min|pm)?\s*(?:nasal\s+prongs|face\s+mask|o2|nrbm)|nasal\s+prongs|face\s+mask|nrbm|niv|room\s+air)\b/i)?.[1] || "");
   if (srcO2) {
-    const outO2 = String(sanitized?.vitals?.o2Delivery || sanitized?.primarySurvey?.breathing?.o2delivery || "").trim();
+    const outO2 = String(sanitized?.vitals?.o2Delivery || sanitized?.primarySurvey?.breathing?.o2delivery || sanitized?.primarySurvey?.breathing?.o2Delivery || "").trim();
     if (!outO2) {
       if (!sanitized.vitals || typeof sanitized.vitals !== "object") {
         sanitized.vitals = {};
@@ -1375,76 +1733,359 @@ export function validateDischargeSummaryOutput(
 
 // ── Task 3: Handover Multi-Patient Isolation Validator (AI-10, AI-11, AI-12) ──
 
-function normalizeBedKey(raw: string | null | undefined): string {
-  return String(raw || "")
-    .toLowerCase()
-    .replace(/^(?:bed|resus|bay|cubicle|patient|pt)\s*[-#:]?\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
+interface ParsedBedIdentity {
+  /** Zone-preserving canonical key, e.g. "bed:1", "resus:1", "bay:2", "cubicle:4", "bed:3a" */
+  canonicalKey: string;
+  /** Bare alphanumeric token without zone, e.g. "1", "3a" (used ONLY when unambiguous) */
+  bareToken: string;
+  zone: "bed" | "resus" | "bay" | "cubicle" | "obs" | "patient" | "bare";
+}
+
+function parseBedIdentity(raw: string | null | undefined): ParsedBedIdentity | null {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+
+  const normalized = s.replace(/\s+/g, " ").trim();
+
+  // Resus / Resuscitation / Trauma Resus
+  let m = normalized.match(/^(?:trauma\s+)?resus(?:citation)?(?:\s+(?:bed|bay))?\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `resus:${tok}`, bareToken: tok, zone: "resus" };
+  }
+
+  // Bay (including Red/Yellow/Green/Trauma Bay)
+  m = normalized.match(/^(?:(?:red|yellow|green|trauma|acute)\s+)?bay\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `bay:${tok}`, bareToken: tok, zone: "bay" };
+  }
+
+  // Cubicle
+  m = normalized.match(/^cubicle\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `cubicle:${tok}`, bareToken: tok, zone: "cubicle" };
+  }
+
+  // Obs / Observation
+  m = normalized.match(/^obs(?:ervation)?(?:\s+bed)?\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `obs:${tok}`, bareToken: tok, zone: "obs" };
+  }
+
+  // Bed / Bed No. / Bed # / Bed Number
+  m = normalized.match(/^bed\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `bed:${tok}`, bareToken: tok, zone: "bed" };
+  }
+
+  // Patient / Pt N
+  m = normalized.match(/^(?:patient|pt)\s*(?:no\.?|number|#)?\s*[-#:]?\s*([A-Za-z0-9]+(?:-[A-Za-z0-9]+)?)$/i);
+  if (m) {
+    const tok = m[1].replace(/[\s-]+/g, "").toLowerCase();
+    return { canonicalKey: `patient:${tok}`, bareToken: tok, zone: "patient" };
+  }
+
+  // Bare alphanumeric bed token (e.g. "3", "3A", "10B")
+  m = normalized.match(/^#?(\d{1,3}\s*[A-Za-z]?|[A-Za-z]\d{1,3})$/);
+  if (m) {
+    const tok = m[1].replace(/\s+/g, "").toLowerCase();
+    return { canonicalKey: `bed:${tok}`, bareToken: tok, zone: "bare" };
+  }
+
+  const fallback = normalized.toLowerCase().replace(/\s+/g, " ");
+  return { canonicalKey: `raw:${fallback}`, bareToken: fallback, zone: "bare" };
+}
+
+export interface PartitionedHandoverPatient {
+  key: string;
+  idKey: string | null;
+  bedKey: string | null;
+  bareBedToken: string | null;
+  label: string;
+  eligible: boolean;
+  sourceText: string;
+}
+
+export interface HandoverPartitionResult {
+  patients: PartitionedHandoverPatient[];
+  isMultiPatient: boolean;
+  ambiguous: boolean;
+  ambiguityReason?: string;
 }
 
 /**
- * Partitions a multi-patient handover text into per-patient source slices so
- * AI-10 (no silent omission) and AI-11 (per-patient evidence isolation) are enforced
- * even when callers pass combined raw text without explicit `context.sourcePatients`.
+ * Partitions a single- or multi-patient handover transcript/note into isolated per-patient
+ * source slices. Supports:
+ *  - Explicit deterministic `sourcePatients` from the patient registry (id/caseId + bedNo)
+ *  - Continuous single-line voice transcripts ("Bed 1 fever. Bed 2 chest pain. Bed 3 dyspnea.")
+ *  - Newline-separated notes ("Bed 1 fever\nBed 2 chest pain")
+ *  - "Bed No. 1", "Bed #1", alphanumeric beds ("Bed 3A", "Bed 10B"),
+ *    "Resus 1", "Bay 2", "Cubicle 4", "Obs 2", "Patient 1"
+ *  - Preserves distinct zones ("bed:1" !== "resus:1") and flags conflicting/ambiguous boundaries.
  */
 export function partitionHandoverSourceByPatient(
   scrubbedSource: string,
   explicitSourcePatients?: HandoverSourcePatient[]
-): { patients: Array<{ key: string; label: string; eligible: boolean; sourceText: string }>; isMultiPatient: boolean } {
+): HandoverPartitionResult {
   if (Array.isArray(explicitSourcePatients) && explicitSourcePatients.length > 0) {
-    const list = explicitSourcePatients.map((sp, i) => ({
-      key: sp.id ? sp.id.trim().toLowerCase() : normalizeBedKey(sp.bedNo) || `patient-${i + 1}`,
-      label: sp.bedNo || sp.id || `Patient ${i + 1}`,
-      eligible: sp.eligible !== false,
-      sourceText: sp.sourceText,
-    }));
-    return { patients: list, isMultiPatient: list.length > 1 };
+    const list: PartitionedHandoverPatient[] = [];
+    const seenIds = new Set<string>();
+    const seenBeds = new Set<string>();
+    let ambiguous = false;
+    let ambiguityReason: string | undefined;
+
+    for (let i = 0; i < explicitSourcePatients.length; i++) {
+      const sp = explicitSourcePatients[i];
+      const rawId = String(sp.id || sp.caseId || "").trim();
+      const idKey = rawId ? rawId.toLowerCase() : null;
+      const bedParsed = parseBedIdentity(sp.bedNo);
+      const bedKey = bedParsed ? bedParsed.canonicalKey : null;
+      const bareBedToken = bedParsed ? bedParsed.bareToken : null;
+
+      if (idKey) {
+        if (seenIds.has(idKey)) {
+          ambiguous = true;
+          ambiguityReason = `Conflicting duplicate source patient ID "${rawId}" in handover input — clinician clarification required.`;
+        }
+        seenIds.add(idKey);
+      }
+      if (bedKey) {
+        if (seenBeds.has(bedKey)) {
+          ambiguous = true;
+          ambiguityReason = `Conflicting duplicate source bed "${sp.bedNo}" in handover input — clinician clarification required.`;
+        }
+        seenBeds.add(bedKey);
+      }
+
+      const key = idKey || bedKey || `patient-${i + 1}`;
+      list.push({
+        key,
+        idKey,
+        bedKey,
+        bareBedToken,
+        label: sp.bedNo || rawId || `Patient ${i + 1}`,
+        eligible: sp.eligible !== false,
+        sourceText: sp.sourceText,
+      });
+    }
+
+    return {
+      patients: list,
+      isMultiPatient: list.length > 1,
+      ambiguous,
+      ambiguityReason,
+    };
   }
 
-  // Parse patient headers from scrubbedSource (e.g. "Bed 1: ...", "Bed 2 - ...", "Resus 1: ...", "Patient 1: ...")
-  const headerRe = /(?:^|\n)\s*((?:Bed|Resus|Bay|Cubicle|Patient)\s*[-#]?\s*[A-Za-z0-9]+)\s*[:\-–—]/gi;
-  const matches: Array<{ index: number; header: string; key: string }> = [];
+  const text = String(scrubbedSource || "");
+
+  // Match patient headers at start-of-string, newline, OR sentence/semicolon boundary
+  // Supports: "Bed 1 fever.", "Bed No. 1 fever", "Bed #2 chest pain", "Bed 3A ...", "Resus 1 ...", "Bay 2 ...", "Cubicle 4 ...", "Obs 2 ...", "Patient 1 ..."
+  const headerRe =
+    /(?:^|[\n\r]+|(?:[.!?]\s+|\s*;\s*))((?:(?:Trauma\s+)?Resus(?:citation)?(?:\s+(?:Bed|Bay))?|(?:(?:Red|Yellow|Green|Trauma|Acute)\s+)?Bay|Cubicle|Obs(?:ervation)?(?:\s+Bed)?|Bed|Patient)\s*(?:No\.?|Number|#)?\s*[-#:]?\s*(?:\d{1,3}\s*[A-Za-z]?\b|[A-Za-z]\d{1,3}\b))(?=\s*(?:[:\-–—.,;]|\s+[A-Za-z0-9]|$))/gi;
+
+  const matches: Array<{ startIdx: number; header: string; parsed: ParsedBedIdentity }> = [];
   let m: RegExpExecArray | null;
-  while ((m = headerRe.exec(scrubbedSource)) !== null) {
+  while ((m = headerRe.exec(text)) !== null) {
     const header = m[1].trim();
-    const key = normalizeBedKey(header);
-    if (!key) continue;
-    matches.push({ index: m.index, header, key });
+    const headerOffset = m[0].indexOf(m[1]);
+    const startIdx = m.index + (headerOffset >= 0 ? headerOffset : 0);
+
+    // Guard against mid-sentence transfer phrases when preceded directly by prepositions on the same line
+    const preceding = text.slice(Math.max(0, startIdx - 24), startIdx);
+    if (/\b(?:to|from|into|for|in|at|near|shift(?:ed)?\s+to|transfer(?:red)?\s+to)\s+$/i.test(preceding)) {
+      continue;
+    }
+
+    const parsed = parseBedIdentity(header);
+    if (!parsed) continue;
+    matches.push({ startIdx, header, parsed });
   }
 
   if (matches.length >= 2) {
-    const list = matches.map((cur, idx) => {
-      const start = cur.index;
-      const end = idx + 1 < matches.length ? matches[idx + 1].index : scrubbedSource.length;
+    const seenKeys = new Set<string>();
+    let ambiguous = false;
+    let ambiguityReason: string | undefined;
+
+    const list: PartitionedHandoverPatient[] = matches.map((cur, idx) => {
+      const start = cur.startIdx;
+      const end = idx + 1 < matches.length ? matches[idx + 1].startIdx : text.length;
+      if (seenKeys.has(cur.parsed.canonicalKey)) {
+        ambiguous = true;
+        ambiguityReason = `Duplicate/conflicting patient boundary "${cur.header}" detected in transcript — clinician clarification required.`;
+      }
+      seenKeys.add(cur.parsed.canonicalKey);
       return {
-        key: cur.key,
+        key: cur.parsed.canonicalKey,
+        idKey: null,
+        bedKey: cur.parsed.canonicalKey,
+        bareBedToken: cur.parsed.bareToken,
         label: cur.header,
         eligible: true,
-        sourceText: scrubbedSource.slice(start, end).trim(),
+        sourceText: text.slice(start, end).trim(),
       };
     });
-    return { patients: list, isMultiPatient: true };
+
+    return { patients: list, isMultiPatient: true, ambiguous, ambiguityReason };
   }
 
   if (matches.length === 1) {
+    const only = matches[0];
     return {
       patients: [
         {
-          key: matches[0].key,
-          label: matches[0].header,
+          key: only.parsed.canonicalKey,
+          idKey: null,
+          bedKey: only.parsed.canonicalKey,
+          bareBedToken: only.parsed.bareToken,
+          label: only.header,
           eligible: true,
-          sourceText: scrubbedSource.trim(),
+          sourceText: text.trim(),
         },
       ],
       isMultiPatient: false,
+      ambiguous: false,
+    };
+  }
+
+  // Detect explicit multi-patient cues with unresolvable boundaries (e.g. "Two patients: first has fever, second has chest pain")
+  const unresolvableMultiCue =
+    /\b(?:two|three|four|five|\d+)\s+patients\b/i.test(text) &&
+    /\b(?:first|second|next|another)\s+patient\b/i.test(text);
+
+  if (unresolvableMultiCue) {
+    return {
+      patients: [
+        {
+          key: "ambiguous",
+          idKey: null,
+          bedKey: null,
+          bareBedToken: null,
+          label: "Unresolved Multi-Patient Note",
+          eligible: true,
+          sourceText: text.trim(),
+        },
+      ],
+      isMultiPatient: true,
+      ambiguous: true,
+      ambiguityReason:
+        "Multiple patients referenced without resolvable bed/case boundaries — clinician clarification required.",
     };
   }
 
   return {
-    patients: [{ key: "single", label: "Single Patient", eligible: true, sourceText: scrubbedSource.trim() }],
+    patients: [
+      {
+        key: "single",
+        idKey: null,
+        bedKey: null,
+        bareBedToken: null,
+        label: "Single Patient",
+        eligible: true,
+        sourceText: text.trim(),
+      },
+    ],
     isMultiPatient: false,
+    ambiguous: false,
   };
+}
+
+const HANDOVER_CLINICAL_TERMS: Array<{ label: string; re: RegExp }> = [
+  { label: "STEMI", re: /\bstemi\b/i },
+  { label: "NSTEMI", re: /\bnstemi\b/i },
+  { label: "ACS", re: /\bacs\b/i },
+  { label: "stroke/CVA", re: /\b(?:stroke|cva|hemiparesis|thrombolysis)\b/i },
+  { label: "sepsis/urosepsis", re: /\b(?:urosepsis|septic\s+shock|sepsis)\b/i },
+  { label: "asthma", re: /\basthma\b/i },
+  { label: "COPD", re: /\bcopd\b/i },
+  { label: "pneumonia", re: /\bpneumonia\b/i },
+  { label: "DKA", re: /\bdka\b/i },
+  { label: "cardiac arrest/ROSC", re: /\b(?:cardiac\s+arrest|rosc)\b/i },
+  { label: "pulmonary embolism", re: /\bpulmonary\s+embolism\b/i },
+  { label: "pneumothorax", re: /\bpneumothorax\b/i },
+  { label: "fracture", re: /\bfracture\b/i },
+  { label: "GI bleed", re: /\b(?:gi\s+bleed|melena|hematemesis)\b/i },
+  { label: "troponin", re: /\btroponin\b/i },
+  { label: "lactate", re: /\blactate\b/i },
+  { label: "cardiology", re: /\bcardiology\b/i },
+  { label: "neurosurgery", re: /\bneurosurgery\b/i },
+  { label: "orthopedics", re: /\bortho(?:pedic|paedic)?s?\b/i },
+  { label: "chest pain", re: /\bchest\s+pain\b/i },
+  { label: "dyspnea", re: /\bdyspnea\b/i },
+  { label: "fever", re: /\bfever\b/i },
+  { label: "seizure", re: /\bseizures?\b/i },
+  { label: "intubation", re: /\bintubat(?:ed|ion)\b/i },
+  { label: "aspirin", re: /\baspirin\b/i },
+  { label: "heparin", re: /\bheparin\b/i },
+  { label: "paracetamol", re: /\bparacetamol\b/i },
+  { label: "pip-tazo", re: /\b(?:pip-?tazo|piperacillin)\b/i },
+  { label: "ceftriaxone", re: /\bceftriaxone\b/i },
+  { label: "salbutamol", re: /\bsalbutamol\b/i },
+];
+
+/**
+ * AI-11: Validates free-text narrative and clinical summary fields of a single handover row
+ * strictly against THAT patient's isolated source record, rejecting cross-patient leakage.
+ */
+function checkHandoverNarrativeIsolation(
+  row: Record<string, any>,
+  patientSource: string,
+  otherPatientSources: string[],
+  rowLabel: string
+): string[] {
+  const errs: string[] = [];
+  const narrativeFields = [
+    row.summary,
+    row.clinicalSummary,
+    row.diagnosis,
+    row.provisionalDiagnosis,
+    row.presentingComplaint,
+    row.done,
+    row.disposition,
+    row.progressNotes,
+    typeof row.abcde === "string" ? row.abcde : row.abcde ? collectStrings(row.abcde).join(" ") : "",
+    typeof row.pendingTasks === "string"
+      ? row.pendingTasks
+      : Array.isArray(row.pendingTasks)
+      ? collectStrings(row.pendingTasks).join(" ")
+      : "",
+    typeof row.investigations === "string"
+      ? row.investigations
+      : Array.isArray(row.investigations)
+      ? collectStrings(row.investigations).join(" ")
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  if (!narrativeFields.trim()) return errs;
+
+  const ownLower = patientSource.toLowerCase();
+  const othersCombinedLower = otherPatientSources.join("\n").toLowerCase();
+
+  for (const term of HANDOVER_CLINICAL_TERMS) {
+    if (term.re.test(narrativeFields) && !term.re.test(ownLower)) {
+      if (othersCombinedLower && term.re.test(othersCombinedLower)) {
+        errs.push(
+          `AI-11 cross-patient leakage in "${rowLabel}": narrative/diagnosis contains "${term.label}" belonging to another patient's source record.`
+        );
+      } else if (
+        row.diagnosis &&
+        term.re.test(String(row.diagnosis)) &&
+        !term.re.test(ownLower)
+      ) {
+        errs.push(
+          `AI-11 unsupported diagnosis in "${rowLabel}": "${term.label}" is not documented in this patient's isolated source.`
+        );
+      }
+    }
+  }
+
+  return errs;
 }
 
 export function validateHandoverOutput(
@@ -1494,15 +2135,53 @@ export function validateHandoverOutput(
 
   // AI-10 & AI-11: Per-patient completeness & strict per-patient source isolation
   const partitioned = partitionHandoverSourceByPatient(scrubbedSource, context?.sourcePatients);
+  if (partitioned.ambiguous) {
+    return {
+      valid: false,
+      errors: [
+        `AI-10/AI-11 clinician clarification required: ${partitioned.ambiguityReason || "Ambiguous or conflicting patient boundaries."}`,
+      ],
+      warnings,
+      requiresClinicianReview: true,
+      clarificationRequired: true,
+    };
+  }
+
   const eligibleSources = partitioned.patients.filter((p) => p.eligible);
+  const allSources = partitioned.patients;
+
+  // Build deterministic lookup indices for strict ID & bed matching
+  const sourceById = new Map<string, PartitionedHandoverPatient>();
+  const sourceByBedKey = new Map<string, PartitionedHandoverPatient>();
+  const bareTokenCounts = new Map<string, number>();
+  const sourceByBareToken = new Map<string, PartitionedHandoverPatient>();
+
+  for (const sp of allSources) {
+    if (sp.idKey) sourceById.set(sp.idKey, sp);
+    if (sp.bedKey) sourceByBedKey.set(sp.bedKey, sp);
+    if (sp.bareBedToken) {
+      bareTokenCounts.set(sp.bareBedToken, (bareTokenCounts.get(sp.bareBedToken) || 0) + 1);
+      sourceByBareToken.set(sp.bareBedToken, sp);
+    }
+  }
 
   const matchedSourceKeys = new Set<string>();
-  const sourceByKey = new Map<string, { key: string; label: string; sourceText: string }>();
-  for (const sp of eligibleSources) {
-    sourceByKey.set(sp.key, sp);
-    const bedKey = normalizeBedKey(sp.label);
-    if (bedKey) sourceByKey.set(bedKey, sp);
-  }
+  let clarificationRequired = false;
+
+  const resolveBedToSource = (rawBed: string): { match?: PartitionedHandoverPatient; ambiguous?: boolean } => {
+    const bp = parseBedIdentity(rawBed);
+    if (!bp) return {};
+    if (sourceByBedKey.has(bp.canonicalKey)) {
+      return { match: sourceByBedKey.get(bp.canonicalKey) };
+    }
+    // Only allow bare token matching (e.g. "1" -> "bed:1") when unambiguous across ALL zones!
+    if (bp.zone === "bare") {
+      const cnt = bareTokenCounts.get(bp.bareToken) || 0;
+      if (cnt === 1) return { match: sourceByBareToken.get(bp.bareToken) };
+      if (cnt > 1) return { ambiguous: true };
+    }
+    return {};
+  };
 
   for (let i = 0; i < items.length; i++) {
     const row = items[i];
@@ -1517,39 +2196,102 @@ export function validateHandoverOutput(
       errors.push(`AI-01 Handover patient at index ${i} has empty clinical summary and no clinical content.`);
     }
 
-    // Resolve THIS patient's own isolated source record (AI-11)
-    let patientSource = scrubbedSource;
-    if (partitioned.isMultiPatient || (context?.sourcePatients && context.sourcePatients.length > 0)) {
-      const candidateKeys = [
-        typeof row.id === "string" ? row.id.trim().toLowerCase() : "",
-        normalizeBedKey(row.bedNo),
-      ].filter(Boolean);
+    const rowId = String(row.id || row.sourceCaseId || "").trim().toLowerCase();
+    const rowBedRaw = typeof row.bedNo === "string" ? row.bedNo.trim() : "";
 
-      let matched: { key: string; label: string; sourceText: string } | undefined;
-      for (const ck of candidateKeys) {
-        if (sourceByKey.has(ck)) {
-          matched = sourceByKey.get(ck);
-          break;
-        }
-      }
+    // Resolve THIS patient's isolated source record STRICTLY (both single-patient AND multi-patient!)
+    let matched: PartitionedHandoverPatient | undefined;
+    const hasIdentifiableSources = allSources.some((sp) => sp.idKey !== null || sp.bedKey !== null);
 
-      if (!matched) {
+    if (hasIdentifiableSources) {
+      const matchById = rowId ? sourceById.get(rowId) : undefined;
+      const bedLookup = rowBedRaw ? resolveBedToSource(rowBedRaw) : {};
+
+      if (bedLookup.ambiguous) {
+        clarificationRequired = true;
         errors.push(
-          `AI-11 unmatched Handover patient at index ${i} (bed="${row.bedNo || ""}", id="${row.id || ""}") has no corresponding source record.`
+          `AI-11 ambiguous bed identity "${rowBedRaw}" at index ${i}: matches multiple zones (e.g. Bed vs Resus) — clinician clarification required.`
         );
         continue;
       }
+
+      const matchByBed = bedLookup.match;
+
+      // Cross-check: if BOTH id and bedNo are provided, they MUST refer to the EXACT same patient!
+      if (rowId && rowBedRaw) {
+        if (matchById && matchByBed && matchById.key !== matchByBed.key) {
+          errors.push(
+            `AI-11 conflicting patient identity at index ${i}: id="${rowId}" (${matchById.label}) conflicts with bedNo="${rowBedRaw}" (${matchByBed.label}).`
+          );
+          continue;
+        }
+        if (matchById && !matchByBed && matchById.bedKey) {
+          errors.push(
+            `AI-11 conflicting patient identity at index ${i}: id="${rowId}" expects "${matchById.label}", but output supplied unknown/mismatched bedNo="${rowBedRaw}".`
+          );
+          continue;
+        }
+        if (!matchById && sourceById.size > 0) {
+          errors.push(
+            `AI-11 unknown patient ID "${rowId}" at index ${i} does not match any source patient.`
+          );
+          continue;
+        }
+      } else if (rowId && !matchById && sourceById.size > 0) {
+        errors.push(
+          `AI-11 unknown patient ID "${rowId}" at index ${i} does not match any source patient.`
+        );
+        continue;
+      } else if (rowBedRaw && !matchByBed) {
+        errors.push(
+          `AI-11 unmatched/unknown Handover patient at index ${i} (bed="${rowBedRaw}", id="${rowId}") has no corresponding source record.`
+        );
+        continue;
+      }
+
+      matched = matchById || matchByBed;
+      if (!matched) {
+        errors.push(
+          `AI-11 unmatched Handover patient at index ${i} (bed="${rowBedRaw}", id="${rowId}") has no corresponding source record.`
+        );
+        continue;
+      }
+
+      if (!matched.eligible) {
+        errors.push(
+          `AI-10/AI-11 ineligible/departed patient "${matched.label}" was included in handover output.`
+        );
+        continue;
+      }
+
+      // Every eligible patient must be represented EXACTLY ONCE (reject duplicates!)
+      if (matchedSourceKeys.has(matched.key)) {
+        errors.push(
+          `AI-10/AI-11 duplicate patient identity in handover output: "${matched.label}" appears more than once.`
+        );
+        continue;
+      }
+
       matchedSourceKeys.add(matched.key);
-      patientSource = matched.sourceText;
     } else if (eligibleSources.length === 1) {
-      matchedSourceKeys.add(eligibleSources[0].key);
-      patientSource = eligibleSources[0].sourceText;
+      if (matchedSourceKeys.has(eligibleSources[0].key)) {
+        errors.push(`AI-10/AI-11 duplicate patient emitted for single-patient handover source.`);
+        continue;
+      }
+      matched = eligibleSources[0];
+      matchedSourceKeys.add(matched.key);
     }
 
-    // Validate THIS row STRICTLY against THIS patient's own source record ONLY!
+    const patientSource = matched ? matched.sourceText : scrubbedSource;
+    const otherSources = matched
+      ? allSources.filter((sp) => sp.key !== matched!.key).map((sp) => sp.sourceText)
+      : [];
+
+    // Validate structured fields AND free-text narrative STRICTLY against THIS patient's isolated source ONLY!
     errors.push(...checkMedicationHonesty(patientSource, row));
     errors.push(...checkNegativeFindingsAndAllergyPreservation(patientSource, row));
     errors.push(...checkParameterBoundVitalsAndLabs(patientSource, row));
+    errors.push(...checkHandoverNarrativeIsolation(row, patientSource, otherSources, matched?.label || rowBedRaw || `index ${i}`));
   }
 
   // AI-10: Ensure NO eligible documented patient was silently omitted
@@ -1561,7 +2303,14 @@ export function validateHandoverOutput(
     }
   }
 
-  return { valid: errors.length === 0, errors, warnings, sanitizedData: parsed };
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+    sanitizedData: parsed,
+    requiresClinicianReview: clarificationRequired || errors.length > 0 ? true : undefined,
+    clarificationRequired: clarificationRequired || undefined,
+  };
 }
 
 // ── Task 4: MATE Interpretation Validator (AI-09, AI-02, AI-01) ────────────
@@ -1590,6 +2339,15 @@ function extractExplicitDisplayIds(text: string): string[] {
     if (val && !ids.includes(val)) ids.push(val);
   }
   return ids;
+}
+
+function normalizeBedKey(raw: string | undefined | null): string {
+  if (!raw) return "";
+  return String(raw)
+    .toLowerCase()
+    .replace(/\b(?:bed|bay|cubicle|room|no\.?|number|#)\b/g, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
 }
 
 export function validateMateInterpretationOutput(

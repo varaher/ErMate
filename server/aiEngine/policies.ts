@@ -520,12 +520,16 @@ export function getModelSpec(modelId: string): ModelSpec | undefined {
   return MODEL_CATALOG[modelId];
 }
 
-export function isGeminiNeonQuotaConfirmed(ctx?: ClinicalAiContext): boolean {
-  return ctx?.geminiNeonQuotaConfirmed === true || process.env.GEMINI_NEON_QUOTA_CONFIRMED === "true";
+/**
+ * Model capability gates MUST remain strictly under server control.
+ * Request/client context flags can NEVER unlock Gemini Neon or GPT-6.3 Astra.
+ */
+export function isGeminiNeonQuotaConfirmed(_ctx?: ClinicalAiContext): boolean {
+  return process.env.GEMINI_NEON_QUOTA_CONFIRMED === "true";
 }
 
-export function isAstraBenchmarkApproved(ctx?: ClinicalAiContext): boolean {
-  return ctx?.benchmarkGateApproved === true || process.env.AI_ASTRA_BENCHMARK_APPROVED === "true";
+export function isAstraBenchmarkApproved(_ctx?: ClinicalAiContext): boolean {
+  return process.env.AI_ASTRA_BENCHMARK_APPROVED === "true";
 }
 
 export function validateModelForTaskPolicy(

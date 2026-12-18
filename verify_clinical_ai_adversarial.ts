@@ -918,25 +918,62 @@ async function main() {
         "gpt-6.3-astra,claude-sonnet-5-5,gemini-4-neon",
       "PartD-6. Advanced documentation candidate ladder starts with benchmark-gated GPT-6.3 Astra"
     );
-    check(
-      !validateModelForTaskPolicy(getTaskPolicy("discharge_summary", "candidate_modernized"), "gemini-4-neon").allowed &&
-        validateModelForTaskPolicy(getTaskPolicy("discharge_summary", "candidate_modernized"), "gemini-4-neon", {
-          geminiNeonQuotaConfirmed: true,
-        }).allowed,
-      "PartD-7. Gemini Neon is gated on confirmed paid-tier quota"
-    );
-    check(
-      !validateModelForTaskPolicy(getTaskPolicy("discharge_summary", "candidate_modernized"), "gemini-4-hydrogen").allowed &&
-        !validateModelForTaskPolicy(getTaskPolicy("handover_parse", "candidate_modernized"), "gemini-4-hydrogen").allowed,
-      "PartD-8. Gemini Hydrogen is strictly blocked on Discharge Summary and Handover Parse"
-    );
-    check(
-      !validateModelForTaskPolicy(getTaskPolicy("advanced_documentation", "candidate_modernized"), "gpt-6.3-astra").allowed &&
-        validateModelForTaskPolicy(getTaskPolicy("advanced_documentation", "candidate_modernized"), "gpt-6.3-astra", {
-          benchmarkGateApproved: true,
-        }).allowed,
-      "PartD-9. GPT-6.3 Astra is gated on benchmark approval"
-    );
+    {
+      const prevNeon = process.env.GEMINI_NEON_QUOTA_CONFIRMED;
+      const prevAstra = process.env.AI_ASTRA_BENCHMARK_APPROVED;
+      delete process.env.GEMINI_NEON_QUOTA_CONFIRMED;
+      delete process.env.AI_ASTRA_BENCHMARK_APPROVED;
+      try {
+        const neonBlockedByDefault = !validateModelForTaskPolicy(
+          getTaskPolicy("discharge_summary", "candidate_modernized"),
+          "gemini-4-neon"
+        ).allowed;
+        const neonCtxSpoofBlocked = !validateModelForTaskPolicy(
+          getTaskPolicy("discharge_summary", "candidate_modernized"),
+          "gemini-4-neon",
+          { geminiNeonQuotaConfirmed: true }
+        ).allowed;
+        process.env.GEMINI_NEON_QUOTA_CONFIRMED = "true";
+        const neonServerAllowed = validateModelForTaskPolicy(
+          getTaskPolicy("discharge_summary", "candidate_modernized"),
+          "gemini-4-neon"
+        ).allowed;
+        check(
+          neonBlockedByDefault && neonCtxSpoofBlocked && neonServerAllowed,
+          "PartD-7. Gemini Neon is gated strictly on server-controlled GEMINI_NEON_QUOTA_CONFIRMED"
+        );
+
+        check(
+          !validateModelForTaskPolicy(getTaskPolicy("discharge_summary", "candidate_modernized"), "gemini-4-hydrogen").allowed &&
+            !validateModelForTaskPolicy(getTaskPolicy("handover_parse", "candidate_modernized"), "gemini-4-hydrogen").allowed,
+          "PartD-8. Gemini Hydrogen is strictly blocked on Discharge Summary and Handover Parse"
+        );
+
+        const astraBlockedByDefault = !validateModelForTaskPolicy(
+          getTaskPolicy("advanced_documentation", "candidate_modernized"),
+          "gpt-6.3-astra"
+        ).allowed;
+        const astraCtxSpoofBlocked = !validateModelForTaskPolicy(
+          getTaskPolicy("advanced_documentation", "candidate_modernized"),
+          "gpt-6.3-astra",
+          { benchmarkGateApproved: true }
+        ).allowed;
+        process.env.AI_ASTRA_BENCHMARK_APPROVED = "true";
+        const astraServerAllowed = validateModelForTaskPolicy(
+          getTaskPolicy("advanced_documentation", "candidate_modernized"),
+          "gpt-6.3-astra"
+        ).allowed;
+        check(
+          astraBlockedByDefault && astraCtxSpoofBlocked && astraServerAllowed,
+          "PartD-9. GPT-6.3 Astra is gated strictly on server-controlled AI_ASTRA_BENCHMARK_APPROVED"
+        );
+      } finally {
+        if (prevNeon === undefined) delete process.env.GEMINI_NEON_QUOTA_CONFIRMED;
+        else process.env.GEMINI_NEON_QUOTA_CONFIRMED = prevNeon;
+        if (prevAstra === undefined) delete process.env.AI_ASTRA_BENCHMARK_APPROVED;
+        else process.env.AI_ASTRA_BENCHMARK_APPROVED = prevAstra;
+      }
+    }
     check(
       NO_AI_WORKFLOWS.includes("deterministic_mate_commands") &&
         NO_AI_WORKFLOWS.includes("registry_handover_compilation") &&

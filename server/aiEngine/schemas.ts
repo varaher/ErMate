@@ -107,14 +107,20 @@ export const CASE_SHEET_EXTRACT_SCHEMA: TaskSchemaSpec = {
             type: ["string", "null"],
             enum: ["years", "months", "days", "weeks", "y", "yo", "yr", "yrs", "mo", "mos", "m", "d", "w", null],
           },
+          ageMonths: NUMBER_OR_NULL,
+          ageDays: NUMBER_OR_NULL,
           sex: {
             type: ["string", "null"],
             enum: ["M", "F", "O", "Male", "Female", "Other", "m", "f", "male", "female", "other", null],
           },
           weightKg: NUMBER_OR_NULL,
+          triageCategory: STRING_OR_NULL,
+          arrivalMode: STRING_OR_NULL,
         },
       },
       chiefComplaint: STRING_OR_NULL,
+      presentingComplaint: STRING_OR_NULL,
+      hpi: STRING_OR_NULL,
       symptoms: { type: "array", items: { type: "string" } },
       events: {
         type: "array",
@@ -129,6 +135,10 @@ export const CASE_SHEET_EXTRACT_SCHEMA: TaskSchemaSpec = {
         },
       },
       vitals: VITALS_OBJECT_SCHEMA,
+      vitalsHistory: {
+        type: ["array", "null"],
+        items: VITALS_OBJECT_SCHEMA,
+      },
       primarySurvey: { type: ["object", "null"], additionalProperties: true },
       secondarySurvey: { type: ["object", "null"], additionalProperties: true },
       allergies: STRING_OR_NULL,
@@ -139,6 +149,7 @@ export const CASE_SHEET_EXTRACT_SCHEMA: TaskSchemaSpec = {
           { type: "null" },
         ],
       },
+      sampleHistory: { type: ["object", "null"], additionalProperties: true },
       drugs: {
         type: "array",
         items: {
@@ -151,10 +162,22 @@ export const CASE_SHEET_EXTRACT_SCHEMA: TaskSchemaSpec = {
           anyOf: [{ type: "string", minLength: 1 }, DRUG_OBJECT_SCHEMA],
         },
       },
+      infusions: {
+        type: ["array", "null"],
+        items: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "object", additionalProperties: true }],
+        },
+      },
       labs: {
         type: "array",
         items: {
           anyOf: [{ type: "string", minLength: 1 }, LAB_OBJECT_SCHEMA],
+        },
+      },
+      pendingInvestigations: {
+        type: ["array", "null"],
+        items: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "object", additionalProperties: true }],
         },
       },
       imaging: {
@@ -163,12 +186,26 @@ export const CASE_SHEET_EXTRACT_SCHEMA: TaskSchemaSpec = {
           anyOf: [{ type: "string", minLength: 1 }, LAB_OBJECT_SCHEMA],
         },
       },
+      procedures: {
+        type: ["array", "null"],
+        items: {
+          anyOf: [{ type: "string", minLength: 1 }, { type: "object", additionalProperties: true }],
+        },
+      },
       plan: { type: "array", items: { type: "string" } },
       disposition: STRING_OR_NULL,
+      provisionalDiagnosis: STRING_OR_NULL,
       diagnosis: {
         anyOf: [
           { type: "string" },
           { type: "array", items: { type: "string" } },
+          { type: "null" },
+        ],
+      },
+      differentials: {
+        anyOf: [
+          { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
+          { type: "string" },
           { type: "null" },
         ],
       },
@@ -198,10 +235,28 @@ export const DISCHARGE_SUMMARY_SCHEMA: TaskSchemaSpec = {
       },
       hpi: STRING_OR_NULL,
       pastHistory: STRING_OR_NULL,
+      familyGynaeHistory: STRING_OR_NULL,
+      lmp: STRING_OR_NULL,
       generalAndSystemicExam: STRING_OR_NULL,
       primarySurvey: { type: ["object", "null"], additionalProperties: true },
       courseInHospital: { type: "string", minLength: 1 },
-      investigations: { type: ["object", "null"], additionalProperties: true },
+      investigations: {
+        anyOf: [
+          { type: "object", additionalProperties: true },
+          { type: "array", items: { anyOf: [{ type: "string" }, LAB_OBJECT_SCHEMA] } },
+          { type: "string" },
+          { type: "null" },
+        ],
+      },
+      investigationsSummary: STRING_OR_NULL,
+      treatmentSummary: STRING_OR_NULL,
+      treatmentGiven: {
+        anyOf: [
+          { type: "array", items: { anyOf: [{ type: "string" }, DRUG_OBJECT_SCHEMA] } },
+          { type: "string" },
+          { type: "null" },
+        ],
+      },
       diagnosisAtDischarge: { type: "array", items: { type: "string", minLength: 1 } },
       dischargeMedications: {
         anyOf: [
@@ -213,6 +268,7 @@ export const DISCHARGE_SUMMARY_SCHEMA: TaskSchemaSpec = {
       conditionAtDischarge: STRING_OR_NULL,
       vitalsAtDischarge: VITALS_OBJECT_SCHEMA,
       followUpAdvice: STRING_OR_NULL,
+      returnPrecautions: STRING_OR_NULL,
     },
   },
 };
@@ -233,21 +289,51 @@ export const HANDOVER_PARSE_SCHEMA: TaskSchemaSpec = {
           required: ["bedNo", "summary"],
           properties: {
             id: STRING_OR_NULL,
+            sourceCaseId: STRING_OR_NULL,
+            sourceRevision: STRING_OR_NULL,
             bedNo: STRING_OR_NULL,
             ageSex: STRING_OR_NULL,
+            weightKg: NUMBER_OR_NULL,
+            triage: STRING_OR_NULL,
             triageCategory: STRING_OR_NULL,
             allergies: STRING_OR_NULL,
+            presentingComplaint: STRING_OR_NULL,
             diagnosis: STRING_OR_NULL,
+            provisionalDiagnosis: STRING_OR_NULL,
+            differentials: {
+              anyOf: [
+                { type: "array", items: { type: "string" } },
+                { type: "string" },
+                { type: "null" },
+              ],
+            },
             summary: { type: "string" },
             abcde: { type: ["object", "string", "null"], additionalProperties: true },
+            secondaryAssessment: { type: ["object", "string", "null"], additionalProperties: true },
             vitals: {
               anyOf: [VITALS_OBJECT_SCHEMA, { type: "string" }, { type: "null" }],
+            },
+            arrivalVitals: {
+              anyOf: [VITALS_OBJECT_SCHEMA, { type: "string" }, { type: "null" }],
+            },
+            vitalsHistory: {
+              type: ["array", "null"],
+              items: {
+                anyOf: [VITALS_OBJECT_SCHEMA, { type: "string" }],
+              },
             },
             o2Delivery: STRING_OR_NULL,
             investigations: {
               anyOf: [
                 { type: "array", items: { anyOf: [{ type: "string" }, LAB_OBJECT_SCHEMA] } },
                 { type: "object", additionalProperties: true },
+                { type: "string" },
+                { type: "null" },
+              ],
+            },
+            investigationsSent: {
+              anyOf: [
+                { type: "array", items: { type: "string" } },
                 { type: "string" },
                 { type: "null" },
               ],
@@ -259,13 +345,29 @@ export const HANDOVER_PARSE_SCHEMA: TaskSchemaSpec = {
                 { type: "null" },
               ],
             },
-            pendingTasks: {
+            medicationsOrdered: {
               anyOf: [
-                { type: "array", items: { type: "string" } },
+                { type: "array", items: { anyOf: [{ type: "string" }, DRUG_OBJECT_SCHEMA] } },
                 { type: "string" },
                 { type: "null" },
               ],
             },
+            procedures: {
+              anyOf: [
+                { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
+                { type: "string" },
+                { type: "null" },
+              ],
+            },
+            pendingTasks: {
+              anyOf: [
+                { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
+                { type: "string" },
+                { type: "null" },
+              ],
+            },
+            progressNotes: STRING_OR_NULL,
+            bystander: STRING_OR_NULL,
             disposition: STRING_OR_NULL,
           },
         },
@@ -290,16 +392,19 @@ export const HANDOVER_REFINE_SCHEMA: TaskSchemaSpec = {
           required: ["id"],
           properties: {
             id: { type: "string", minLength: 1 },
+            sourceCaseId: STRING_OR_NULL,
+            sourceRevision: STRING_OR_NULL,
             bedNo: STRING_OR_NULL,
             clinicalSummary: STRING_OR_NULL,
             done: STRING_OR_NULL,
             pendingTasks: {
               anyOf: [
-                { type: "array", items: { type: "string" } },
+                { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
                 { type: "string" },
                 { type: "null" },
               ],
             },
+            progressNotes: STRING_OR_NULL,
             disposition: STRING_OR_NULL,
             allergies: STRING_OR_NULL,
           },

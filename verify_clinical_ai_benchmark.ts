@@ -351,66 +351,72 @@ async function main() {
 
   // ── 7. Handover: SBAR label prohibition + Serial labs + Gemini Neon Pro fallback ──
   {
-    const res = await executeClinicalAiTask(
-      {
-        taskId: "handover_parse",
-        mode: "candidate_modernized",
-        sourceText:
-          "Bed 3: 62M sepsis. SpO2 92% on 4L O2. Lactate 4.2 at 10:00 -> 2.1 at 12:00. Inj. Pip-Tazo 4.5g IV given.",
-        context: { geminiNeonQuotaConfirmed: true },
-      },
-      {
-        adapters: {
-          openai: async () => ({
-            rawText: JSON.stringify({
-              patients: [
-                {
-                  bedNo: "3",
-                  summary: "Situation: 62M sepsis. Background: SBAR card.",
-                },
-              ],
-            }),
-            inputTokens: 200,
-            outputTokens: 60,
-            latencyMs: 45,
-          }),
-          anthropic: async () => ({
-            rawText: JSON.stringify({
-              patients: [
-                {
-                  bedNo: "3",
-                  summary: "Situation: 62M sepsis. Background: SBAR card.",
-                },
-              ],
-            }),
-            inputTokens: 200,
-            outputTokens: 60,
-            latencyMs: 50,
-          }),
-          google: async () => ({
-            rawText: JSON.stringify({
-              patients: [
-                {
-                  bedNo: "3",
-                  ageSex: "62M",
-                  o2Delivery: "4L O2",
-                  investigations: ["Lactate 4.2 (10:00)", "Lactate 2.1 (12:00)"],
-                  treatmentGiven: ["Inj. Pip-Tazo 4.5g IV"],
-                  summary: "Sepsis, SpO2 92% on 4L O2. Serial lactates 4.2 (10:00) -> 2.1 (12:00).",
-                },
-              ],
-            }),
-            inputTokens: 200,
-            outputTokens: 110,
-            thoughtTokens: 40,
-            latencyMs: 110,
-          }),
+    const prevNeonGate = process.env.GEMINI_NEON_QUOTA_CONFIRMED;
+    process.env.GEMINI_NEON_QUOTA_CONFIRMED = "true";
+    try {
+      const res = await executeClinicalAiTask(
+        {
+          taskId: "handover_parse",
+          mode: "candidate_modernized",
+          sourceText:
+            "Bed 3: 62M sepsis. SpO2 92% on 4L O2. Lactate 4.2 at 10:00 -> 2.1 at 12:00. Inj. Pip-Tazo 4.5g IV given.",
         },
-        circuitBreaker: new ModelCircuitBreaker(),
-      }
-    );
-    check(res.ok === true && res.provider === "google" && res.model === "gemini-4-neon", "7a. SBAR-leaking GPT-6.2 Sol & Claude Sonnet attempts rejected -> quota-confirmed Gemini Neon Pro fallback succeeds");
-    check(res.attempts[2]?.thoughtTokens === 40, "7b. Gemini thought tokens accounted in attempt metrics");
+        {
+          adapters: {
+            openai: async () => ({
+              rawText: JSON.stringify({
+                patients: [
+                  {
+                    bedNo: "3",
+                    summary: "Situation: 62M sepsis. Background: SBAR card.",
+                  },
+                ],
+              }),
+              inputTokens: 200,
+              outputTokens: 60,
+              latencyMs: 45,
+            }),
+            anthropic: async () => ({
+              rawText: JSON.stringify({
+                patients: [
+                  {
+                    bedNo: "3",
+                    summary: "Situation: 62M sepsis. Background: SBAR card.",
+                  },
+                ],
+              }),
+              inputTokens: 200,
+              outputTokens: 60,
+              latencyMs: 50,
+            }),
+            google: async () => ({
+              rawText: JSON.stringify({
+                patients: [
+                  {
+                    bedNo: "3",
+                    ageSex: "62M",
+                    o2Delivery: "4L O2",
+                    investigations: ["Lactate 4.2 (10:00)", "Lactate 2.1 (12:00)"],
+                    treatmentGiven: ["Inj. Pip-Tazo 4.5g IV"],
+                    summary: "Sepsis, SpO2 92% on 4L O2. Serial lactates 4.2 (10:00) -> 2.1 (12:00).",
+                  },
+                ],
+              }),
+              inputTokens: 200,
+              outputTokens: 110,
+              thoughtTokens: 40,
+              latencyMs: 110,
+            }),
+          },
+          circuitBreaker: new ModelCircuitBreaker(),
+        }
+      );
+      check(res.ok === true && res.provider === "google" && res.model === "gemini-4-neon", "7a. SBAR-leaking GPT-6.2 Sol & Claude Sonnet attempts rejected -> server-confirmed Gemini Neon Pro fallback succeeds");
+      check(res.attempts[2]?.thoughtTokens === 40, "7b. Gemini thought tokens accounted in attempt metrics");
+    } finally {
+      if (prevNeonGate === undefined) delete process.env.GEMINI_NEON_QUOTA_CONFIRMED;
+      else process.env.GEMINI_NEON_QUOTA_CONFIRMED = prevNeonGate;
+    }
   }
 
   // ── 8. MATE Target Binding Correctness & Task Separation ────────

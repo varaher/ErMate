@@ -92,9 +92,19 @@ export interface TaskPolicy {
 
 export interface HandoverSourcePatient {
   id?: string;
+  caseId?: string;
   bedNo?: string;
   eligible?: boolean;
   sourceText: string;
+}
+
+export interface EstablishedPatientDemographics {
+  age?: number | null;
+  ageUnit?: "years" | "months" | "days" | "weeks" | null;
+  ageMonths?: number | null;
+  ageDays?: number | null;
+  sex?: string | null;
+  weightKg?: number | null;
 }
 
 export interface ClinicalAiContext {
@@ -104,6 +114,10 @@ export interface ClinicalAiContext {
   caseWorkspaceId?: string | null;
   patientAgeYears?: number | null;
   patientAgeUnit?: "years" | "months" | "days" | "weeks" | null;
+  patientAgeMonths?: number | null;
+  patientAgeDays?: number | null;
+  /** Established patient demographics from existing patient record (never silently overridden by AI). */
+  establishedDemographics?: EstablishedPatientDemographics;
   isPediatric?: boolean;
   currentBed?: string | null;
   currentDisplayId?: string | null;
@@ -116,7 +130,7 @@ export interface ClinicalAiContext {
   /** Local-only scrubbing hints: NEVER serialized into external AI prompts. */
   patientName?: string | null;
   clinicianName?: string | null;
-  /** Opt-in gates for benchmark-gated or paid-quota-gated candidate models. */
+  /** Deprecated/untrusted client context fields — NEVER used to override server env gates. */
   geminiNeonQuotaConfirmed?: boolean;
   benchmarkGateApproved?: boolean;
   /** Per-patient source records for Handover AI-10 / AI-11 isolation. */
@@ -209,8 +223,12 @@ export interface ClinicalValidationResult {
   /** True when omitted material source facts were safely corrected from source and require clinician review. */
   sourceCorrected?: boolean;
   sourceCorrections?: string[];
-  /** Explicit clinician review flag when output is incomplete or source-corrected. */
+  /** Explicit clinician review flag when output is incomplete, ambiguous, or source-corrected. */
   requiresClinicianReview?: boolean;
+  /** True when patient boundaries/identities cannot be safely resolved and require clinician clarification. */
+  clarificationRequired?: boolean;
+  /** Explicitly documented source facts omitted from AI output (AI-18). */
+  missingDocumentedFacts?: string[];
 }
 
 export interface BillingReceipt {
@@ -235,6 +253,8 @@ export interface ClinicalAiResponse<T = any> {
   ok: boolean;
   verificationStatus: VerificationStatus;
   requiresClinicianReview: boolean;
+  clarificationRequired?: boolean;
+  missingDocumentedFacts?: string[];
   sourceCorrections: string[];
   taskId: ClinicalAiTaskId;
   mode: PolicyMode;

@@ -34,7 +34,7 @@ export interface IdempotentChargeResult {
   duplicate: boolean;
   idempotencyKey: string;
   balanceAfter?: number;
-  skippedReason?: "not_chargeable" | "invalid_params" | "unknown_balance";
+  skippedReason?: "not_chargeable" | "invalid_params" | "unknown_balance" | "scope_mismatch";
 }
 
 /**
@@ -58,9 +58,18 @@ export function buildBillingIdempotencyKey(params: {
   return `chg_${hash}`;
 }
 
+function normalizeScopeWorkspace(ws: string | null | undefined): string {
+  const s = String(ws || "").trim();
+  return s || "individual";
+}
+
 /**
  * Atomically deducts credits at most once for a given (uid, workspaceId, taskId, requestId)
  * using Firestore transaction semantics. Safe across concurrent retries and process restarts.
+ *
+ * Strictly validates that the BillingReceipt's scope (uid, workspaceId, taskId, requestId,
+ * and idempotencyKey) matches the authenticated request — never trusting a mismatched or
+ * replayed receipt from another user, workspace, task, or request.
  */
 export async function chargeCreditsIdempotently(
   db: any,
@@ -70,22 +79,22 @@ export async function chargeCreditsIdempotently(
   const requestId = String(params.requestId || "").trim();
   const cost = Number(params.cost || 0);
   const now = params.now || new Date();
+  const authWorkspace = normalizeScopeWorkspace(params.workspaceId);
 
-  const idempotencyKey =
-    params.receipt?.idempotencyKey ||
-    buildBillingIdempotencyKey({
-      uid,
-      workspaceId: params.workspaceId,
-      taskId: params.taskId,
-      requestId,
-    });
+  // ALWAYS derive the authoritative idempotency key from the authenticated request scope
+  const expectedKey = buildBillingIdempotencyKey({
+    uid,
+    workspaceId: params.workspaceId,
+    taskId: params.taskId,
+    requestId,
+  });
 
   // Never charge non-verified / incomplete / heuristic / failed / policy-blocked outputs
   if (!params.receipt || params.receipt.chargeable !== true || params.receipt.reason !== "verified_ai_success") {
     return {
       charged: 0,
       duplicate: false,
-      idempotencyKey,
+      idempotencyKey: expectedKey,
       skippedReason: "not_chargeable",
     };
   }
@@ -94,10 +103,35 @@ export async function chargeCreditsIdempotently(
     return {
       charged: 0,
       duplicate: false,
-      idempotencyKey,
+      idempotencyKey: expectedKey,
       skippedReason: "invalid_params",
     };
   }
+
+  // Strict scope validation: receipt must match authenticated (uid, workspaceId, taskId, requestId, idempotencyKey)
+  const receipt = params.receipt;
+  const receiptUid = String(receipt.uid || "").trim();
+  const receiptWorkspace = normalizeScopeWorkspace(receipt.workspaceId);
+  const receiptTask = String(receipt.taskId || "").trim();
+  const receiptReqId = String(receipt.requestId || "").trim();
+  const receiptKey = String(receipt.idempotencyKey || "").trim();
+
+  if (
+    (receiptUid && receiptUid !== uid) ||
+    (receipt.workspaceId !== undefined && receiptWorkspace !== authWorkspace) ||
+    (receiptTask && receiptTask !== params.taskId) ||
+    (receiptReqId && receiptReqId !== requestId) ||
+    (receiptKey && receiptKey !== expectedKey)
+  ) {
+    return {
+      charged: 0,
+      duplicate: false,
+      idempotencyKey: expectedKey,
+      skippedReason: "scope_mismatch",
+    };
+  }
+
+  const idempotencyKey = expectedKey;
 
   const idempRef = db.collection("creditChargeIdempotency").doc(idempotencyKey);
   const userRef = db.collection("users").doc(uid);
