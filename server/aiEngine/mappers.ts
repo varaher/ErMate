@@ -602,9 +602,30 @@ export function mapCaseSheetOutputToExtractionContract(
     : [];
 
   const demo = src.demographics && typeof src.demographics === "object" ? src.demographics : {};
-  const ageVal = typeof demo.age === "number" && Number.isFinite(demo.age) ? demo.age : null;
-  const ageUnit = typeof demo.ageUnit === "string" ? demo.ageUnit : null;
-  const weightKg = typeof demo.weightKg === "number" && Number.isFinite(demo.weightKg) ? demo.weightKg : null;
+  const ageVal =
+    typeof demo.age === "number" && Number.isFinite(demo.age)
+      ? demo.age
+      : typeof src.age === "number" && Number.isFinite(src.age)
+      ? src.age
+      : null;
+  const ageUnit =
+    typeof demo.ageUnit === "string"
+      ? demo.ageUnit
+      : typeof src.ageUnit === "string"
+      ? src.ageUnit
+      : null;
+  const weightKg =
+    typeof demo.weightKg === "number" && Number.isFinite(demo.weightKg)
+      ? demo.weightKg
+      : typeof src.weightKg === "number" && Number.isFinite(src.weightKg)
+      ? src.weightKg
+      : null;
+  const sexVal =
+    typeof demo.sex === "string"
+      ? demo.sex
+      : typeof src.sex === "string"
+      ? src.sex
+      : null;
 
   const pediatricSafety = resolveLockedPediatricRouting({ age: ageVal, ageUnit, weightKg }, context);
 
@@ -631,7 +652,7 @@ export function mapCaseSheetOutputToExtractionContract(
     demographics: {
       age: ageVal,
       ageUnit,
-      sex: typeof demo.sex === "string" ? demo.sex : null,
+      sex: sexVal,
       weightKg,
     },
     chiefComplaint,
@@ -1136,7 +1157,12 @@ export function mapMateOutputToContract(
     hasWriteTask &&
     (disambiguation.status === "AMBIGUOUS" ||
       disambiguation.status === "NOT_FOUND" ||
-      (disambiguation.status === "NO_REFERENCE" && !focusAuth && hasContextCase));
+      (disambiguation.status === "NO_REFERENCE" &&
+        !focusAuth &&
+        (hasContextCase ||
+          (Array.isArray(binding.censusCases) &&
+            binding.censusCases.length > 0 &&
+            !binding.explicitNewCase))));
 
   const implicitWriteBlocked =
     hasWriteTask &&

@@ -16,8 +16,30 @@ import { generateDischargeSummary as generateEMRDischargeSummary } from '../disc
 import { requireAuth, type AuthRequest } from '../../src/middleware/auth.ts';
 import { deidentifyText } from '../deidentify.ts';
 import { meterCredits } from '../services/creditMeter.ts';
-import { db } from '../../src/lib/firebase-admin.ts';
+import { db as defaultDb } from '../../src/lib/firebase-admin.ts';
 import { sanitizeDiagnosticMessage, validateOutboundPayloadNoPhi } from '../aiEngine/privacy.ts';
+import type { EngineOptions } from '../aiEngine/engine.ts';
+import {
+  isCaseSheetEngineEnabled,
+  isDischargeEngineEnabled,
+  isHandoverEngineEnabled,
+  stripClientGateOverrides,
+} from '../aiEngine/featureGates.ts';
+import {
+  mapCaseSheetOutputToExtractionContract,
+  mapDischargeOutputToContract,
+  mapHandoverOutputToContract,
+} from '../aiEngine/mappers.ts';
+import { executeMeteredClinicalTask } from '../aiEngine/routeBilling.ts';
+import type { HandoverSourcePatient } from '../aiEngine/types.ts';
+import {
+  buildDischargeSystemPrompt,
+  formatDischargeContractToEmrShape,
+  formatDischargeContractToPlainSummary,
+  serializeCaseDataForDischarge,
+} from './phase2Handlers.ts';
+
+const db = defaultDb;
 const router = Router();
 
 const ALLOWED_IMAGE_MIME_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -182,14 +204,17 @@ export function validateHandoverImageTransmissionRequest(
   };
 }
 
+export interface ExtractionRouteDeps {
+  db?: any;
+  engineOptions?: EngineOptions;
+}
+
 // ── Route 1: Voice dictation → case extraction ────────────────
 // Called after Sarvam transcribes the audio
-router.post(
-  '/api/voice/extract-clinical',
-  requireAuth,
-  meterCredits('voice_extract', () => db),
-  async (req: AuthRequest, res: Response) => {
-    const transcript = req.body.transcript || req.body.dictation;
+export function createVoiceExtractClinicalHandler(deps: ExtractionRouteDeps = {}) {
+  return async (req: AuthRequest, res: Response) => {
+    const safeBody = stripClientGateOverrides(req.body || {});
+    const transcript = safeBody.transcript || safeBody.dictation;
 
     if (!transcript || typeof transcript !== 'string' || !transcript.trim()) {
       return res.status(400).json({
@@ -198,26 +223,105 @@ router.post(
       });
     }
 
-    console.log('[Route] extract-clinical — length:', transcript.length);
-
-    const result = await extractClinicalData(transcript);
-
-    if (!result.success) {
-      return res.status(500).json(result);
+    if (!isCaseSheetEngineEnabled()) {
+      console.log('[Route] extract-clinical — length:', transcript.length);
+      const result = await extractClinicalData(transcript);
+      if (!result.success) {
+        return res.status(500).json(result);
+      }
+      return res.json({
+        success: true,
+        data: result.data || result.extracted,
+        extracted: result.extracted || result.data,
+        isHeuristicFallback: result.isHeuristicFallback || false,
+      });
     }
+
+    const activeDb = deps.db || db;
+    const taskId = transcript.length > 4500 ? 'case_sheet_extract_complex' : 'case_sheet_extract';
+    const { aiRes, workspaceConflict } = await executeMeteredClinicalTask<Record<string, any>>({
+      req,
+      res,
+      db: activeDb,
+      section: 'case_sheet',
+      taskId,
+      action: 'voice_extract',
+      sourceText: transcript,
+      buildPrompt: (scrubbed) => ({
+        systemPrompt:
+          'You are an Emergency Medicine Clinical Scribe extracting verified clinical findings from de-identified dictation into JSON. Preserve exact vitals, neonatal/infant ages in days/months, weightKg, explicit negatives, allergies, medications with dose/route/status, and omit unmentioned fields (return null / []).',
+        userPrompt: `De-identified Dictation:\n"""\n${scrubbed}\n"""`,
+      }),
+      context: {
+        patientName: typeof safeBody.patientName === 'string' ? safeBody.patientName : undefined,
+        clinicianName: typeof safeBody.clinicianName === 'string' ? safeBody.clinicianName : undefined,
+        patientAgeYears: typeof safeBody.patientAgeYears === 'number' ? safeBody.patientAgeYears : undefined,
+        patientAgeUnit: safeBody.patientAgeUnit,
+        establishedDemographics: safeBody.establishedDemographics,
+        isPediatric: typeof safeBody.isPediatric === 'boolean' ? safeBody.isPediatric : undefined,
+        caseWorkspaceId: typeof safeBody.caseWorkspaceId === 'string' ? safeBody.caseWorkspaceId : undefined,
+      },
+      engineOptions: deps.engineOptions,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      const status = workspaceConflict
+        ? 403
+        : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
+        ? 422
+        : 503;
+      return res.status(status).json({
+        success: false,
+        code: aiRes.safeError?.code || 'VOICE_EXTRACT_FAILED',
+        error: aiRes.safeError?.message || 'Clinical extraction failed validation or AI availability.',
+        verificationStatus: aiRes.verificationStatus,
+        requiresClinicianReview: true,
+        missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+        billing: {
+          chargeable: aiRes.billing.chargeable,
+          reason: aiRes.billing.reason,
+          committed: aiRes.billing.committed,
+        },
+        isHeuristicFallback: false,
+      });
+    }
+
+    const contract = mapCaseSheetOutputToExtractionContract(aiRes.data, {
+      patientAgeYears: typeof safeBody.patientAgeYears === 'number' ? safeBody.patientAgeYears : undefined,
+      patientAgeUnit: safeBody.patientAgeUnit,
+      establishedDemographics: safeBody.establishedDemographics,
+      isPediatric: typeof safeBody.isPediatric === 'boolean' ? safeBody.isPediatric : undefined,
+    });
 
     return res.json({
       success: true,
-      data: result.data || result.extracted,
-      extracted: result.extracted || result.data,
-      isHeuristicFallback: result.isHeuristicFallback || false
+      data: contract,
+      extracted: contract,
+      pediatricSafety: contract.pediatricSafety,
+      verificationStatus: aiRes.verificationStatus,
+      requiresClinicianReview: aiRes.requiresClinicianReview,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      billing: {
+        chargeable: aiRes.billing.chargeable,
+        reason: aiRes.billing.reason,
+        committed: aiRes.billing.committed,
+      },
+      isHeuristicFallback: false,
     });
-  }
+  };
+}
+
+router.post(
+  '/api/voice/extract-clinical',
+  requireAuth,
+  meterCredits('voice_extract', () => db),
+  createVoiceExtractClinicalHandler()
 );
 
 // ── Route 2: Paste EMR & Case Sheet Image → handover extraction ─────────────────
 
-export interface HandoverParseStructuredDeps {
+export interface HandoverParseStructuredDeps extends ExtractionRouteDeps {
   runImageVision?: (input: {
     image: string;
     mimeType: string;
@@ -445,17 +549,151 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
       });
     }
 
-    // Default to full 5-step handover pipeline (text-only)
-    const result = await runTextExtraction(rawText, doctorName, patientName);
-    if (textOnlyContinuationAfterImageFailure === true && result && typeof result === 'object') {
-      return res.json({
-        ...result,
-        imageProcessed: false,
-        processingMode: 'text_only_after_image_failure',
-        imageSkippedNotice: 'Image was not processed; handover was extracted from clinical text only.',
+    if (!isHandoverEngineEnabled()) {
+      // Default to full 5-step handover pipeline (text-only)
+      const result = await runTextExtraction(rawText, doctorName, patientName);
+      if (textOnlyContinuationAfterImageFailure === true && result && typeof result === 'object') {
+        return res.json({
+          ...result,
+          imageProcessed: false,
+          processingMode: 'text_only_after_image_failure',
+          imageSkippedNotice: 'Image was not processed; handover was extracted from clinical text only.',
+        });
+      }
+      return res.json(result);
+    }
+
+    const safeBody = stripClientGateOverrides(req.body || {});
+    const rawSourcePatients = Array.isArray(safeBody.sourcePatients)
+      ? (safeBody.sourcePatients as any[])
+          .filter((sp) => sp && typeof sp === 'object' && typeof sp.id === 'string')
+          .slice(0, 60)
+          .map(
+            (sp): HandoverSourcePatient => ({
+              id: String(sp.id).trim(),
+              caseId: typeof sp.caseId === 'string' ? sp.caseId.trim() : undefined,
+              bedNo: typeof sp.bedNo === 'string' ? sp.bedNo.trim() : undefined,
+              eligible: typeof sp.eligible === 'boolean' ? sp.eligible : true,
+              sourceText: typeof sp.sourceText === 'string' ? sp.sourceText : undefined,
+            })
+          )
+      : undefined;
+
+    const activeDb = deps.db || db;
+    const { aiRes, workspaceConflict } = await executeMeteredClinicalTask<{ patients: any[] }>({
+      req,
+      res,
+      db: activeDb,
+      section: 'handover',
+      taskId: 'handover_parse',
+      action: 'handover_parse',
+      sourceText: rawText,
+      buildPrompt: (scrubbed) => ({
+        systemPrompt:
+          'You are an Emergency Medicine Clinical Lead extracting structured handover cards from de-identified clinical notes into strictly valid JSON ({ "patients": [...] }). Preserve exact bed/case identity isolation per patient, never swap vitals or labs between patients, never invent fields, never use literal SBAR labels or placeholder strings, and preserve allergies, negative findings, observation times, medications, and procedures.',
+        userPrompt: `De-identified Handover Input:\n"""\n${scrubbed}\n"""`,
+      }),
+      context: {
+        clinicianName: typeof doctorName === 'string' ? doctorName : undefined,
+        patientName: typeof patientName === 'string' ? patientName : undefined,
+        sourcePatients: rawSourcePatients && rawSourcePatients.length > 0 ? rawSourcePatients : undefined,
+        caseWorkspaceId: typeof safeBody.caseWorkspaceId === 'string' ? safeBody.caseWorkspaceId : undefined,
+      },
+      engineOptions: deps.engineOptions,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      const status = workspaceConflict
+        ? 403
+        : aiRes.clarificationRequired ||
+          aiRes.verificationStatus === 'incomplete_clinician_review' ||
+          aiRes.verificationStatus === 'policy_blocked'
+        ? 422
+        : 503;
+      return res.status(status).json({
+        success: false,
+        code: aiRes.safeError?.code || 'HANDOVER_PARSE_FAILED',
+        error:
+          aiRes.safeError?.message ||
+          'Handover extraction could not be clinically validated. Review or clarify patient entries manually.',
+        verificationStatus: aiRes.verificationStatus,
+        requiresClinicianReview: true,
+        clarificationRequired: aiRes.clarificationRequired,
+        missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+        billing: {
+          chargeable: aiRes.billing.chargeable,
+          reason: aiRes.billing.reason,
+          committed: aiRes.billing.committed,
+        },
+        isHeuristicFallback: false,
       });
     }
-    return res.json(result);
+
+    const mapped = mapHandoverOutputToContract(aiRes.data);
+    // Re-inject treating physician locally post-extraction (never requested from external AI)
+    const localDoctor = typeof doctorName === 'string' && doctorName.trim() ? doctorName.trim() : undefined;
+    const canonicalRows = mapped.canonicalRows.map((row) =>
+      localDoctor && !row.treatingPhysician ? { ...row, treatingPhysician: localDoctor } : row
+    );
+    const patients = mapped.patients.map((p) =>
+      localDoctor && !p.treatingPhysician ? { ...p, treatingPhysician: localDoctor } : p
+    );
+
+    const firstRow = canonicalRows[0];
+    const firstPatient = patients[0];
+    const compatData = firstRow
+      ? {
+          patientLabel: {
+            name: firstRow.bed || 'Bed Patient',
+            ageSex: firstPatient?.ageSex || 'Unknown',
+            bed: firstRow.bed || null,
+            erNumber: null,
+            admittingConsultant: firstRow.admittingConsultant || null,
+            inERSince: null,
+            status:
+              firstRow.triage && /P1|RED|CRITICAL/i.test(firstRow.triage)
+                ? 'critical'
+                : 'unstable',
+          },
+          presentingComplaint: firstRow.complaints || firstPatient?.presentingComplaint || '',
+          story: firstRow.history || '',
+          pmh: firstRow.history || null,
+          diagnosis: firstRow.diagnosis || firstPatient?.provisionalDiagnosis || '',
+          done: firstRow.planDone ? firstRow.planDone.split(/;\s*/).filter(Boolean) : [],
+          toBeDone: firstRow.planToBeDone ? firstRow.planToBeDone.split(/;\s*/).filter(Boolean) : [],
+          vitalsNow: firstRow.vitals || null,
+          triage: firstRow.triage || 'P2 (Urgent)',
+          rawNotes: aiRes.deidentifiedSource,
+          differentials: firstPatient?.differentials || [],
+          investigationsAwaited: firstPatient?.pendingTasks || [],
+          bystander: firstRow.bystander || null,
+        }
+      : { patients };
+
+    return res.json({
+      success: true,
+      patients,
+      canonicalRows,
+      data: patients.length === 1 ? compatData : { patients, canonicalRows },
+      extracted: patients.length === 1 ? compatData : { patients, canonicalRows },
+      verificationStatus: aiRes.verificationStatus,
+      requiresClinicianReview: aiRes.requiresClinicianReview,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      billing: {
+        chargeable: aiRes.billing.chargeable,
+        reason: aiRes.billing.reason,
+        committed: aiRes.billing.committed,
+      },
+      isHeuristicFallback: false,
+      ...(textOnlyContinuationAfterImageFailure === true
+        ? {
+            imageProcessed: false,
+            processingMode: 'text_only_after_image_failure',
+            imageSkippedNotice: 'Image was not processed; handover was extracted from clinical text only.',
+          }
+        : {}),
+    });
   };
 }
 
@@ -467,12 +705,10 @@ router.post(
 );
 
 // ── Route 3: Generate discharge summary from registered case ─────
-router.post(
-  '/api/discharge-summary',
-  requireAuth,
-  meterCredits('discharge_summary', () => db),
-  async (req: AuthRequest, res: Response) => {
-    const { caseData } = req.body;
+export function createDischargeSummaryHandler(deps: ExtractionRouteDeps = {}) {
+  return async (req: AuthRequest, res: Response) => {
+    const safeBody = stripClientGateOverrides(req.body || {});
+    const { caseData } = safeBody;
 
     if (!caseData) {
       return res.status(400).json({
@@ -481,23 +717,97 @@ router.post(
       });
     }
 
-    const result = await generateDischargeSummary(caseData);
-
-    if (!result.success) {
-      return res.status(500).json(result);
+    if (!isDischargeEngineEnabled()) {
+      const result = await generateDischargeSummary(caseData);
+      if (!result.success) {
+        return res.status(500).json(result);
+      }
+      return res.json(result);
     }
 
-    return res.json(result);
-  }
+    const serialized = serializeCaseDataForDischarge(caseData);
+    if (!serialized.sourceText.trim()) {
+      return res.status(422).json({
+        success: false,
+        code: 'EMPTY_SOURCE',
+        error: 'Insufficient documented clinical facts to generate a discharge summary.',
+        billing: { chargeable: false, reason: 'validation_failed', committed: false },
+      });
+    }
+
+    const activeDb = deps.db || db;
+    const { aiRes, workspaceConflict } = await executeMeteredClinicalTask<Record<string, any>>({
+      req,
+      res,
+      db: activeDb,
+      section: 'discharge_summary',
+      taskId: 'discharge_summary',
+      action: 'discharge_summary',
+      sourceText: serialized.sourceText,
+      buildPrompt: (scrubbed) => ({
+        systemPrompt: buildDischargeSystemPrompt(),
+        userPrompt: `De-identified ER Case Record:\n${scrubbed}`,
+      }),
+      context: serialized.context,
+      engineOptions: deps.engineOptions,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      const status = workspaceConflict
+        ? 403
+        : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
+        ? 422
+        : 503;
+      return res.status(status).json({
+        success: false,
+        code: aiRes.safeError?.code || 'DISCHARGE_SUMMARY_FAILED',
+        error:
+          aiRes.safeError?.message ||
+          'Discharge summary failed clinical validation or AI availability. Complete clinician documentation manually.',
+        verificationStatus: aiRes.verificationStatus,
+        requiresClinicianReview: true,
+        missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+        billing: {
+          chargeable: aiRes.billing.chargeable,
+          reason: aiRes.billing.reason,
+          committed: aiRes.billing.committed,
+        },
+      });
+    }
+
+    const contract = mapDischargeOutputToContract(aiRes.data, aiRes.deidentifiedSource, serialized.context);
+    const summary = formatDischargeContractToPlainSummary(contract);
+
+    return res.json({
+      success: true,
+      summary,
+      data: contract,
+      contract,
+      verificationStatus: aiRes.verificationStatus,
+      requiresClinicianReview: aiRes.requiresClinicianReview,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      billing: {
+        chargeable: aiRes.billing.chargeable,
+        reason: aiRes.billing.reason,
+        committed: aiRes.billing.committed,
+      },
+    });
+  };
+}
+
+router.post(
+  '/api/discharge-summary',
+  requireAuth,
+  meterCredits('discharge_summary', () => db),
+  createDischargeSummaryHandler()
 );
 
 // ── Route 3b: Direct EMR Paste → Generate structured Discharge Summary ──
-router.post(
-  '/api/discharge-summary/generate',
-  requireAuth,
-  meterCredits('discharge_summary', () => db),
-  async (req: AuthRequest, res: Response) => {
-    const { rawText } = req.body;
+export function createDischargeSummaryGenerateHandler(deps: ExtractionRouteDeps = {}) {
+  return async (req: AuthRequest, res: Response) => {
+    const safeBody = stripClientGateOverrides(req.body || {});
+    const { rawText } = safeBody;
 
     if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
       return res.status(400).json({
@@ -506,16 +816,91 @@ router.post(
       });
     }
 
-    console.log('[Route] discharge-summary/generate — length:', rawText.length);
-
-    const result = await generateEMRDischargeSummary(rawText);
-
-    if (!result.success) {
-      return res.status(500).json(result);
+    if (!isDischargeEngineEnabled()) {
+      console.log('[Route] discharge-summary/generate — length:', rawText.length);
+      const result = await generateEMRDischargeSummary(rawText);
+      if (!result.success) {
+        return res.status(500).json(result);
+      }
+      return res.json(result);
     }
 
-    return res.json(result);
-  }
+    const activeDb = deps.db || db;
+    const { aiRes, workspaceConflict } = await executeMeteredClinicalTask<Record<string, any>>({
+      req,
+      res,
+      db: activeDb,
+      section: 'discharge_summary',
+      taskId: 'discharge_summary',
+      action: 'discharge_summary',
+      sourceText: rawText,
+      buildPrompt: (scrubbed) => ({
+        systemPrompt: buildDischargeSystemPrompt(),
+        userPrompt: `De-identified EMR Case Text:\n"""\n${scrubbed}\n"""`,
+      }),
+      context: {
+        patientName: typeof safeBody.patientName === 'string' ? safeBody.patientName : undefined,
+        clinicianName: typeof safeBody.clinicianName === 'string' ? safeBody.clinicianName : undefined,
+        patientAgeYears: typeof safeBody.patientAgeYears === 'number' ? safeBody.patientAgeYears : undefined,
+        isPediatric: typeof safeBody.isPediatric === 'boolean' ? safeBody.isPediatric : undefined,
+        caseWorkspaceId: typeof safeBody.caseWorkspaceId === 'string' ? safeBody.caseWorkspaceId : undefined,
+      },
+      engineOptions: deps.engineOptions,
+    });
+
+    if (!aiRes.ok || !aiRes.data) {
+      const status = workspaceConflict
+        ? 403
+        : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
+        ? 422
+        : 503;
+      return res.status(status).json({
+        success: false,
+        code: aiRes.safeError?.code || 'DISCHARGE_SUMMARY_FAILED',
+        error:
+          aiRes.safeError?.message ||
+          'Discharge summary failed clinical validation or AI availability. Complete clinician documentation manually.',
+        verificationStatus: aiRes.verificationStatus,
+        requiresClinicianReview: true,
+        missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+        billing: {
+          chargeable: aiRes.billing.chargeable,
+          reason: aiRes.billing.reason,
+          committed: aiRes.billing.committed,
+        },
+        isHeuristicFallback: false,
+      });
+    }
+
+    const contract = mapDischargeOutputToContract(aiRes.data, aiRes.deidentifiedSource, {
+      patientAgeYears: typeof safeBody.patientAgeYears === 'number' ? safeBody.patientAgeYears : undefined,
+      isPediatric: typeof safeBody.isPediatric === 'boolean' ? safeBody.isPediatric : undefined,
+    });
+    const summary = formatDischargeContractToEmrShape(contract);
+
+    return res.json({
+      success: true,
+      summary,
+      contract,
+      verificationStatus: aiRes.verificationStatus,
+      requiresClinicianReview: aiRes.requiresClinicianReview,
+      provider: aiRes.provider,
+      model: aiRes.model,
+      billing: {
+        chargeable: aiRes.billing.chargeable,
+        reason: aiRes.billing.reason,
+        committed: aiRes.billing.committed,
+      },
+      isHeuristicFallback: false,
+    });
+  };
+}
+
+router.post(
+  '/api/discharge-summary/generate',
+  requireAuth,
+  meterCredits('discharge_summary', () => db),
+  createDischargeSummaryGenerateHandler()
 );
 
 // ── Route 4: Generate differentials ──────────────────────────

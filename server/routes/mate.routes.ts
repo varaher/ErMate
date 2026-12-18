@@ -12,13 +12,12 @@
  * 5. Uses Claude 3.5 Sonnet / OpenAI gpt-4o-mini structured schema, robustly validated.
  */
 
-import { Router } from "express";
+import { Router, type Response } from "express";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { deidentifyText } from "../deidentify.ts";
 import type {
   MateInterpretation,
   MateInterpretationRequestBody,
-  MatePlannedTask,
 } from "../../src/mate/mateInterpretationTypes.ts";
 import { sanitizeInterpretation } from "../../src/mate/mateInterpretationSanitizer.ts";
 import {
@@ -26,6 +25,14 @@ import {
   sanitizeMateOutboundContext,
   validateOutboundPayloadNoPhi,
 } from "../aiEngine/privacy.ts";
+import { executeClinicalAiTask, type EngineOptions } from "../aiEngine/engine.ts";
+import {
+  isMateEngineEnabled,
+  resolveSectionExecutionConfig,
+  stripClientGateOverrides,
+} from "../aiEngine/featureGates.ts";
+import { mapMateOutputToContract } from "../aiEngine/mappers.ts";
+import { appendHeldUpdate } from "../../src/mate/mateWriteTargetGate.ts";
 
 const router = Router();
 
@@ -105,8 +112,21 @@ Generate task type: "CREATE_REASSESSMENT_REMINDER", reminderMinutes: 10, patient
 Set conversationalReply: "I understand the reminder request, but persistent reminders are not enabled yet."
 `;
 
+export interface MateInterpretOptions {
+  engineOptions?: EngineOptions;
+  uid?: string | null;
+  workspaceId?: string | null;
+  caseWorkspaceId?: string | null;
+  focusCaseId?: string | null;
+  inUseCaseId?: string | null;
+  focusAuthorized?: boolean;
+  censusCases?: any[];
+  contextGeneration?: number;
+}
+
 export async function interpretWithModel(
-  body: MateInterpretationRequestBody
+  body: MateInterpretationRequestBody,
+  opts: MateInterpretOptions = {}
 ): Promise<MateInterpretation> {
   // AI-15: Bounded, explicit allowlist for conversationContext, runtimeContext, and censusSummary.
   // Never spread arbitrary client fields or forward un-scrubbed nested strings externally.
@@ -129,7 +149,71 @@ export async function interpretWithModel(
     };
   }
 
-  // Try OpenAI gpt-4o-mini first with low temperature for fast structured JSON
+  if (isMateEngineEnabled()) {
+    const cfg = resolveSectionExecutionConfig("mate", "mate_interpret");
+    const cp = safeOutbound.conversationContext.currentPatient;
+    const aiRes = await executeClinicalAiTask<MateInterpretation>(
+      {
+        taskId: "mate_interpret",
+        mode: cfg.mode,
+        overrideModelLadder: cfg.overrideModelLadder,
+        sourceText: safeOutbound.utterance,
+        buildPrompt: (scrubbedUtterance) => ({
+          systemPrompt: MATE_SYSTEM_PROMPT,
+          userPrompt: JSON.stringify({ ...safeOutbound, utterance: scrubbedUtterance }),
+        }),
+        context: {
+          uid: opts.uid ?? null,
+          workspaceId: opts.workspaceId ?? null,
+          caseWorkspaceId: opts.caseWorkspaceId ?? null,
+          currentBed: cp?.bed ?? null,
+          currentDisplayId: cp?.displayId ?? null,
+          focusCaseId: opts.focusCaseId ?? null,
+          inUseCaseId: opts.inUseCaseId ?? null,
+          focusAuthorized: opts.focusAuthorized,
+          censusCases: opts.censusCases,
+        },
+      },
+      opts.engineOptions
+    );
+
+    if (aiRes.ok && aiRes.data) {
+      return aiRes.data;
+    }
+
+    if (aiRes.verificationStatus === "policy_blocked") {
+      return {
+        conversationalReply: "Please refer to the target patient by bed number or case ID within your active workspace.",
+        tasks: [],
+        needsClarification: true,
+        clarificationQuestion: "Which patient in your active ER should I use?",
+        confidence: "LOW",
+      };
+    }
+
+    if (
+      aiRes.clarificationRequired ||
+      aiRes.verificationStatus === "incomplete_clinician_review" ||
+      /AI-09|target patient|clarification/i.test(aiRes.safeError?.message || "")
+    ) {
+      return {
+        conversationalReply: "Which patient should I apply that update to?",
+        tasks: [],
+        needsClarification: true,
+        clarificationQuestion: "Which bed or case number is this for?",
+        confidence: "LOW",
+      };
+    }
+
+    return {
+      conversationalReply: "I'm ready. How can I help with this patient or your ER list?",
+      tasks: [],
+      needsClarification: false,
+      confidence: "LOW",
+    };
+  }
+
+  // Try OpenAI gpt-4o-mini first with low temperature for fast structured JSON (Baseline)
   if (process.env.OPENAI_API_KEY && process.env.OPENAI_API_KEY !== "MY_OPENAI_API_KEY") {
     try {
       const controller = new AbortController();
@@ -166,7 +250,7 @@ export async function interpretWithModel(
     }
   }
 
-  // Fallback to Claude Sonnet if Anthropic key is present
+  // Fallback to Claude Sonnet if Anthropic key is present (Baseline)
   if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY !== "MY_ANTHROPIC_API_KEY") {
     try {
       const controller = new AbortController();
@@ -212,35 +296,153 @@ export async function interpretWithModel(
   };
 }
 
-// Route handler
-router.post("/interpret", requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const { utterance, conversationContext, runtimeContext, censusSummary } = req.body;
-    if (!utterance || typeof utterance !== "string" || !utterance.trim()) {
-      return res.status(400).json({ error: "Utterance is required" });
+export interface MateRouteDeps {
+  engineOptions?: EngineOptions;
+}
+
+export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
+  return async (req: AuthRequest, res: Response) => {
+    try {
+      const safeBody = stripClientGateOverrides(req.body || {});
+      const { utterance, conversationContext, runtimeContext, censusSummary } = safeBody;
+      if (!utterance || typeof utterance !== "string" || !utterance.trim()) {
+        return res.status(400).json({ error: "Utterance is required" });
+      }
+
+      const actorUid = String(req.user?.uid || "anonymous");
+      const actorWorkspace =
+        typeof req.user?.hospitalId === "string" && req.user.hospitalId.trim()
+          ? req.user.hospitalId.trim()
+          : null;
+      const caseWorkspaceId =
+        typeof safeBody.caseWorkspaceId === "string" && safeBody.caseWorkspaceId.trim()
+          ? safeBody.caseWorkspaceId.trim()
+          : null;
+
+      if (isMateEngineEnabled() && actorWorkspace && caseWorkspaceId && actorWorkspace !== caseWorkspaceId) {
+        return res.status(403).json({
+          success: false,
+          code: "POLICY_BLOCKED",
+          error: "Cross-workspace target rejected.",
+          data: {
+            conversationalReply: "That patient belongs to a different workspace.",
+            tasks: [],
+            needsClarification: false,
+            confidence: "LOW",
+          },
+        });
+      }
+
+      const interpretation = await interpretWithModel(
+        {
+          utterance,
+          conversationContext,
+          runtimeContext,
+          censusSummary,
+        },
+        {
+          engineOptions: deps.engineOptions,
+          uid: actorUid,
+          workspaceId: actorWorkspace,
+          caseWorkspaceId,
+          focusCaseId: typeof safeBody.focusCaseId === "string" ? safeBody.focusCaseId : null,
+          inUseCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
+          focusAuthorized: typeof safeBody.focusAuthorized === "boolean" ? safeBody.focusAuthorized : undefined,
+          censusCases: Array.isArray(safeBody.censusCases) ? safeBody.censusCases : undefined,
+        }
+      );
+
+      if (!isMateEngineEnabled()) {
+        return res.json({ success: true, data: interpretation });
+      }
+
+      const cp = conversationContext?.currentPatient;
+      const censusList = Array.isArray(safeBody.censusCases) ? safeBody.censusCases : undefined;
+      const contract = mapMateOutputToContract(interpretation, {
+        actorUid,
+        hospitalId: actorWorkspace,
+        conversationId: typeof safeBody.conversationId === "string" ? safeBody.conversationId : "mate-conv",
+        deterministicCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
+        deterministicBedNo: typeof cp?.bed === "string" ? cp.bed : null,
+        scribeSessionId: null,
+        contextGeneration: typeof safeBody.contextGeneration === "number" ? safeBody.contextGeneration : 1,
+        sourceUtterance: utterance,
+        censusCases: censusList,
+        activeCase: censusList && safeBody.inUseCaseId ? censusList.find((c: any) => c?.id === safeBody.inUseCaseId) || null : null,
+        focusCaseId: typeof safeBody.focusCaseId === "string" ? safeBody.focusCaseId : null,
+        inUseCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
+      });
+
+      const finalInterp: MateInterpretation = {
+        ...contract.interpretation,
+        ...(contract.writeAuthorization.requiresClarification
+          ? {
+              needsClarification: true,
+              clarificationQuestion: contract.writeAuthorization.clarificationQuestion,
+              tasks: contract.writeAuthorization.authorized ? contract.interpretation.tasks : [],
+            }
+          : {}),
+      };
+
+      const contextGeneration = typeof safeBody.contextGeneration === "number" ? safeBody.contextGeneration : 1;
+      const clarificationBlockedWrite =
+        finalInterp.needsClarification === true &&
+        finalInterp.tasks.length === 0 &&
+        contract.writeAuthorization.authorized === true;
+
+      const writeAuthorization = clarificationBlockedWrite
+        ? {
+            ...contract.writeAuthorization,
+            authorized: false,
+            requiresClarification: true,
+            clarificationQuestion:
+              finalInterp.clarificationQuestion || contract.writeAuthorization.clarificationQuestion,
+            reason:
+              contract.writeAuthorization.reason ||
+              "Target patient clarification required before clinical write.",
+          }
+        : contract.writeAuthorization;
+
+      const heldUpdate =
+        contract.heldUpdate ||
+        (clarificationBlockedWrite
+          ? appendHeldUpdate(null, utterance, contextGeneration)
+          : null);
+
+      return res.json({
+        success: true,
+        data: finalInterp,
+        mateContract: {
+          writeAuthorization,
+          heldUpdate,
+          requiresConfirmation: contract.requiresConfirmation || clarificationBlockedWrite,
+          disambiguation: contract.disambiguation
+            ? {
+                status: contract.disambiguation.status,
+                caseId: contract.disambiguation.caseId,
+                bedNo: contract.disambiguation.bedNo,
+              }
+            : null,
+          validatedTasks: contract.validatedTasks,
+        },
+      });
+    } catch (err: any) {
+      console.error("[MATE Interpret] Server route error:", err?.message || err);
+      return res.status(500).json({
+        success: false,
+        error: "Interpretation unavailable",
+        data: {
+          conversationalReply: "Sorry, I didn't catch that. Could you please rephrase?",
+          tasks: [],
+          needsClarification: false,
+          confidence: "LOW",
+        },
+      });
     }
+  };
+}
 
-    const interpretation = await interpretWithModel({
-      utterance,
-      conversationContext,
-      runtimeContext,
-      censusSummary,
-    });
-
-    return res.json({ success: true, data: interpretation });
-  } catch (err: any) {
-    console.error("[MATE Interpret] Server route error:", err?.message || err);
-    return res.status(500).json({
-      success: false,
-      error: "Interpretation unavailable",
-      data: {
-        conversationalReply: "Sorry, I didn't catch that. Could you please rephrase?",
-        tasks: [],
-        needsClarification: false,
-        confidence: "LOW",
-      },
-    });
-  }
-});
+// Route handler (intentionally NOT credit-metered — downstream Scribe/clinical routes are metered)
+router.post("/interpret", requireAuth, createMateInterpretHandler());
 
 export default router;

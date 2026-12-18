@@ -222,7 +222,15 @@ export function meterCredits(action: CreditAction, getDb: () => any) {
     let db: any;
     try { db = getDb(); } catch { return next(); }
 
+    const locals: Record<string, any> =
+      (res as any).locals && typeof (res as any).locals === "object"
+        ? (res as any).locals
+        : ((res as any).locals = {});
+    locals.creditMeterAction = action;
+    locals.creditMeterCost = cost;
+
     const check = await checkCreditAccess(db, uid, String(req.user?.email || ""), req.user?.email_verified, action);
+    locals.creditCheckStatus = check.status;
     if (check.status === "free") return next();
     if (check.status === "email_not_verified") {
       return res.status(403).json({ success: false, code: "EMAIL_NOT_VERIFIED", error: EMAIL_NOT_VERIFIED_MESSAGE });
@@ -237,7 +245,7 @@ export function meterCredits(action: CreditAction, getDb: () => any) {
       });
     }
 
-    // Charge after the response is sent, only if it succeeded.
+    // Charge after the response is sent, only if it succeeded (and only if route did not already commit idempotent billing).
     let captured: any = undefined;
     const origJson = res.json.bind(res);
     (res as any).json = (body: any) => { captured = body; return origJson(body); };
@@ -245,8 +253,14 @@ export function meterCredits(action: CreditAction, getDb: () => any) {
     res.on("finish", () => {
       if (charged) return;
       charged = true;
+      if (locals.aiEngineBillingHandled === true) return;
       if (!shouldChargeResponse(res.statusCode, captured)) return;
-      deductCredits(db, uid, action, cost).catch((e: any) =>
+      const reqId = typeof req.headers?.["x-idempotency-key"] === "string" && req.headers["x-idempotency-key"].trim()
+        ? req.headers["x-idempotency-key"].trim()
+        : typeof req.body?.requestId === "string" && req.body.requestId.trim()
+        ? req.body.requestId.trim()
+        : undefined;
+      deductCredits(db, uid, action, cost, new Date(), reqId).catch((e: any) =>
         console.error(`[credit-meter:${action}] deduction failed for ${uid}:`, e?.message || e));
     });
     return next();

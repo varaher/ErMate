@@ -411,10 +411,10 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
   case_sheet_extract_complex: {
     ...BASELINE_POLICIES.case_sheet_extract_complex,
     mode: "candidate_modernized",
-    description: "Candidate: Complex Case Sheet extraction (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated])",
+    description: "Candidate: Complex Case Sheet extraction (GPT-6.2 Sol [or benchmark-gated GPT-6.3 Astra] -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated])",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
     modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   case_sheet_hpi: {
@@ -438,10 +438,10 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
   discharge_summary: {
     ...BASELINE_POLICIES.discharge_summary,
     mode: "candidate_modernized",
-    description: "Candidate: Discharge Summary (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    description: "Candidate: Discharge Summary (GPT-6.2 Sol [or benchmark-gated GPT-6.3 Astra] -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
     modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   advanced_documentation: {
@@ -456,10 +456,10 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
   handover_parse: {
     ...BASELINE_POLICIES.handover_parse,
     mode: "candidate_modernized",
-    description: "Candidate: Handover structured parse (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    description: "Candidate: Handover structured parse (GPT-6.2 Sol [or benchmark-gated GPT-6.3 Astra] -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
     modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
     longInputThresholdChars: 8000,
     longInputModelId: "gpt-6.2-sol",
@@ -476,10 +476,10 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
   handover_refine: {
     ...BASELINE_POLICIES.handover_refine,
     mode: "candidate_modernized",
-    description: "Candidate: Handover refinement (GPT-6.2 Sol -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
+    description: "Candidate: Handover refinement (GPT-6.2 Sol [or benchmark-gated GPT-6.3 Astra] -> Claude Sonnet 5.5 -> Gemini Neon [quota-gated]; Hydrogen forbidden)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
+    allowedModels: ["gpt-6.2-sol", "gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
     modelLadder: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
   },
   mate_interpret: {

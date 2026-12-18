@@ -101,6 +101,26 @@ import { meterCredits } from "./server/services/creditMeter.ts";
 import { apiRateLimit } from "./server/middleware/rateLimit.ts";
 import paymentsRouter from "./server/routes/payments.ts";
 import accountRouter from "./server/routes/account.routes.ts";
+import {
+  isCaseSheetEngineEnabled,
+  isDischargeEngineEnabled,
+  isHandoverEngineEnabled,
+} from "./server/aiEngine/featureGates.ts";
+import {
+  createAiDischargeHandler,
+  createHandoverChatHandler,
+  createHandoverCompileSheetHandler,
+  createScribeChatHandler,
+  createScribeExtractHandler,
+  createVoiceDictationHandler,
+} from "./server/routes/phase2Handlers.ts";
+
+const voiceDictationPhase2Handler = createVoiceDictationHandler();
+const aiDischargePhase2Handler = createAiDischargeHandler();
+const handoverChatPhase2Handler = createHandoverChatHandler();
+const scribeExtractPhase2Handler = createScribeExtractHandler();
+const scribeChatPhase2Handler = createScribeChatHandler();
+const handoverCompileSheetPhase2Handler = createHandoverCompileSheetHandler();
 const SCRIBE_EXTRACTION_GUARDRAILS = `
 
 ERMATE CLINICAL EXTRACTION GUARDRAILS — THESE RULES OVERRIDE ANY CONFLICTING EXTRACTION BEHAVIOUR:
@@ -931,11 +951,15 @@ app.post("/api/voice-dictation", requireAuth, meterCredits("voice_dictation", ()
   } catch (e: any) {
     console.warn("[voice-dictation] credit lookup failed; not blocking clinical use:", e?.message || e);
   }
-  if (aiCredits !== undefined && Number(aiCredits) < 1) {
+  if (aiCredits !== undefined && Number(aiCredits) < 1 && res.locals?.creditCheckStatus !== "free") {
     return res.status(403).json({ 
       success: false, 
       error: "Insufficient AI Scribe credits. Please refill your credits in the Team & Billing settings." 
     });
+  }
+
+  if (isCaseSheetEngineEnabled()) {
+    return voiceDictationPhase2Handler(req, res);
   }
 
   const safeSpeechText = deidentifyText(speechText).deidentified;
@@ -1165,6 +1189,9 @@ Return ONLY a valid JSON object matching this exact shape:
 
 // 5. AI Discharge Summary Narrative Generator
 app.post("/api/ai-discharge", requireAuth, meterCredits("ai_discharge", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  if (isDischargeEngineEnabled()) {
+    return aiDischargePhase2Handler(req, res);
+  }
   try {
   const { caseData, profileState, hospitalName } = req.body;
 
@@ -1756,6 +1783,9 @@ ${pendingPromptSection}
 
 // 6. AI Shift Handover Assistant
 app.post("/api/handover-chat", requireAuth, meterCredits("handover_chat", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  if (isHandoverEngineEnabled()) {
+    return handoverChatPhase2Handler(req, res);
+  }
   const { messages, currentPatients } = req.body;
 
   try {
@@ -1941,6 +1971,9 @@ app.post("/api/mlc-extract", requireAuth, meterCredits("vision_scan", () => fire
 
 // 5b. AI Scribe Dictation Extractor
 app.post("/api/scribe-extract", requireAuth, meterCredits("scribe_extract", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  if (isCaseSheetEngineEnabled()) {
+    return scribeExtractPhase2Handler(req, res);
+  }
   const { dictation } = req.body;
   if (!dictation) return res.status(400).json({ error: "No dictation provided" });
   try {
@@ -2035,6 +2068,9 @@ app.post("/api/scribe-extract", requireAuth, meterCredits("scribe_extract", () =
 
 // 5c. AI Scribe Chat Assistant with Textbook References & Post-Dictation Summarizer
 app.post("/api/scribe-chat", requireAuth, meterCredits("scribe_chat", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  if (isCaseSheetEngineEnabled()) {
+    return scribeChatPhase2Handler(req, res);
+  }
   const { userInput, patientAgeYears, caseContext, caseId, messages, caseData } = req.body;
 
   // New two-way turn format with parallel Extraction & Clinical Reasoning
@@ -3223,8 +3259,14 @@ app.post("/api/scribe-ocr-scan", requireAuth, meterCredits("vision_scan", () => 
   }
 });
 
-// 6.5. AI-Assisted Structured Handover Parser (EMR Paste & Case Sheet Camera OCR)
+// 6.5. [SHADOWED DUPLICATE] Active handler is extractionRouter in server/routes/extraction.routes.ts
+// (mounted earlier in Express). Kept unreachable and returning 410 so legacy fallback is never silently invoked.
 app.post("/api/handover/parse-structured", requireAuth, meterCredits("handover_parse", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  return res.status(410).json({
+    success: false,
+    code: "DUPLICATE_ROUTE_SHADOWED",
+    error: "Active handler is registered in server/routes/extraction.routes.ts.",
+  });
   const { image, mimeType, rawText, doctorName } = req.body;
 
   try {
@@ -3477,6 +3519,9 @@ CRITICAL RULES:
 
 // 6.6. AI Handover Sheet Compiler (Extracts & Maps All Clinical Data into Doctors' Handover Sheet Columns)
 app.post("/api/handover/compile-sheet", requireAuth, meterCredits("handover_compile", () => firestoreAdmin), async (req: AuthRequest, res) => {
+  if (isHandoverEngineEnabled()) {
+    return handoverCompileSheetPhase2Handler(req, res);
+  }
   const { patients } = req.body;
   if (!patients || !Array.isArray(patients) || patients.length === 0) {
     return res.status(400).json({ success: false, error: "No patient records provided for compilation." });

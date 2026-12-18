@@ -237,3 +237,66 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
    - Live browser click-through / physical printing / exported PDF/Word visual inspection: **NOT RUN**
    - Production cutover / `candidate_modernized` activation / deployment: **NOT PERFORMED (HOLD)**
 
+---
+
+## 9. Phase 2 Clinical AI Engine Integration (18 Dec 2026 — Starting from Commit `eb135c3`)
+
+**Release Status**: **HOLD** — `production_baseline` remains active by default (`getDefaultPolicyMode()`), all Phase 2 section gates (`AI_ENGINE_*_ENABLED`) default to `false`, benchmark-gated `gpt-6.3-astra` remains blocked (`AI_ASTRA_BENCHMARK_APPROVED` unset), and no deployment was performed.
+
+### A. Step 1 Route Usage Resolution & Duplicate Cleanup
+
+| Workflow | Endpoint | Authoritative Active Handler | Duplicate / Legacy Handler Disposition | Server Feature Gate Env Var (Default `false`) | Metering / Billing Coordination |
+|---|---|---|---|---|---|
+| **Case Sheet** | `POST /api/scribe-extract` | `server.ts` → `createScribeExtractHandler` (`server/routes/phase2Handlers.ts`) | None | `AI_ENGINE_CASE_SHEET_ENABLED` | `meterCredits('scribe_extract')` + `executeMeteredClinicalTask` (`chargeCreditsIdempotently`, `res.locals.aiEngineBillingHandled = true`) |
+| **Case Sheet** | `POST /api/voice/extract-clinical` | `server/routes/extraction.routes.ts` → `createVoiceExtractClinicalHandler` | None | `AI_ENGINE_CASE_SHEET_ENABLED` | `meterCredits('voice_extract')` + `executeMeteredClinicalTask` |
+| **Case Sheet** | `POST /api/voice-dictation` | `server.ts` → `createVoiceDictationHandler` (`server/routes/phase2Handlers.ts`) | Preserves server-side `users/{uid}.aiCredits` lookup when disabled | `AI_ENGINE_CASE_SHEET_ENABLED` | `meterCredits('voice_dictation')` + `executeMeteredClinicalTask` |
+| **Case Sheet** | `POST /api/case-sheet/hpi-from-case` | `server/routes/hpi.routes.ts` → `createHpiFromCaseHandler` | None | `AI_ENGINE_CASE_SHEET_ENABLED` | Free (`requireAuth`, not credit-metered) |
+| **Case Sheet / Q&A** | `POST /api/scribe-chat` | `server.ts` → `createScribeChatHandler` (`server/routes/phase2Handlers.ts`) | Preserves `processScribeChatTurn` + strict Sonnet-only `clinical_qa` | `AI_ENGINE_CASE_SHEET_ENABLED` | Single `scribe_chat` idempotent deduction via `chargeCreditsIdempotently` |
+| **Discharge Summary** | `POST /api/ai-discharge` | `server.ts` → `createAiDischargeHandler` (`server/routes/phase2Handlers.ts`) | Preserves arrival vs discharge vitals + explicit outpatient `dischargeMedications` grounding | `AI_ENGINE_DISCHARGE_ENABLED` | `meterCredits('ai_discharge')` + `executeMeteredClinicalTask` |
+| **Discharge Summary** | `POST /api/discharge-summary` | `server/routes/extraction.routes.ts` → `createDischargeSummaryHandler` | Legacy plain-text summary preserved behind flag | `AI_ENGINE_DISCHARGE_ENABLED` | `meterCredits('discharge_summary')` + `executeMeteredClinicalTask` |
+| **Discharge Summary** | `POST /api/discharge-summary/generate` | `server/routes/extraction.routes.ts` → `createDischargeSummaryGenerateHandler` | Direct EMR paste handler; no silent heuristic draft on candidate failure | `AI_ENGINE_DISCHARGE_ENABLED` | `meterCredits('discharge_summary')` + `executeMeteredClinicalTask` |
+| **Handover** | `POST /api/handover/parse-structured` | `server/routes/extraction.routes.ts` → `createHandoverParseStructuredHandler` | **Shadowed duplicate** in `server.ts:3221` explicitly returns `410 DUPLICATE_ROUTE_SHADOWED`; `server/handover.routes.ts` remains unmounted dead code | `AI_ENGINE_HANDOVER_ENABLED` | `meterCredits('handover_parse')` + `executeMeteredClinicalTask`; AI-21 image approval & explicit `502`/`504` preserved |
+| **Handover** | `POST /api/handover-chat` | `server.ts` → `createHandoverChatHandler` (`server/routes/phase2Handlers.ts`) | None | `AI_ENGINE_HANDOVER_ENABLED` | `meterCredits('handover_chat')` + `executeMeteredClinicalTask` |
+| **Handover** | `POST /api/handover/compile-sheet` | `server.ts` → `createHandoverCompileSheetHandler` (`server/routes/phase2Handlers.ts`) | Strict Sonnet-only (`handover_compile`); re-injects local identity via `getOriginalHandoverIdentity` | `AI_ENGINE_HANDOVER_ENABLED` | `meterCredits('handover_compile')` + `executeMeteredClinicalTask` |
+| **MATE** | `POST /api/mate/interpret` | `server/routes/mate.routes.ts` → `createMateInterpretHandler` | Preserves zero `meterCredits` middleware in `mate.routes.ts`; holds clinical writes on Stage 0 / AI-09 clarification | `AI_ENGINE_MATE_ENABLED` | Intentionally unmetered (`requireAuth` only) |
+
+### B. Feature Gates, Billing Coordination & Rollback Guarantees
+
+1. **Server-Controlled Feature Gates (`server/aiEngine/featureGates.ts`)**:
+   - `AI_ENGINE_CASE_SHEET_ENABLED`, `AI_ENGINE_DISCHARGE_ENABLED`, `AI_ENGINE_HANDOVER_ENABLED`, `AI_ENGINE_MATE_ENABLED` all default to `false`.
+   - `stripClientGateOverrides` strips `mode`, `policyMode`, `model`, `modelLadder`, `overrideModelLadder`, `featureGate`, `useCandidateEngine`, `engineEnabled`, `benchmarkGateApproved`, `geminiNeonQuotaConfirmed`, `astraPrimary`, and `aiCredits` from request payloads.
+   - `gpt-6.3-astra` candidate primary support is added to `allowedModels` of `CANDIDATE_POLICIES` for `case_sheet_extract_complex`, `discharge_summary`, `handover_parse`, and `handover_refine` in `server/aiEngine/policies.ts`, remaining `POLICY_BLOCKED` unless `AI_ASTRA_BENCHMARK_APPROVED=true` AND `AI_ASTRA_PRIMARY_TASKS` lists the eligible task (never allowed for `clinical_qa` or `handover_compile`).
+2. **Billing & Workspace Boundary (`server/aiEngine/routeBilling.ts`, `server/services/creditMeter.ts`, `server/aiEngine/billing.ts`)**:
+   - `executeMeteredClinicalTask` sets `res.locals.aiEngineBillingHandled = true` so Express `meterCredits`'s `res.on("finish")` hook skips legacy `deductCredits`, preventing double deductions.
+   - `chargeCreditsIdempotently` charges at most once per `(uid, workspaceId, taskId, requestId)` on `verified_ai_success` + `billing.chargeable === true`, charging **0 credits** on team/hospital exemptions (`creditCheckStatus === "free"`), cross-workspace 403 blocks, validation 422 rejections, source-corrected drafts, or provider failures.
+   - `meterCredits` safely initializes `res.locals` when invoked with minimal mock `EventEmitter` response objects.
+3. **Downstream Mapper Fixes (`server/aiEngine/mappers.ts`, `server/routes/mate.routes.ts`)**:
+   - `mapCaseSheetOutputToExtractionContract` reads demographics from `src.demographics` with lossless fallback to top-level `age`/`ageUnit`/`sex`/`weightKg` fields.
+   - `mapMateOutputToContract` & `createMateInterpretHandler` block `NO_REFERENCE` writes when occupied `censusCases` exist (unless `focusAuthorized` or `explicitNewCase`), and populate `heldUpdate` + `writeAuthorization.authorized = false` on AI-09/Stage 0 clarification.
+4. **Immediate Rollback**:
+   - Resetting any `AI_ENGINE_*_ENABLED` environment variable to `false` (or unsetting it) immediately reverts that workflow's routes to their exact baseline implementations with zero code deployment or schema migration.
+5. **Non-AI Workflows Untouched**:
+   - `NO_AI_WORKFLOWS` (`deterministic_mate_commands`, `registry_handover_compilation`, `handover_exports`, `handover_logging`) remain 100% deterministic with zero LLM calls.
+
+### C. Phase 2 Verification Results (`TZ=Asia/Kolkata`)
+
+1. **New Phase 2 Integration Suite (`verify_clinical_ai_phase2_integration.ts`)**: **14 passed, 0 failed** (`P2-01`–`P2-14` covering disabled flags, client override stripping, Case Sheet, Discharge Summary, Handover multi-patient + AI-21 + Sonnet-only compile, MATE Stage 0 + workspace isolation, Astra benchmark gate, concurrent idempotency, team exemption, rollback, and `NO_AI_WORKFLOWS`, executed via mocked provider adapters & transactional mock Firestore).
+2. **Existing Foundation & Handover Suites**:
+   - `verify_clinical_ai_phase1c_residuals.ts`: **23 passed, 0 failed**
+   - `verify_clinical_ai_phase1c.ts`: **55 passed, 0 failed**
+   - `verify_clinical_ai_benchmark.ts`: **39 passed, 0 failed**
+   - `verify_clinical_ai_adversarial.ts`: **62 passed, 0 failed**
+   - All **13/13** `verify_handover_*.ts` suites + `verify_whatsapp_share.ts`: **14/14 PASSED**
+   - Core Case Sheet / Discharge / MATE / Credit / Security / Extraction sweep: **47/49 PASSED** (same 2 pre-existing unrelated legacy failures in untouched `verify_discharge_capture.ts` and `verify_mate_cross_platform_parity.ts`).
+3. **Static & Build Checks**:
+   - `node guardAgainstGemini.js`: **PASSED (0 violations)**
+   - `npx tsc --noEmit -p .`: **PASSED (exit 0)**
+   - `npm run build` (`vite build` + `esbuild` `dist/server.cjs` 1.4mb): **PASSED (exit 0)**
+   - `compile_applet` & `lint_applet`: **Co-executed at turn completion**
+4. **Explicitly NOT RUN**:
+   - Live OpenAI / Anthropic / Google / Gemini Vision API calls: **NOT RUN**
+   - Real Firebase Emulator / live Firestore contention: **NOT RUN**
+   - Live browser UI click-through & physical print/export visual inspection: **NOT RUN**
+   - Production `AI_ENGINE_*_ENABLED=true` activation or Cloud Run / Firebase deployment: **NOT PERFORMED (HOLD)**
+
+
