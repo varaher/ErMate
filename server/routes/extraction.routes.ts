@@ -216,11 +216,79 @@ router.post(
 );
 
 // ── Route 2: Paste EMR & Case Sheet Image → handover extraction ─────────────────
-router.post(
-  '/api/handover/parse-structured',
-  requireAuth,
-  meterCredits('handover_parse', () => db),
-  async (req: AuthRequest, res: Response) => {
+
+export interface HandoverParseStructuredDeps {
+  runImageVision?: (input: {
+    image: string;
+    mimeType: string;
+    textPrompt: string;
+    systemInstruction: string;
+    schema: Record<string, any>;
+  }) => Promise<Record<string, any> | null>;
+  runTextExtraction?: (
+    rawText: string,
+    doctorName?: string,
+    patientName?: string
+  ) => Promise<any>;
+}
+
+async function defaultRunImageVision(input: {
+  image: string;
+  mimeType: string;
+  textPrompt: string;
+  systemInstruction: string;
+  schema: Record<string, any>;
+}): Promise<Record<string, any> | null> {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    throw new Error('ErMate API key is missing');
+  }
+  const ai = new GoogleGenAI({ apiKey });
+  const imagePart = {
+    inlineData: {
+      mimeType: input.mimeType || "image/jpeg",
+      data: input.image,
+    },
+  };
+  const textPart = { text: input.textPrompt };
+  const candidates = ['gemini-2.0-flash', 'gemini-1.5-flash'];
+  let lastErr: any = null;
+
+  for (const modelCandidate of candidates) {
+    try {
+      const resp = await ai.models.generateContent({
+        model: modelCandidate,
+        contents: { parts: [imagePart, textPart] },
+        config: {
+          systemInstruction: input.systemInstruction,
+          temperature: 0.0,
+          responseMimeType: "application/json",
+          responseSchema: input.schema,
+        },
+      });
+      if (resp.text) {
+        return JSON.parse(resp.text);
+      }
+    } catch (mErr: any) {
+      lastErr = mErr;
+      console.warn(
+        `[Parse-Structured Vision] Candidate ${modelCandidate} failed:`,
+        sanitizeDiagnosticMessage(mErr?.message || String(mErr))
+      );
+    }
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
+export function createHandoverParseStructuredHandler(deps: HandoverParseStructuredDeps = {}) {
+  const runImageVision = deps.runImageVision || defaultRunImageVision;
+  const runTextExtraction =
+    deps.runTextExtraction ||
+    ((rawText: string, doctorName?: string, patientName?: string) =>
+      extractHandoverData(rawText, doctorName, patientName));
+
+  return async (req: AuthRequest, res: Response) => {
     const {
       image,
       mimeType,
@@ -229,7 +297,8 @@ router.post(
       patientName,
       imageApprovedForTransmission,
       imageDeidentificationReview,
-    } = req.body;
+      textOnlyContinuationAfterImageFailure,
+    } = req.body || {};
 
     const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
     const hasImage = typeof image === 'string' && image.length > 10;
@@ -256,114 +325,145 @@ router.post(
     console.log('[Route] parse-structured — text length:', hasText ? rawText.length : 0, 'hasImage:', hasImage, 'mode:', imgCheck.mode);
 
     if (hasImage) {
-      try {
-        const apiKey = process.env.GEMINI_API_KEY;
-        if (!apiKey) {
-          throw new Error('ErMate API key is missing');
-        }
-        const ai = new GoogleGenAI({ apiKey });
-
-        const schema = {
-          type: Type.OBJECT,
-          properties: {
-            name: { type: Type.STRING, description: "Bed ID or anonymized patient label only (never personal patient name)" },
-            ageGender: { type: Type.STRING, description: "Age and gender (e.g., 57F, 45y / Male, or 'Unknown')" },
-            inERSince: { type: Type.STRING, description: "Time or timestamp when patient arrived" },
-            triage: { type: Type.STRING, description: "Triage Priority level ('P1 (Immediate)', 'P2 (Urgent)', 'P3 (Non-Urgent)')" },
-            vitals: { type: Type.STRING, description: "Vital signs extracted or summarized" },
-            presentingComplaint: { type: Type.STRING, description: "Chief presenting complaint, primary symptoms, onset, duration" },
-            rawNotes: { type: Type.STRING, description: "Transcription or compilation of raw text" },
-            structuredSBAR: {
-              type: Type.OBJECT,
-              properties: {
-                situation: { type: Type.STRING, description: "Situation (S): Bed/room, age/gender, and FULL provisional diagnosis. Do not use generic placeholders like 'Under evaluation'." },
-                background: { type: Type.STRING, description: "Background (B): Extract ALL details of comorbidities, past medical history, and surgical history. NEVER return 'No background parsed'." },
-                assessment: { type: Type.STRING, description: "Assessment (A): Most recent vitals, physical exam highlights, investigations." },
-                recommendation: { type: Type.STRING, description: "Recommendation (R): Pending actions, transfers, consults." }
-              },
-              required: ["situation", "background", "assessment", "recommendation"]
-            }
-          },
-          required: ["name", "ageGender", "triage", "vitals", "presentingComplaint", "rawNotes", "structuredSBAR"]
-        };
-
-        // The typed overlay text is de-identified before it leaves the server.
-        let safeOverlayText = hasText ? deidentifyText(rawText).deidentified : "";
-        if (safeOverlayText && typeof patientName === 'string' && patientName.trim()) {
-          for (const tok of patientName.split(/\s+/).filter((t: string) => t.length > 2)) {
-            safeOverlayText = safeOverlayText.replace(new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, 'gi'), '[PATIENT]');
+      const schema = {
+        type: Type.OBJECT,
+        properties: {
+          name: { type: Type.STRING, description: "Bed ID or anonymized patient label only (never personal patient name)" },
+          ageGender: { type: Type.STRING, description: "Age and gender (e.g., 57F, 45y / Male, or 'Unknown')" },
+          inERSince: { type: Type.STRING, description: "Time or timestamp when patient arrived" },
+          triage: { type: Type.STRING, description: "Triage Priority level ('P1 (Immediate)', 'P2 (Urgent)', 'P3 (Non-Urgent)')" },
+          vitals: { type: Type.STRING, description: "Vital signs extracted or summarized" },
+          presentingComplaint: { type: Type.STRING, description: "Chief presenting complaint, primary symptoms, onset, duration" },
+          rawNotes: { type: Type.STRING, description: "Transcription or compilation of raw text" },
+          structuredSBAR: {
+            type: Type.OBJECT,
+            properties: {
+              situation: { type: Type.STRING, description: "Situation (S): Bed/room, age/gender, and FULL provisional diagnosis. Do not use generic placeholders like 'Under evaluation'." },
+              background: { type: Type.STRING, description: "Background (B): Extract ALL details of comorbidities, past medical history, and surgical history. NEVER return 'No background parsed'." },
+              assessment: { type: Type.STRING, description: "Assessment (A): Most recent vitals, physical exam highlights, investigations." },
+              recommendation: { type: Type.STRING, description: "Recommendation (R): Pending actions, transfers, consults." }
+            },
+            required: ["situation", "background", "assessment", "recommendation"]
           }
-        }
+        },
+        required: ["name", "ageGender", "triage", "vitals", "presentingComplaint", "rawNotes", "structuredSBAR"]
+      };
 
-        const textPrompt = `You are an expert Emergency Medicine Clinical Lead extracting a clinical handover from a de-identified case sheet photo or referral letter. Extract clinical information (bed ID, age/gender, triage, vitals, chief complaints, PMH, diagnosis, done actions, pending tasks). Do not output personal names or phone numbers. Text overlay: "${safeOverlayText}"`;
-        const systemInstruction = "You are an expert emergency medical scribe specializing in clinical shift handovers. Convert medical documents and case sheet images into structured clinical handovers in JSON.";
-        const phiCheck = validateOutboundPayloadNoPhi({
-          systemPrompt: systemInstruction,
-          userPrompt: textPrompt,
-          patientName: typeof patientName === 'string' ? patientName : undefined,
-          clinicianName: typeof doctorName === 'string' ? doctorName : undefined,
+      // The typed overlay text is de-identified before it leaves the server.
+      let safeOverlayText = hasText ? deidentifyText(rawText).deidentified : "";
+      if (safeOverlayText && typeof patientName === 'string' && patientName.trim()) {
+        for (const tok of patientName.split(/\s+/).filter((t: string) => t.length > 2)) {
+          safeOverlayText = safeOverlayText.replace(new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, 'gi'), '[PATIENT]');
+        }
+      }
+
+      const textPrompt = `You are an expert Emergency Medicine Clinical Lead extracting a clinical handover from a de-identified case sheet photo or referral letter. Extract clinical information (bed ID, age/gender, triage, vitals, chief complaints, PMH, diagnosis, done actions, pending tasks). Do not output personal names or phone numbers. Text overlay: "${safeOverlayText}"`;
+      const systemInstruction = "You are an expert emergency medical scribe specializing in clinical shift handovers. Convert medical documents and case sheet images into structured clinical handovers in JSON.";
+      const phiCheck = validateOutboundPayloadNoPhi({
+        systemPrompt: systemInstruction,
+        userPrompt: textPrompt,
+        patientName: typeof patientName === 'string' ? patientName : undefined,
+        clinicianName: typeof doctorName === 'string' ? doctorName : undefined,
+      });
+      if (!phiCheck.clean) {
+        return res.status(422).json({
+          success: false,
+          code: 'PHI_BLOCKED',
+          error: 'Protected health identifier detected in overlay text after de-identification; blocked external transmission.',
+          imageProcessed: false,
+          imagePreserved: true,
         });
-        if (!phiCheck.clean) {
-          return res.status(422).json({
-            success: false,
-            code: 'PHI_BLOCKED',
-            error: 'Protected health identifier detected in overlay text after de-identification; blocked external transmission.',
+      }
+
+      try {
+        const parsedData = await runImageVision({
+          image,
+          mimeType: imgCheck.mimeType || mimeType || 'image/jpeg',
+          textPrompt,
+          systemInstruction,
+          schema,
+        });
+
+        if (parsedData && typeof parsedData === 'object') {
+          return res.json({
+            success: true,
+            imageProcessed: true,
+            processingMode: hasText ? 'combined_image_and_text' : 'image_only',
+            data: parsedData,
+            extracted: parsedData,
           });
         }
 
-        const imagePart = {
-          inlineData: {
-            mimeType: mimeType || "image/jpeg",
-            data: image,
-          },
-        };
-        const textPart = { text: textPrompt };
-
-        const candidates = ['gemini-2.0-flash', 'gemini-1.5-flash'];
-        let parsedData: any = null;
-
-        for (const modelCandidate of candidates) {
-          try {
-            const resp = await ai.models.generateContent({
-              model: modelCandidate,
-              contents: { parts: [imagePart, textPart] },
-              config: {
-                systemInstruction,
-                temperature: 0.0,
-                responseMimeType: "application/json",
-                responseSchema: schema
-              }
-            });
-            if (resp.text) {
-              parsedData = JSON.parse(resp.text);
-              break;
-            }
-          } catch (mErr: any) {
-            console.warn(`[Parse-Structured Vision] Candidate ${modelCandidate} failed:`, sanitizeDiagnosticMessage(mErr?.message || String(mErr)));
-          }
-        }
-
-        if (parsedData) {
-          return res.json({ success: true, data: parsedData, extracted: parsedData });
-        }
+        // AI-21: Empty/malformed vision output on an approved image must NEVER silently fall back to text
+        return res.status(502).json({
+          success: false,
+          code: 'IMAGE_PROCESSING_FAILED',
+          error:
+            'Approved clinical image could not be extracted. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+          imageProcessed: false,
+          imagePreserved: true,
+          canRetryImage: true,
+          canContinueTextOnly: hasText,
+          requiresClinicianReview: true,
+          billing: { chargeable: false, reason: 'image_processing_failed' },
+        });
       } catch (imgErr: any) {
-        console.warn("[Parse-Structured] Image vision failed, falling back to text pipeline:", sanitizeDiagnosticMessage(imgErr?.message || String(imgErr)));
+        const safeErrMsg = sanitizeDiagnosticMessage(imgErr?.message || String(imgErr));
+        const isTimeout =
+          imgErr?.code === 'TIMEOUT' ||
+          imgErr?.name === 'AbortError' ||
+          /\b(?:timeout|timed\s*out|deadline\s+exceeded)\b/i.test(safeErrMsg);
+        console.warn(
+          `[Parse-Structured] Approved image vision failed (explicit failure, no silent text fallback):`,
+          safeErrMsg
+        );
+        return res.status(isTimeout ? 504 : 502).json({
+          success: false,
+          code: isTimeout ? 'IMAGE_PROCESSING_TIMEOUT' : 'IMAGE_PROCESSING_FAILED',
+          error: isTimeout
+            ? 'Approved clinical image processing timed out. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.'
+            : 'Approved clinical image processing failed. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+          imageProcessed: false,
+          imagePreserved: true,
+          canRetryImage: true,
+          canContinueTextOnly: hasText,
+          requiresClinicianReview: true,
+          billing: {
+            chargeable: false,
+            reason: isTimeout ? 'image_processing_timeout' : 'image_processing_failed',
+          },
+        });
       }
     }
 
-       // Never substitute a placeholder string for missing content — that risks
+    // Never substitute a placeholder string for missing content — that risks
     // fabricating a full clinical extraction from meaningless input.
     if (!hasText) {
       return res.status(422).json({
         success: false,
-        error: 'Image analysis failed and no text was provided. Please retry the photo or paste the case sheet text directly.',
+        error: 'No clinical text or approved image was provided. Please paste the case sheet text or attach a reviewed image.',
       });
     }
 
-    // Default to full 5-step handover pipeline
-    const result = await extractHandoverData(rawText, doctorName, patientName);
+    // Default to full 5-step handover pipeline (text-only)
+    const result = await runTextExtraction(rawText, doctorName, patientName);
+    if (textOnlyContinuationAfterImageFailure === true && result && typeof result === 'object') {
+      return res.json({
+        ...result,
+        imageProcessed: false,
+        processingMode: 'text_only_after_image_failure',
+        imageSkippedNotice: 'Image was not processed; handover was extracted from clinical text only.',
+      });
+    }
     return res.json(result);
-  }
+  };
+}
+
+router.post(
+  '/api/handover/parse-structured',
+  requireAuth,
+  meterCredits('handover_parse', () => db),
+  createHandoverParseStructuredHandler()
 );
 
 // ── Route 3: Generate discharge summary from registered case ─────

@@ -65,10 +65,14 @@ const LAB_OBJECT_SCHEMA = {
   properties: {
     name: { type: "string", minLength: 1 },
     value: NUM_OR_STR_OR_NULL,
+    result: STRING_OR_NULL,
     unit: STRING_OR_NULL,
     flag: STRING_OR_NULL,
     referenceRange: STRING_OR_NULL,
+    status: STRING_OR_NULL,
     timestamp: STRING_OR_NULL,
+    orderTime: STRING_OR_NULL,
+    resultTime: STRING_OR_NULL,
     isAbnormal: { type: ["boolean", "null"] },
   },
 };
@@ -353,6 +357,13 @@ export const HANDOVER_PARSE_SCHEMA: TaskSchemaSpec = {
               ],
             },
             procedures: {
+              anyOf: [
+                { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
+                { type: "string" },
+                { type: "null" },
+              ],
+            },
+            infusions: {
               anyOf: [
                 { type: "array", items: { anyOf: [{ type: "string" }, { type: "object", additionalProperties: true }] } },
                 { type: "string" },

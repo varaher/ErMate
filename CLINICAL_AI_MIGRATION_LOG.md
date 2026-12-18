@@ -197,3 +197,43 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
    - **Real Firebase Emulator / Live Firestore Transaction Contention**: **NOT RUN** (only mocked transaction retries were executed).
    - **Live Browser Execution** (Handover Quick Paste image modal interaction, print/PDF/Word export artifact inspection, cross-account browser sessions): **NOT RUN**.
    - **Production Route Cutover / `candidate_modernized` Activation / Deployment**: **NOT PERFORMED** (Release Status: **HOLD**).
+
+---
+
+## 8. Phase 1C Residual Defect Closure (17 Dec 2026 — Starting from Commit `14b775f`)
+
+**Release Status**: **HOLD** — `production_baseline` remains the locked active default (`getDefaultPolicyMode()`), `candidate_modernized` is NOT activated, no production model defaults changed, and no deployment was performed.
+
+### A. Residual Defect Closure Matrix (`AI-11`/`AI-18`, `AI-20`, `AI-21`)
+
+*(All prior `AI-01–AI-21` audit numbering is preserved unchanged.)*
+
+| ID | Residual Defect Summary | Root Cause on `14b775f` | Fix Location (File & Line) | Regression Test (`verify_clinical_ai_phase1c_residuals.ts`) | Baseline (`14b775f`) → Post-Fix Result | Remaining Runtime Limitations |
+|---|---|---|---|---|---|---|
+| **AI-11 / AI-18** | Numerical values transferred between patients inside narrative fields (`Bed 1: Lactate 2.1 / Bed 2: Lactate 6.2` swapped in summary; `Bed 1: HR 70 / Bed 2: HR 140` swapped in summary; BP leaked in ABCDE; serial Lactate timestamps swapped in narrative) passed validation; per-patient Handover completeness omitted (`Bed 1: Fever. HR 140. Lactate 6.2.` → `summary: Fever.`) passed as billable `verified_ai_success`; equivalent units/formatting (`gm/dL`↔`g/dL`, `18,400`↔`18400`, `2.10`↔`2.1`) failed lab span unit check | `checkParameterBoundVitalsAndLabs` only checked structured vital/lab fields (not narrative vitals/labs), compared only the first unit in a multi-lab clause, and did not normalize comma-formatted integers or `gm/dL`↔`g/dL`; `validateHandoverOutput` did not run `checkClinicalExtractionCompleteness` per patient | `server/aiEngine/validators.ts:164–172, 228–275, 305–560, 1154–1440, 2138–2285` | `Res1-TestA`, `Res1-TestB`, `Res1-TestC`, `Res1-TestC-Engine`, `Res1-1d`, `Res1-1e`, `Res1-Pos1`, `Res1-Pos2`, `Res1-Pos3` (9 assertions: exact Tests A/B/C, non-billable `incomplete_clinician_review` engine gate, ABCDE cross-patient BP leak, serial narrative timestamp swap, plus matched multi-patient, serial, and equivalent unit/format positive controls) | **FAIL (6 failed)** on `14b775f` → **PASS (9/9)** post-fix | Narrative numerical checks cover documented clinical vital/lab patterns; live multi-patient LLM extraction accuracy is **NOT RUN**. |
+| **AI-20** | Handover export mapper silently dropped `investigation.result` (`"Right lower zone opacity"`), medication schema alias `name` dose/route/frequency/time, procedure `performer` & plural `complications`, vitals `painScore` in `Latest Vitals`, single timed `vitalsHistory` (`length === 1`), and `infusions` (`startTime`/`stopTime`/`status`) from actual exported text (`formatHandoverPlainText`) | `formatClinicalItemSafe` only checked `drugName`/`drug` (not `name`) for meds, ignored `obj.result`, `obj.performer`, `obj.complications`, and infusion objects; `formatVitalsObjectToLine` omitted `painScore`; `toCanonicalHandoverTableRow` required `p.vitalsHistory.length > 1` | `server/aiEngine/mappers.ts:31–285, 645–795`, `server/aiEngine/schemas.ts:65–78, 358–367` | `Res2-0` through `Res2-6` (7 assertions verified strictly against **actual `formatHandoverPlainText(mapped.canonicalRows)` output**: zero `"[object Object]"`, CXR result + Lactate value/unit/flag/ref/times, medication `name`+`drugName` & given/held/ordered/planned partitioning, procedure time/performer/complications, `Latest Vitals` `Pain 8`, single timed `vitalsHistory` `09:45 HR 118`, infusion start/stop/status + stable identity/revision) | **FAIL (5 failed)** on `14b775f` → **PASS (7/7)** post-fix | Reuses `formatStructuredInvestigationResult` & `investigationLine` from `src/utils/handoverModel.ts`; live browser PDF/Word visual layout inspection is **NOT RUN**. |
+| **AI-21** | When an approved clinical image failed during `/api/handover/parse-structured` (provider error or timeout), server silently fell through to `extractHandoverData(rawText)` and returned `200 OK`; UI `catch` block fabricated a fallback Handover card when an image was attached | `extraction.routes.ts` caught image vision errors and continued straight to text extraction; `HandoverView.tsx` only intercepted 403/422 blocks, allowing 5xx/network image failures to trigger fallback card synthesis | `server/routes/extraction.routes.ts:219–385`, `src/components/HandoverView.tsx:969–977, 2094–2305, 4624–4700` | `Res3-0` through `Res3-6` (7 assertions executed via the **actual exported route handler** `createHandoverParseStructuredHandler` with mocked providers: combined image+text rejection → `502 IMAGE_PROCESSING_FAILED` / 0 text calls / 0 credits charged; combined timeout → `504 IMAGE_PROCESSING_TIMEOUT` / 0 text calls / 0 credits; image-only failure → `canContinueTextOnly=false`; retry succeeds `200 imageProcessed=true`; explicit text-only continuation → `200 imageProcessed=false` + `imageSkippedNotice`; UI source check) | **FAIL (2 failed + 5 skipped)** on `14b775f` → **PASS (7/7)** post-fix | Executed via mocked vision/text providers through the actual Express handler; live Gemini Vision API call & live browser modal clicks are **NOT RUN**. |
+
+### B. Baseline Red → Post-Fix Green Proof & Full Verification Results (17 Dec 2026)
+
+1. **Baseline Red Proof (Executed on unmodified `14b775f` BEFORE fixes)**:
+   - `npx tsx verify_clinical_ai_phase1c_residuals.ts` → **4 passed, 14 failed** (reproduced `Res1-TestA`, `Res1-TestB`, `Res1-TestC`, `Res1-TestC-Engine`, `Res1-1d`, `Res1-1e`, `Res1-Pos3`, `Res2-1`, `Res2-2`, `Res2-3`, `Res2-5`, `Res2-6`, `Res3-0`, `Res3-6`; `Res2-4` was also tightened to assert `Latest Vitals` / `row0.vitals` directly without summary text).
+2. **Post-Fix Verification Suites (`TZ=Asia/Kolkata`)**:
+   - `verify_clinical_ai_phase1c_residuals.ts`: **23 passed, 0 failed**
+   - `verify_clinical_ai_phase1c.ts`: **55 passed, 0 failed**
+   - `verify_clinical_ai_benchmark.ts`: **39 passed, 0 failed**
+   - `verify_clinical_ai_adversarial.ts`: **62 passed, 0 failed**
+   - Core clinical & Handover regression sweep (`TZ=Asia/Kolkata`):
+     - **13/13** `verify_handover_*.ts` suites PASSED (zero regression of `R01–R25` or `H4-01–H4-11`)
+     - `verify_whatsapp_share.ts`, `verify_credit_metering.ts`, `verify_ai_usage.ts`, `verify_expiry_refund_verified.ts`, `verify_legal_deletion_legacy.ts`, `verify_team_coverage_rule.ts`, `verify_pediatric_drug_safety.ts`, `verify_server_import_safety.ts`, all `verify_casesheet_*.ts`, all `verify_scribe_*.ts`, **18/19** `verify_mate_*.ts`, **6/7** `verify_discharge_*.ts`: **ALL PASSED** (**50/52** across the 52-suite core sweep; full repository sweep of all 149 `verify_*.ts` files ran with **132 passed** and **17 pre-existing unrelated failures** in untouched legacy UI/dashboard/team/logbook/discharge-capture/cross-platform suites, including the 2 previously documented legacy failures `verify_discharge_capture.ts` and `verify_mate_cross_platform_parity.ts`).
+3. **Static & Build Verification**:
+   - `node guardAgainstGemini.js`: **PASSED (0 violations)**
+   - `npx tsc --noEmit -p .`: **PASSED (exit 0)**
+   - `npm run build` (Vite frontend + `dist/server.cjs` 1.1mb): **PASSED (exit 0)**
+   - `compile_applet` & `lint_applet`: **Co-executed at turn completion**
+4. **Explicitly NOT RUN**:
+   - Live OpenAI / Anthropic / Google / Gemini Vision API calls: **NOT RUN**
+   - Real Firebase Emulator / multi-device Firestore concurrency: **NOT RUN**
+   - Live browser click-through / physical printing / exported PDF/Word visual inspection: **NOT RUN**
+   - Production cutover / `candidate_modernized` activation / deployment: **NOT PERFORMED (HOLD)**
+

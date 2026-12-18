@@ -966,6 +966,15 @@ function HandoverViewInner({
   const [imgPhiRemovedChecked, setImgPhiRemovedChecked] = useState(false);
   const [imgRedactionMethod, setImgRedactionMethod] = useState<ImageRedactionMethod>("cropped_redacted");
   const [imageRejectionBanner, setImageRejectionBanner] = useState<string | null>(null);
+  const [lastImageFailureState, setLastImageFailureState] = useState<{
+    code: string;
+    canRetryImage: boolean;
+    canContinueTextOnly: boolean;
+    lastApproval?: {
+      imageApprovedForTransmission: true;
+      imageDeidentificationReview: ImageDeidentificationReview;
+    };
+  } | null>(null);
   const [showScribeMoreMenu, setShowScribeMoreMenu] = useState(false);
   const scribeMoreMenuRef = useRef<HTMLDivElement>(null);
 
@@ -2095,6 +2104,9 @@ function extractLatestVitalsWithTime(
     explicitApproval?: {
       imageApprovedForTransmission: true;
       imageDeidentificationReview: ImageDeidentificationReview;
+    },
+    continuationOpts?: {
+      textOnlyContinuationAfterImageFailure?: boolean;
     }
   ) => {
     if (!textToSend.trim() && !imageBase64) return;
@@ -2105,6 +2117,7 @@ function extractLatestVitalsWithTime(
       setImgReviewedChecked(false);
       setImgPhiRemovedChecked(false);
       setImageRejectionBanner(null);
+      setLastImageFailureState(null);
       setImageApprovalOpen(true);
       return;
     }
@@ -2129,13 +2142,37 @@ function extractLatestVitalsWithTime(
           rawText: userText,
           imageApprovedForTransmission: explicitApproval?.imageApprovedForTransmission === true,
           imageDeidentificationReview: explicitApproval?.imageDeidentificationReview,
+          textOnlyContinuationAfterImageFailure:
+            continuationOpts?.textOnlyContinuationAfterImageFailure === true ? true : undefined,
           doctorName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
           patientName: extractedMeta.name && extractedMeta.name !== "Bed Patient" ? extractedMeta.name : undefined
         })
       });
       const resData = await response.json();
 
-      // AI-21: If server rejects an image or PHI payload, RETAIN text & image for correction/retry
+      // AI-21: If server reports an approved-image processing failure or timeout,
+      // preserve clinician input, NEVER silently fall back or fabricate a card, and offer Retry / Text-Only continuation.
+      if (
+        !response.ok &&
+        (resData?.code === "IMAGE_PROCESSING_FAILED" ||
+          resData?.code === "IMAGE_PROCESSING_TIMEOUT" ||
+          resData?.imageProcessed === false ||
+          (imageBase64 && response.status >= 500))
+      ) {
+        setLastImageFailureState({
+          code: resData?.code || "IMAGE_PROCESSING_FAILED",
+          canRetryImage: resData?.canRetryImage !== false,
+          canContinueTextOnly: resData?.canContinueTextOnly === true || Boolean(userText),
+          lastApproval: explicitApproval,
+        });
+        setImageRejectionBanner(
+          resData?.error ||
+            "Approved clinical image processing failed. Your input has been preserved. Retry image processing or continue with text-only extraction."
+        );
+        return;
+      }
+
+      // AI-21: If server rejects an unapproved image or PHI payload, RETAIN text & image for correction/retry
       // and do NOT fabricate a fallback placeholder card.
       if (
         !response.ok &&
@@ -2147,6 +2184,7 @@ function extractLatestVitalsWithTime(
           resData?.code === "PHI_BLOCKED" ||
           resData?.requiresImageReview)
       ) {
+        setLastImageFailureState(null);
         setImageRejectionBanner(
           resData?.error ||
             "Clinical image cannot be transmitted without explicit de-identification review. Review/redact identifiers or remove the image and enter text instead."
@@ -2155,6 +2193,7 @@ function extractLatestVitalsWithTime(
       }
 
       // Submission accepted — record user message and clear composer only after non-blocked response
+      setLastImageFailureState(null);
       const userMsg: ScribeChatMessage = {
         id: `user-${Date.now()}`,
         sender: "user",
@@ -2266,10 +2305,14 @@ function extractLatestVitalsWithTime(
         }
 
         // 3. Create Bot Response Message with parsedPatient reference
+        const skippedNoticePrefix =
+          typeof resData.imageSkippedNotice === "string" && resData.imageSkippedNotice.trim()
+            ? `⚠ ${resData.imageSkippedNotice.trim()}\n\n`
+            : "";
         const botMsg: ScribeChatMessage = {
           id: `bot-${Date.now()}`,
           sender: "ermate",
-          text: `I've analyzed the clinical details using the complete handover pipeline (preprocessed noise stripping, chronological reversal, model routing, and alert row synthesis). **${newPatient.name}** (${newPatient.ageGender} · In ER: ${resolvedTime}) has been added to your handover records!`,
+          text: `${skippedNoticePrefix}I've analyzed the clinical details using the complete handover pipeline (preprocessed noise stripping, chronological reversal, model routing, and alert row synthesis). **${newPatient.name}** (${newPatient.ageGender} · In ER: ${resolvedTime}) has been added to your handover records!`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           parsedPatient: {
             patientId: newPatient.id,
@@ -2285,14 +2328,32 @@ function extractLatestVitalsWithTime(
         };
 
         setChatMessages(prev => [...prev, botMsg]);
-        setAiParseSuccessMsg(`Patient ${newPatient.name} successfully compiled!`);
+        setAiParseSuccessMsg(
+          skippedNoticePrefix
+            ? `Patient ${newPatient.name} compiled from clinical text only (image was not processed).`
+            : `Patient ${newPatient.name} successfully compiled!`
+        );
       } else {
         throw new Error(resData.error || "Failed to parse handover details.");
       }
     } catch (err: any) {
       console.error("Scribe chat error:", err);
-      
-      // Fallback: If AI fails, we still create a fallback message and patient log so it's robust
+
+      // AI-21: Never fabricate a fallback handover card when an approved image failed to process
+      if (imageBase64) {
+        setLastImageFailureState({
+          code: "IMAGE_PROCESSING_FAILED",
+          canRetryImage: true,
+          canContinueTextOnly: Boolean(userText),
+          lastApproval: explicitApproval,
+        });
+        setImageRejectionBanner(
+          "Approved clinical image processing failed due to a connection or provider error. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction."
+        );
+        return;
+      }
+
+      // Fallback: If text-only AI fails, we still create a fallback message and patient log so it's robust
       const extractedFallback = extractPatientNameAndTimestamp(userText);
       const extractedVitals = extractLatestVitalsWithTime(undefined, undefined, userText);
 
@@ -4634,7 +4695,7 @@ function extractLatestVitalsWithTime(
             {/* Chat Input Area */}
             <div className="p-4 border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 space-y-3">
 
-              {/* AI-21: Rejection / Privacy Notice Banner (retains user text & attached image) */}
+              {/* AI-21: Rejection / Processing Failure Banner (retains user text & attached image) */}
               {imageRejectionBanner && (
                 <div
                   data-testid="handover-image-rejection-banner"
@@ -4643,12 +4704,19 @@ function extractLatestVitalsWithTime(
                   <div className="flex items-start gap-2">
                     <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
                     <div className="flex-1">
-                      <p className="font-bold">Image Transmission Blocked — Your Input Is Preserved</p>
+                      <p className="font-bold">
+                        {lastImageFailureState
+                          ? "Image Processing Failed — Your Input Is Preserved"
+                          : "Image Transmission Blocked — Your Input Is Preserved"}
+                      </p>
                       <p className="mt-0.5 leading-relaxed">{imageRejectionBanner}</p>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setImageRejectionBanner(null)}
+                      onClick={() => {
+                        setImageRejectionBanner(null);
+                        setLastImageFailureState(null);
+                      }}
                       className="text-amber-700 hover:text-amber-900 p-0.5"
                       aria-label="Dismiss image notice"
                     >
@@ -4656,7 +4724,47 @@ function extractLatestVitalsWithTime(
                     </button>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    {handoverImgBase64 && (
+                    {lastImageFailureState && handoverImgBase64 && (
+                      <button
+                        type="button"
+                        disabled={isAiParsing}
+                        onClick={() => {
+                          if (lastImageFailureState.lastApproval) {
+                            handleScribeChatSend(
+                              qpRawNotes,
+                              handoverImgBase64,
+                              handoverImgName,
+                              lastImageFailureState.lastApproval
+                            );
+                          } else {
+                            setImageApprovalOpen(true);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold text-[11px]"
+                      >
+                        Retry Image Processing
+                      </button>
+                    )}
+                    {lastImageFailureState && qpRawNotes.trim() && (
+                      <button
+                        type="button"
+                        disabled={isAiParsing}
+                        onClick={() => {
+                          const notesToSend = qpRawNotes;
+                          setHandoverImgBase64(null);
+                          setHandoverImgName(null);
+                          setImageRejectionBanner(null);
+                          setLastImageFailureState(null);
+                          handleScribeChatSend(notesToSend, null, null, undefined, {
+                            textOnlyContinuationAfterImageFailure: true,
+                          });
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold text-[11px]"
+                      >
+                        Continue with Text Only (Image Not Processed)
+                      </button>
+                    )}
+                    {!lastImageFailureState && handoverImgBase64 && (
                       <button
                         type="button"
                         onClick={() => {
@@ -4676,6 +4784,7 @@ function extractLatestVitalsWithTime(
                           setHandoverImgBase64(null);
                           setHandoverImgName(null);
                           setImageRejectionBanner(null);
+                          setLastImageFailureState(null);
                         }}
                         className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 font-semibold text-[11px]"
                       >

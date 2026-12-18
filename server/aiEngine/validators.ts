@@ -162,8 +162,13 @@ interface VitalBoundEvidence {
 }
 
 function normNum(n: string): string {
-  const f = parseFloat(n);
-  return Number.isFinite(f) ? String(f) : n.trim();
+  const cleaned = String(n || "").replace(/,/g, "").trim();
+  const f = parseFloat(cleaned);
+  return Number.isFinite(f) ? String(f) : cleaned;
+}
+
+function extractNumbers(text: string): string[] {
+  return (String(text || "").match(/\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?/g) || []).map(normNum);
 }
 
 function extractParameterBoundVitals(sourceText: string): VitalBoundEvidence {
@@ -229,7 +234,10 @@ function extractParameterBoundVitals(sourceText: string): VitalBoundEvidence {
   let tm: RegExpExecArray | null;
   const tempRe = /\b(?:temp(?:erature)?|t)\s*(?:is|was|of|:|=|-|@)?\s*(\d{2,3}(?:\.\d+)?)\s*(?:°\s*|\s+degrees?\s*)?([cf])?\b/gi;
   while ((tm = tempRe.exec(sourceText)) !== null) {
-    out.temp.push({ val: normNum(tm[1]), unit: (tm[2]?.toLowerCase() as "c" | "f") || "" });
+    const tv = parseFloat(tm[1]);
+    if (tv >= 30 && tv <= 112) {
+      out.temp.push({ val: normNum(tm[1]), unit: (tm[2]?.toLowerCase() as "c" | "f") || "" });
+    }
   }
 
   let bm: RegExpExecArray | null;
@@ -253,14 +261,34 @@ function extractParameterBoundVitals(sourceText: string): VitalBoundEvidence {
 }
 
 function normalizeLabUnit(raw: string): string {
-  return raw.toLowerCase().replace(/\s+/g, "").replace(/µ|μ/g, "u");
+  return String(raw || "")
+    .toLowerCase()
+    .replace(/\s+/g, "")
+    .replace(/µ|μ/g, "u")
+    .replace(/\bgms?\/dl\b/g, "g/dl")
+    .replace(/\bgms?\/l\b/g, "g/l")
+    .replace(/\bmcg\b/g, "ug");
 }
 
+const LAB_UNIT_RE =
+  /\b(ng\/ml|pg\/ml|mg\/dl|mmol\/l|meq\/l|g\/dl|gms?\/dl|g\/l|gms?\/l|u\/l|iu\/l|k\/ul|\/ul|\/mm3|x10\^?9\/l|mmhg|%|sec|s)\b/gi;
+
 function extractUnitFromText(text: string): string {
-  const m = text.match(
-    /\b(ng\/ml|pg\/ml|mg\/dl|mmol\/l|meq\/l|g\/dl|gm\/dl|u\/l|iu\/l|k\/ul|\/ul|\/mm3|x10\^?9\/l|mmhg|%|sec|s)\b/i
+  const m = String(text || "").match(
+    /\b(ng\/ml|pg\/ml|mg\/dl|mmol\/l|meq\/l|g\/dl|gms?\/dl|g\/l|gms?\/l|u\/l|iu\/l|k\/ul|\/ul|\/mm3|x10\^?9\/l|mmhg|%|sec|s)\b/i
   );
   return m ? normalizeLabUnit(m[1]) : "";
+}
+
+function extractAllUnitsFromText(text: string): string[] {
+  const units: string[] = [];
+  let m: RegExpExecArray | null;
+  const re = new RegExp(LAB_UNIT_RE.source, "gi");
+  while ((m = re.exec(String(text || ""))) !== null) {
+    const u = normalizeLabUnit(m[1]);
+    if (u && !units.includes(u)) units.push(u);
+  }
+  return units;
 }
 
 const LAB_SYNONYMS: Record<string, string[]> = {
@@ -306,9 +334,17 @@ function splitClinicalClauses(text: string): string[] {
     .filter(Boolean);
 }
 
-function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): string[] {
+function checkParameterBoundVitalsAndLabs(
+  sourceText: string,
+  outputObj: any,
+  opts?: { otherPatientSources?: string[]; rowLabel?: string }
+): string[] {
   const errors: string[] = [];
   const bound = extractParameterBoundVitals(sourceText);
+  const otherSources = opts?.otherPatientSources || [];
+  const rowTag = opts?.rowLabel ? ` in "${opts.rowLabel}"` : "";
+
+  const otherVitalsBounds = otherSources.map((s) => extractParameterBoundVitals(s));
 
   const checkVitalBag = (bag: any, labelPrefix: string) => {
     if (!bag || typeof bag !== "object") return;
@@ -319,7 +355,12 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
       for (const m of matches) {
         const nm = normNum(m);
         if (!bound[key].has(nm)) {
-          errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.${key}=${val} is not documented as ${key.toUpperCase()} in source.`);
+          const inOther = otherVitalsBounds.some((ob) => ob[key].has(nm));
+          errors.push(
+            inOther
+              ? `AI-11/AI-03 cross-patient vital mismatch${rowTag}: ${labelPrefix}.${key}=${val} belongs to another patient and is not documented as ${key.toUpperCase()} for this patient.`
+              : `AI-03 parameter binding mismatch${rowTag}: ${labelPrefix}.${key}=${val} is not documented as ${key.toUpperCase()} in source.`
+          );
         }
       }
     };
@@ -336,7 +377,7 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
         const unit = (m[2]?.toLowerCase() as "c" | "f") || "";
         const matched = bound.temp.some((t) => t.val === val && (!unit || !t.unit || t.unit === unit));
         if (!matched) {
-          errors.push(`AI-03 parameter/unit mismatch: ${labelPrefix}.temp=${bag.temp} does not match documented temperature/unit in source.`);
+          errors.push(`AI-03 parameter/unit mismatch${rowTag}: ${labelPrefix}.temp=${bag.temp} does not match documented temperature/unit in source.`);
         }
       }
     }
@@ -344,14 +385,20 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
     if (bag.bp && typeof bag.bp === "string" && bag.bp.trim()) {
       const m = bag.bp.match(/(\d{2,3})\s*\/\s*(\d{2,3})/);
       if (!m || !bound.bp.has(`${parseInt(m[1], 10)}/${parseInt(m[2], 10)}`)) {
-        errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.bp=${bag.bp} is not documented as BP in source.`);
+        const bpKey = m ? `${parseInt(m[1], 10)}/${parseInt(m[2], 10)}` : bag.bp;
+        const inOther = m ? otherVitalsBounds.some((ob) => ob.bp.has(bpKey)) : false;
+        errors.push(
+          inOther
+            ? `AI-11/AI-03 cross-patient vital mismatch${rowTag}: ${labelPrefix}.bp=${bag.bp} belongs to another patient.`
+            : `AI-03 parameter binding mismatch${rowTag}: ${labelPrefix}.bp=${bag.bp} is not documented as BP in source.`
+        );
       }
     }
 
     if (bag.gcs !== null && bag.gcs !== undefined && String(bag.gcs).trim() !== "") {
       const m = String(bag.gcs).match(/\d{1,2}(?:\/15)?/);
       if (m && !bound.gcs.has(m[0]) && !bound.gcs.has(m[0].split("/")[0])) {
-        errors.push(`AI-03 parameter binding mismatch: ${labelPrefix}.gcs=${bag.gcs} is not documented as GCS in source.`);
+        errors.push(`AI-03 parameter binding mismatch${rowTag}: ${labelPrefix}.gcs=${bag.gcs} is not documented as GCS in source.`);
       }
     }
   };
@@ -363,6 +410,12 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
   if (outputObj?.vitalsAtDischarge && typeof outputObj.vitalsAtDischarge === "object") {
     checkVitalBag(outputObj.vitalsAtDischarge, "vitalsAtDischarge");
   }
+  if (Array.isArray(outputObj?.vitalsHistory)) {
+    for (let idx = 0; idx < outputObj.vitalsHistory.length; idx++) {
+      const vh = outputObj.vitalsHistory[idx];
+      if (vh && typeof vh === "object") checkVitalBag(vh, `vitalsHistory[${idx}]`);
+    }
+  }
   if (outputObj?.primarySurvey && typeof outputObj.primarySurvey === "object") {
     if (outputObj.primarySurvey.breathing) checkVitalBag(outputObj.primarySurvey.breathing, "primarySurvey.breathing");
     if (outputObj.primarySurvey.circulation) checkVitalBag(outputObj.primarySurvey.circulation, "primarySurvey.circulation");
@@ -370,26 +423,97 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
     if (outputObj.primarySurvey.exposure) checkVitalBag(outputObj.primarySurvey.exposure, "primarySurvey.exposure");
   }
 
-  // String-formatted vitals (e.g. handover patient.vitals = "HR 24, RR 110")
-  if (typeof outputObj?.vitals === "string" && outputObj.vitals.trim()) {
-    const outBound = extractParameterBoundVitals(outputObj.vitals);
+  // Narrative & string-field vital checks (summary, assessment, ABCDE, progressNotes, vitals string, etc.)
+  const narrativeChunks: Array<{ field: string; text: string }> = [];
+  const pushNarrative = (field: string, val: unknown) => {
+    if (typeof val === "string" && val.trim()) {
+      narrativeChunks.push({ field, text: val });
+    } else if (Array.isArray(val)) {
+      const joined = collectStrings(val).join("; ");
+      if (joined.trim()) narrativeChunks.push({ field, text: joined });
+    } else if (val && typeof val === "object") {
+      const joined = collectStrings(val).join("; ");
+      if (joined.trim()) narrativeChunks.push({ field, text: joined });
+    }
+  };
+
+  if (typeof outputObj?.vitals === "string") pushNarrative("vitals", outputObj.vitals);
+  pushNarrative("arrivalVitals", outputObj?.arrivalVitals);
+  pushNarrative("vitalsTrend", outputObj?.vitalsTrend);
+  pushNarrative("summary", outputObj?.summary);
+  pushNarrative("clinicalSummary", outputObj?.clinicalSummary);
+  pushNarrative("assessment", outputObj?.assessment);
+  pushNarrative("abcde", outputObj?.abcde);
+  pushNarrative("secondaryAssessment", outputObj?.secondaryAssessment);
+  pushNarrative("progressNotes", outputObj?.progressNotes);
+  pushNarrative("done", outputObj?.done);
+  pushNarrative("disposition", outputObj?.disposition);
+  pushNarrative("diagnosis", outputObj?.diagnosis);
+  pushNarrative("provisionalDiagnosis", outputObj?.provisionalDiagnosis);
+  pushNarrative("presentingComplaint", outputObj?.presentingComplaint);
+  pushNarrative("hpi", outputObj?.hpi);
+  pushNarrative("courseInHospital", outputObj?.courseInHospital);
+  pushNarrative("investigationsSummary", outputObj?.investigationsSummary);
+  if (typeof outputObj?.investigations === "string") {
+    pushNarrative("investigations", outputObj.investigations);
+  }
+
+  const seenVitalErrKeys = new Set<string>();
+  for (const chunk of narrativeChunks) {
+    const outBound = extractParameterBoundVitals(chunk.text);
     for (const k of ["hr", "rr", "spo2", "grbs"] as const) {
       for (const v of outBound[k]) {
         if (!bound[k].has(v)) {
-          errors.push(`AI-03 parameter binding mismatch: vitals string reports ${k.toUpperCase()}=${v}, not documented for ${k.toUpperCase()} in source.`);
+          const errKey = `${k}:${v}`;
+          if (seenVitalErrKeys.has(errKey)) continue;
+          seenVitalErrKeys.add(errKey);
+          const inOther = otherVitalsBounds.some((ob) => ob[k].has(v));
+          errors.push(
+            inOther
+              ? `AI-11/AI-03 cross-patient vital mismatch${rowTag}: ${chunk.field} reports ${k.toUpperCase()}=${v}, which belongs to another patient and is not documented for this patient.`
+              : `AI-03 parameter binding mismatch${rowTag}: ${chunk.field} reports ${k.toUpperCase()}=${v}, not documented for ${k.toUpperCase()} in source.`
+          );
         }
       }
     }
     for (const bp of outBound.bp) {
       if (!bound.bp.has(bp)) {
-        errors.push(`AI-03 parameter binding mismatch: vitals string reports BP=${bp}, not documented in source.`);
+        const errKey = `bp:${bp}`;
+        if (seenVitalErrKeys.has(errKey)) continue;
+        seenVitalErrKeys.add(errKey);
+        const inOther = otherVitalsBounds.some((ob) => ob.bp.has(bp));
+        errors.push(
+          inOther
+            ? `AI-11/AI-03 cross-patient vital mismatch${rowTag}: ${chunk.field} reports BP=${bp}, which belongs to another patient.`
+            : `AI-03 parameter binding mismatch${rowTag}: ${chunk.field} reports BP=${bp}, not documented in source.`
+        );
+      }
+    }
+    for (const t of outBound.temp) {
+      const matchedTemp = bound.temp.some((st) => st.val === t.val && (!t.unit || !st.unit || st.unit === t.unit));
+      if (!matchedTemp) {
+        const errKey = `temp:${t.val}${t.unit}`;
+        if (seenVitalErrKeys.has(errKey)) continue;
+        seenVitalErrKeys.add(errKey);
+        errors.push(
+          `AI-03 parameter/unit mismatch${rowTag}: ${chunk.field} reports Temp=${t.val}${t.unit ? ` ${t.unit.toUpperCase()}` : ""}, not documented in source.`
+        );
+      }
+    }
+    for (const g of outBound.gcs) {
+      if (!bound.gcs.has(g) && !bound.gcs.has(g.split("/")[0])) {
+        const errKey = `gcs:${g}`;
+        if (seenVitalErrKeys.has(errKey)) continue;
+        seenVitalErrKeys.add(errKey);
+        errors.push(`AI-03 parameter binding mismatch${rowTag}: ${chunk.field} reports GCS=${g}, not documented in source.`);
       }
     }
   }
 
-  // Parameter-bound lab results & event/timestamp pairing
+  // Parameter-bound lab results & event/timestamp pairing (structured + narrative)
   const clauses = splitClinicalClauses(sourceText);
-  const labItems: Array<{ name: string; value: string; unit: string; timestamp: string }> = [];
+  const otherClauses = otherSources.flatMap((s) => splitClinicalClauses(s));
+  const labItems: Array<{ name: string; value: string; unit: string; timestamp: string; origin: string }> = [];
 
   if (Array.isArray(outputObj?.labs)) {
     for (const lab of outputObj.labs) {
@@ -399,6 +523,7 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
           value: String(lab.value),
           unit: String(lab.unit || extractUnitFromText(String(lab.value)) || ""),
           timestamp: String(lab.timestamp || ""),
+          origin: "labs",
         });
       }
     }
@@ -406,14 +531,17 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
   if (Array.isArray(outputObj?.investigations)) {
     for (const inv of outputObj.investigations) {
       if (typeof inv === "string") {
-        // e.g. "Lactate 4.2 (10:00)" or "Troponin I 0.08 ng/mL"
-        const m = inv.match(/^([A-Za-z][A-Za-z0-9\s\-+]{1,28}?)\s*[:=]?\s*([<>]?\s*\d+(?:\.\d+)?(?:\s*[a-zA-Z/%^0-9]+)?)(?:\s*\(([^)]+)\))?/);
+        // e.g. "Lactate 4.2 (10:00)" or "Troponin I 0.08 ng/mL" or "WBC 18400"
+        const m = inv.match(
+          /^([A-Za-z][A-Za-z0-9\s\-+]{1,28}?)\s*[:=]?\s*([<>≤≥]?\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:\s*[a-zA-Z/%^0-9]+)?)(?:\s*\(([^)]+)\))?/
+        );
         if (m) {
           labItems.push({
             name: m[1].trim(),
             value: m[2].trim(),
             unit: extractUnitFromText(m[2]),
             timestamp: (m[3] || "").trim(),
+            origin: "investigations",
           });
         }
       } else if (inv && typeof inv === "object" && inv.name && inv.value != null && String(inv.value).trim() !== "") {
@@ -422,65 +550,156 @@ function checkParameterBoundVitalsAndLabs(sourceText: string, outputObj: any): s
           value: String(inv.value),
           unit: String(inv.unit || extractUnitFromText(String(inv.value)) || ""),
           timestamp: String(inv.timestamp || ""),
+          origin: "investigations",
         });
       }
     }
   }
 
-  for (const item of labItems) {
-    const aliases = labNameAliases(item.name);
-    const matchingClauses = clauses.filter((c) => {
-      const cl = c.toLowerCase();
-      return aliases.some((a) => new RegExp(`\\b${escRe(a)}\\b`, "i").test(cl));
-    });
+  // Extract parameter-bound numerical labs from narrative fields (supporting single & serial values + observation times)
+  const NARRATIVE_LAB_BOUNDARY_RE =
+    /\b(troponin(?:\s*[it])?|hs-?trop(?:onin)?|trop(?:\s*[it])?|lactates?|hb|hgb|hemoglobin|haemoglobin|wbc|tlc|platelets?|plt|creatinine|creat|urea|sodium|na\+|potassium|k\+|pco2|paco2|po2|pao2|hco3|bicarb(?:onate)?|crp|d-?dimer|bilirubin|tbil|inr|procalcitonin|bnp|nt-?probnp|amylase|lipase|hba1c|hr|pr|bp|rr|spo2|temp(?:erature)?|grbs|rbs|gcs)\b/gi;
+  const NARRATIVE_LAB_ONLY_RE =
+    /^(?:troponin(?:\s*[it])?|hs-?trop(?:onin)?|trop(?:\s*[it])?|lactates?|hb|hgb|hemoglobin|haemoglobin|wbc|tlc|platelets?|plt|creatinine|creat|urea|sodium|na\+|potassium|k\+|pco2|paco2|po2|pao2|hco3|bicarb(?:onate)?|crp|d-?dimer|bilirubin|tbil|inr|procalcitonin|bnp|nt-?probnp|amylase|lipase|hba1c)$/i;
 
-    const nums = item.value.match(/\d+(?:\.\d+)?/g) || [];
-    if (nums.length === 0) continue;
-
-    if (matchingClauses.length === 0) {
-      errors.push(`AI-03 lab binding mismatch: lab "${item.name}" is not documented in source.`);
-      continue;
+  for (const chunk of narrativeChunks) {
+    const subClauses = splitClinicalClauses(chunk.text);
+    for (const sc of subClauses) {
+      const hits: Array<{ label: string; start: number; end: number; isLab: boolean }> = [];
+      let bm: RegExpExecArray | null;
+      const bre = new RegExp(NARRATIVE_LAB_BOUNDARY_RE.source, "gi");
+      while ((bm = bre.exec(sc)) !== null) {
+        hits.push({
+          label: bm[1].trim(),
+          start: bm.index,
+          end: bm.index + bm[0].length,
+          isLab: NARRATIVE_LAB_ONLY_RE.test(bm[1].trim()),
+        });
+      }
+      for (let h = 0; h < hits.length; h++) {
+        if (!hits[h].isLab) continue;
+        const spanEnd = h + 1 < hits.length ? hits[h + 1].start : sc.length;
+        const span = sc.slice(hits[h].end, spanEnd);
+        const valRe =
+          /(?:[<>≤≥]\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?!\s*:\d{2})(?:\s*(ng\/ml|pg\/ml|mg\/dl|mmol\/l|meq\/l|g\/dl|gms?\/dl|g\/l|gms?\/l|u\/l|iu\/l|k\/ul|\/ul|\/mm3|x10\^?9\/l|mmhg|%|sec))?(?:\s*(?:\(\s*((?:[01]?\d|2[0-3]):[0-5]\d)\s*\)|(?:at|@)\s*((?:[01]?\d|2[0-3]):[0-5]\d)))?/gi;
+        let vm: RegExpExecArray | null;
+        while ((vm = valRe.exec(span)) !== null) {
+          // Ignore numbers directly preceded by time/clock ":" or duration words like "in 2h"
+          const prefixBefore = span.slice(Math.max(0, vm.index - 12), vm.index);
+          if (/:\s*$/.test(prefixBefore)) continue;
+          if (/\b(?:bed|bay|room|resus|cubicle|in|for|x|×|day|hr|hrs|hour|hours|min|mins)\s*$/i.test(prefixBefore)) continue;
+          const canonicalLabel = hits[h].label.replace(/s$/i, (s) => (/lactates$/i.test(hits[h].label) ? "" : s));
+          labItems.push({
+            name: canonicalLabel,
+            value: vm[1],
+            unit: vm[2] ? normalizeLabUnit(vm[2]) : "",
+            timestamp: (vm[3] || vm[4] || "").trim(),
+            origin: chunk.field,
+          });
+        }
+      }
     }
+  }
+
+  const getLabSpanInClause = (clause: string, aliases: string[]): string => {
+    const boundaryMatches: Array<{ label: string; start: number; end: number; matchesTarget: boolean }> = [];
+    let bm: RegExpExecArray | null;
+    const bre = new RegExp(NARRATIVE_LAB_BOUNDARY_RE.source, "gi");
+    while ((bm = bre.exec(clause)) !== null) {
+      const tok = bm[1].trim().toLowerCase();
+      const matchesTarget = aliases.some(
+        (a) =>
+          tok === a ||
+          tok.replace(/s$/, "") === a ||
+          a.includes(tok) ||
+          new RegExp(`\\b${escRe(a)}\\b`, "i").test(tok)
+      );
+      boundaryMatches.push({ label: tok, start: bm.index, end: bm.index + bm[0].length, matchesTarget });
+    }
+    const spans: string[] = [];
+    for (let i = 0; i < boundaryMatches.length; i++) {
+      if (!boundaryMatches[i].matchesTarget) continue;
+      let end = clause.length;
+      for (let j = i + 1; j < boundaryMatches.length; j++) {
+        if (!boundaryMatches[j].matchesTarget) {
+          end = boundaryMatches[j].start;
+          break;
+        }
+      }
+      spans.push(clause.slice(boundaryMatches[i].start, end));
+    }
+    return spans.length > 0 ? spans.join(" ; ") : clause;
+  };
+
+  const isLabSupportedByClauses = (
+    item: { name: string; value: string; unit: string; timestamp: string },
+    candidateClauses: string[]
+  ): boolean => {
+    const aliases = labNameAliases(item.name);
+    const matchingClauses = candidateClauses.filter((c) => {
+      const cl = c.toLowerCase();
+      return aliases.some((a) => new RegExp(`\\b${escRe(a)}s?\\b`, "i").test(cl));
+    });
+    const nums = extractNumbers(item.value);
+    if (nums.length === 0) return true;
+    if (matchingClauses.length === 0) return false;
 
     const outUnit = normalizeLabUnit(item.unit || extractUnitFromText(item.value));
-    const tsMatch = item.timestamp.match(/\b([01]?\d|2[0-3]:[0-5]\d)\b/) || item.timestamp.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
-    const outClock = item.timestamp.match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/)?.[0] || "";
-    void tsMatch;
+    const outClock = item.timestamp.match(/\b((?:[01]?\d|2[0-3]):[0-5]\d)\b/)?.[1] || "";
 
-    let anyClauseSupported = false;
     for (const clause of matchingClauses) {
-      const clauseNums = new Set((clause.match(/\d+(?:\.\d+)?/g) || []).map(normNum));
-      const allNumsInClause = nums.every((n) => clauseNums.has(normNum(n)));
-      if (!allNumsInClause) continue;
+      const labSpan = getLabSpanInClause(clause, aliases);
+      const spanNums = new Set(extractNumbers(labSpan));
+      const allNumsInSpan = nums.every((n) => spanNums.has(n));
+      if (!allNumsInSpan) continue;
 
-      // Unit check if both output and clause specify a unit
+      // Unit check: compare against units in THIS lab's span (avoiding sibling-lab unit collision)
       if (outUnit) {
-        const clauseUnit = extractUnitFromText(clause);
-        if (clauseUnit && clauseUnit !== outUnit) continue;
+        const spanUnits = extractAllUnitsFromText(labSpan);
+        if (spanUnits.length > 0 && !spanUnits.includes(outUnit)) continue;
       }
 
       // Timestamp/event pairing check (e.g. "Lactate 4.2 at 10:00 -> 2.1 at 12:00")
       if (outClock) {
-        const pairRe = new RegExp(
-          `(?:${escRe(nums[0])}[^.;\\n]{0,25}${escRe(outClock)}|${escRe(outClock)}[^.;\\n]{0,25}${escRe(nums[0])})`,
-          "i"
-        );
-        // Check adjacent arrow segments too: split on "->" if serial trend on same line
-        const arrowSegments = clause.split(/->|→/).map((s) => s.trim());
+        const targetValNorm = nums[0];
+        const serialSegments = labSpan
+          .split(/->|→|\bto\b|,\s*(?=repeat|then|later|next|\d)/i)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const segMatches = (seg: string) => {
+          const segNums = new Set(extractNumbers(seg));
+          return segNums.has(targetValNorm) && seg.includes(outClock);
+        };
         const segOk =
-          arrowSegments.length > 1
-            ? arrowSegments.some((seg) => pairRe.test(seg))
-            : clause.includes(outClock);
+          serialSegments.length > 1 ? serialSegments.some(segMatches) : labSpan.includes(outClock);
         if (!segOk) continue;
       }
 
-      anyClauseSupported = true;
-      break;
+      return true;
     }
 
-    if (!anyClauseSupported) {
+    return false;
+  };
+
+  const seenLabErrKeys = new Set<string>();
+  for (const item of labItems) {
+    const nums = extractNumbers(item.value);
+    if (nums.length === 0) continue;
+
+    if (isLabSupportedByClauses(item, clauses)) continue;
+
+    const errKey = `${item.name.toLowerCase()}:${nums.join(",")}:${item.unit.toLowerCase()}:${item.timestamp}`;
+    if (seenLabErrKeys.has(errKey)) continue;
+    seenLabErrKeys.add(errKey);
+
+    const inOther = otherClauses.length > 0 && isLabSupportedByClauses(item, otherClauses);
+    if (inOther) {
       errors.push(
-        `AI-03 lab binding mismatch: "${item.name}=${item.value}${item.timestamp ? ` (${item.timestamp})` : ""}" is not bound to matching lab/unit/event evidence in source.`
+        `AI-11/AI-03 cross-patient lab mismatch${rowTag}: ${item.origin} reports "${item.name}=${item.value}${item.timestamp ? ` (${item.timestamp})` : ""}", which belongs to another patient and is not documented for this patient.`
+      );
+    } else {
+      errors.push(
+        `AI-03 lab binding mismatch${rowTag}: ${item.origin} reports "${item.name}=${item.value}${item.timestamp ? ` (${item.timestamp})` : ""}" not bound to matching lab/unit/event evidence in source.`
       );
     }
   }
@@ -1168,8 +1387,13 @@ function collectOutputTextLower(outputObj: any): string {
     .toLowerCase();
 }
 
-function outputHasNumericVital(outputObj: any, param: "hr" | "rr" | "spo2" | "temp" | "grbs" | "gcs", valStr: string): boolean {
-  const v = outputObj?.vitals || {};
+function outputHasNumericVital(
+  outputObj: any,
+  param: "hr" | "rr" | "spo2" | "temp" | "grbs" | "gcs",
+  valStr: string,
+  narrativeBound?: VitalBoundEvidence | null
+): boolean {
+  const v = outputObj?.vitals && typeof outputObj.vitals === "object" ? outputObj.vitals : {};
   const ps = outputObj?.primarySurvey || {};
   const candidates: unknown[] = [v[param]];
   if (param === "hr") candidates.push(ps?.circulation?.hr);
@@ -1191,11 +1415,23 @@ function outputHasNumericVital(outputObj: any, param: "hr" | "rr" | "spo2" | "te
     const cn = parseFloat(cs.replace(/[^0-9.\-]/g, ""));
     if (Number.isFinite(targetNum) && Number.isFinite(cn) && Math.abs(cn - targetNum) < 0.05) return true;
   }
+  if (narrativeBound) {
+    const targetNorm = normNum(valStr);
+    if (param === "temp") {
+      if (narrativeBound.temp.some((t) => t.val === targetNorm || (Number.isFinite(targetNum) && Math.abs(parseFloat(t.val) - targetNum) < 0.05))) {
+        return true;
+      }
+    } else if (param === "gcs") {
+      if (narrativeBound.gcs.has(valStr) || narrativeBound.gcs.has(valStr.split("/")[0])) return true;
+    } else if (narrativeBound[param].has(targetNorm)) {
+      return true;
+    }
+  }
   return false;
 }
 
-function outputHasBpVital(outputObj: any, bpPair: string): boolean {
-  const v = outputObj?.vitals || {};
+function outputHasBpVital(outputObj: any, bpPair: string, narrativeBound?: VitalBoundEvidence | null): boolean {
+  const v = outputObj?.vitals && typeof outputObj.vitals === "object" ? outputObj.vitals : {};
   const ps = outputObj?.primarySurvey || {};
   const norm = bpPair.replace(/\s+/g, "");
   const candidates: string[] = [];
@@ -1209,7 +1445,9 @@ function outputHasBpVital(outputObj: any, bpPair: string): boolean {
       if (vh?.bp != null) candidates.push(String(vh.bp).replace(/\s+/g, ""));
     }
   }
-  return candidates.some((c) => c.includes(norm));
+  if (candidates.some((c) => c.includes(norm))) return true;
+  if (narrativeBound && narrativeBound.bp.has(norm)) return true;
+  return false;
 }
 
 /**
@@ -1229,7 +1467,8 @@ function outputHasBpVital(outputObj: any, bpPair: string): boolean {
  */
 export function checkClinicalExtractionCompleteness(
   sourceText: string,
-  outputObj: any
+  outputObj: any,
+  opts?: { allowNarrativeVitals?: boolean; rowLabel?: string }
 ): CompletenessCheckResult {
   const missingFacts: string[] = [];
   const errors: string[] = [];
@@ -1237,12 +1476,14 @@ export function checkClinicalExtractionCompleteness(
   if (!s.trim()) return { missingFacts, errors };
 
   const outTextLower = collectOutputTextLower(outputObj);
+  const outNormNums = new Set(extractNumbers(outTextLower));
+  const narrativeBound = opts?.allowNarrativeVitals ? extractParameterBoundVitals(collectStrings(outputObj).join(" ; ")) : null;
 
   // 1. Documented vitals (HR, BP, RR, SpO2, Temp, GRBS, GCS)
   const hrRe = /\b(?:hr|heart\s*rate|pulse|pr)\s*[:=]?\s*(\d{2,3})\b/gi;
   let m: RegExpExecArray | null;
   while ((m = hrRe.exec(s)) !== null) {
-    if (!outputHasNumericVital(outputObj, "hr", m[1])) {
+    if (!outputHasNumericVital(outputObj, "hr", m[1], narrativeBound)) {
       missingFacts.push(`vital HR ${m[1]}`);
     }
   }
@@ -1250,21 +1491,21 @@ export function checkClinicalExtractionCompleteness(
   const bpRe = /\b(?:bp|blood\s*pressure)\s*[:=]?\s*(\d{2,3}\s*\/\s*\d{2,3})\b/gi;
   while ((m = bpRe.exec(s)) !== null) {
     const bp = m[1].replace(/\s+/g, "");
-    if (!outputHasBpVital(outputObj, bp)) {
+    if (!outputHasBpVital(outputObj, bp, narrativeBound)) {
       missingFacts.push(`vital BP ${bp}`);
     }
   }
 
   const rrRe = /\b(?:rr|resp(?:iratory)?\s*rate)\s*[:=]?\s*(\d{1,2})\b/gi;
   while ((m = rrRe.exec(s)) !== null) {
-    if (!outputHasNumericVital(outputObj, "rr", m[1])) {
+    if (!outputHasNumericVital(outputObj, "rr", m[1], narrativeBound)) {
       missingFacts.push(`vital RR ${m[1]}`);
     }
   }
 
   const spo2Re = /\b(?:spo2|o2\s*sat|saturation)\s*[:=]?\s*(\d{2,3})\s*%?/gi;
   while ((m = spo2Re.exec(s)) !== null) {
-    if (!outputHasNumericVital(outputObj, "spo2", m[1])) {
+    if (!outputHasNumericVital(outputObj, "spo2", m[1], narrativeBound)) {
       missingFacts.push(`vital SpO2 ${m[1]}%`);
     }
   }
@@ -1272,14 +1513,14 @@ export function checkClinicalExtractionCompleteness(
   const tempRe = /\b(?:temp(?:erature)?|t)\s*[:=]?\s*(\d{2,3}(?:\.\d)?)\s*(?:°?\s*[fc])?\b/gi;
   while ((m = tempRe.exec(s)) !== null) {
     const tv = parseFloat(m[1]);
-    if (tv >= 32 && tv <= 110 && !outputHasNumericVital(outputObj, "temp", m[1])) {
+    if (tv >= 32 && tv <= 110 && !outputHasNumericVital(outputObj, "temp", m[1], narrativeBound)) {
       missingFacts.push(`vital Temp ${m[1]}`);
     }
   }
 
   const grbsRe = /\b(?:grbs|rbs|cbs|blood\s*sugar)\s*[:=]?\s*(\d{2,4})\b/gi;
   while ((m = grbsRe.exec(s)) !== null) {
-    if (!outputHasNumericVital(outputObj, "grbs", m[1])) {
+    if (!outputHasNumericVital(outputObj, "grbs", m[1], narrativeBound)) {
       missingFacts.push(`vital GRBS ${m[1]}`);
     }
   }
@@ -1287,7 +1528,7 @@ export function checkClinicalExtractionCompleteness(
   const gcsRe = /\bgcs\s*[:=]?\s*(\d{1,2}(?:\s*\/\s*15)?|e\d\s*v\d\s*m\d)\b/gi;
   while ((m = gcsRe.exec(s)) !== null) {
     const gVal = m[1].replace(/\s+/g, "");
-    if (!outputHasNumericVital(outputObj, "gcs", gVal) && !outTextLower.includes(gVal.toLowerCase())) {
+    if (!outputHasNumericVital(outputObj, "gcs", gVal, narrativeBound) && !outTextLower.includes(gVal.toLowerCase())) {
       missingFacts.push(`vital GCS ${gVal}`);
     }
   }
@@ -1339,14 +1580,16 @@ export function checkClinicalExtractionCompleteness(
   }
 
   // 5. Explicitly documented investigation results & pending investigations
-  const labResultRe = /\b(troponin(?:\s*[it])?|lactate|hb|hemoglobin|haemoglobin|wbc|tlc|platelets?|creatinine|urea|potassium|k\+|sodium|na\+|bilirubin|d-?dimer|bnp|crp|procalcitonin|inr)\s*[:=]?\s*([<>]?\s*\d+(?:\.\d+)?)\b/gi;
+  const labResultRe = /\b(troponin(?:\s*[it])?|lactate|hb|hemoglobin|haemoglobin|wbc|tlc|platelets?|creatinine|urea|potassium|k\+|sodium|na\+|bilirubin|d-?dimer|bnp|crp|procalcitonin|inr)\s*[:=]?\s*([<>≤≥]?\s*(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?))\b/gi;
   while ((m = labResultRe.exec(s)) !== null) {
     const labName = m[1].trim().toLowerCase();
-    const labVal = m[2].replace(/\s+/g, "");
-    const labRoot = labName.split(/\s+/)[0].replace(/\+$/, "");
-    const hasLab = outTextLower.includes(labRoot) && outTextLower.includes(labVal.toLowerCase());
-    if (!hasLab) {
-      missingFacts.push(`investigation result "${m[1].trim()} ${labVal}"`);
+    const labValRaw = m[2].replace(/\s+/g, "");
+    const labValNorm = normNum(labValRaw.replace(/^[<>≤≥]/, ""));
+    const aliases = labNameAliases(labName);
+    const hasLabName = aliases.some((a) => outTextLower.includes(a));
+    const hasLabVal = outTextLower.includes(labValRaw.toLowerCase()) || outNormNums.has(labValNorm);
+    if (!(hasLabName && hasLabVal)) {
+      missingFacts.push(`investigation result "${m[1].trim()} ${labValRaw}"`);
     }
   }
 
@@ -1460,8 +1703,9 @@ export function checkClinicalExtractionCompleteness(
   }
 
   if (missingFacts.length > 0) {
+    const labelPrefix = opts?.rowLabel ? ` for "${opts.rowLabel}"` : "";
     errors.push(
-      `AI-18 incomplete extraction: explicitly documented source fact(s) omitted (${missingFacts.join(", ")}). Clinician review required.`
+      `AI-18 incomplete extraction${labelPrefix}: explicitly documented source fact(s) omitted (${missingFacts.join(", ")}). Clinician review required.`
     );
   }
 
@@ -2166,6 +2410,7 @@ export function validateHandoverOutput(
   }
 
   const matchedSourceKeys = new Set<string>();
+  const allMissingDocumentedFacts: string[] = [];
   let clarificationRequired = false;
 
   const resolveBedToSource = (rawBed: string): { match?: PartitionedHandoverPatient; ambiguous?: boolean } => {
@@ -2286,12 +2531,30 @@ export function validateHandoverOutput(
     const otherSources = matched
       ? allSources.filter((sp) => sp.key !== matched!.key).map((sp) => sp.sourceText)
       : [];
+    const rowLabel = matched?.label || rowBedRaw || `index ${i}`;
 
     // Validate structured fields AND free-text narrative STRICTLY against THIS patient's isolated source ONLY!
     errors.push(...checkMedicationHonesty(patientSource, row));
     errors.push(...checkNegativeFindingsAndAllergyPreservation(patientSource, row));
-    errors.push(...checkParameterBoundVitalsAndLabs(patientSource, row));
-    errors.push(...checkHandoverNarrativeIsolation(row, patientSource, otherSources, matched?.label || rowBedRaw || `index ${i}`));
+    errors.push(
+      ...checkParameterBoundVitalsAndLabs(patientSource, row, {
+        otherPatientSources: otherSources,
+        rowLabel,
+      })
+    );
+    errors.push(...checkHandoverNarrativeIsolation(row, patientSource, otherSources, rowLabel));
+
+    // AI-18: Apply clinical completeness individually to THIS patient's isolated source record
+    const rowCompleteness = checkClinicalExtractionCompleteness(patientSource, row, {
+      allowNarrativeVitals: true,
+      rowLabel,
+    });
+    if (rowCompleteness.missingFacts.length > 0) {
+      errors.push(...rowCompleteness.errors);
+      for (const mf of rowCompleteness.missingFacts) {
+        allMissingDocumentedFacts.push(`${rowLabel}: ${mf}`);
+      }
+    }
   }
 
   // AI-10: Ensure NO eligible documented patient was silently omitted
@@ -2308,8 +2571,9 @@ export function validateHandoverOutput(
     errors,
     warnings,
     sanitizedData: parsed,
-    requiresClinicianReview: clarificationRequired || errors.length > 0 ? true : undefined,
+    requiresClinicianReview: clarificationRequired || allMissingDocumentedFacts.length > 0 || errors.length > 0 ? true : undefined,
     clarificationRequired: clarificationRequired || undefined,
+    missingDocumentedFacts: allMissingDocumentedFacts.length > 0 ? allMissingDocumentedFacts : undefined,
   };
 }
 

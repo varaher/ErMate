@@ -31,11 +31,182 @@ import {
 import type { MateInterpretation } from "../../src/mate/mateInterpretationTypes.ts";
 import type { ClinicalCase } from "../../src/types.ts";
 import type { HandoverTableRow } from "../../src/utils/handoverCanonical.ts";
+import {
+  formatStructuredInvestigationResult,
+  investigationLine,
+} from "../../src/utils/handoverModel.ts";
 import type { ClinicalAiContext } from "./types.ts";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Safe Formatting Helpers (Zero "[object Object]" guarantee)
 // ─────────────────────────────────────────────────────────────────────────────
+
+const MED_STATUS_SET = new Set([
+  "given",
+  "administered",
+  "completed",
+  "done",
+  "ordered",
+  "pending",
+  "scheduled",
+  "held",
+  "withheld",
+  "cancelled",
+  "canceled",
+  "stopped",
+  "not_given",
+  "not given",
+  "planned",
+  "unknown",
+]);
+
+function isInfusionObject(obj: Record<string, any>): boolean {
+  return Boolean(
+    obj.startTime ||
+      obj.startedAt ||
+      obj.stopTime ||
+      obj.stoppedAt ||
+      obj.rate ||
+      obj.infusionRate ||
+      obj.concentration
+  );
+}
+
+function isMedicationObject(obj: Record<string, any>): boolean {
+  if (obj.drugName || obj.drug) return true;
+  if (obj.name && !isInfusionObject(obj)) {
+    const statusLower = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+    if (
+      obj.dose != null ||
+      obj.route != null ||
+      obj.frequency != null ||
+      obj.timeGiven != null ||
+      obj.instruction != null ||
+      (statusLower && MED_STATUS_SET.has(statusLower))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isProcedureObject(obj: Record<string, any>): boolean {
+  return Boolean(
+    obj.performer ||
+      obj.performedBy ||
+      obj.complication ||
+      obj.complications ||
+      obj.procedure ||
+      obj.site ||
+      obj.size ||
+      obj.outcome
+  );
+}
+
+function formatInfusionObject(obj: Record<string, any>): string {
+  const name = String(obj.name || obj.drugName || obj.drug || "").trim();
+  const doseOrRate = [obj.dose, obj.rate, obj.infusionRate, obj.concentration]
+    .filter((x) => x != null && String(x).trim() !== "")
+    .map((x) => String(x).trim())
+    .join(" ");
+  const route = obj.route ? String(obj.route).trim() : "";
+  const start = obj.startTime || obj.startedAt ? `start ${String(obj.startTime || obj.startedAt).trim()}` : "";
+  const stop = obj.stopTime || obj.stoppedAt ? `stop ${String(obj.stopTime || obj.stoppedAt).trim()}` : "";
+  const timeWindow = [start, stop].filter(Boolean).join(", ");
+  const status = obj.status ? `[${String(obj.status).trim()}]` : "";
+  const parts = [
+    name ? `Infusion: ${name}` : "Infusion",
+    doseOrRate || null,
+    route || null,
+    timeWindow ? `(${timeWindow})` : null,
+    status || null,
+  ].filter(Boolean);
+  return parts.join(" ").trim();
+}
+
+function formatMedicationObject(
+  obj: Record<string, any>,
+  opts?: { omitStatusTag?: boolean }
+): string {
+  const name = String(obj.drugName || obj.drug || obj.name || "").trim();
+  const statusRaw = typeof obj.status === "string" ? obj.status.trim() : "";
+  const statusLower = statusRaw.toLowerCase();
+  const showStatus =
+    !opts?.omitStatusTag &&
+    statusRaw &&
+    !["given", "administered", "completed", "done"].includes(statusLower);
+  const timeVal = obj.timeGiven || obj.time || obj.timestamp;
+  const parts = [
+    name,
+    obj.dose != null ? String(obj.dose).trim() : "",
+    obj.route != null ? String(obj.route).trim() : "",
+    obj.frequency != null ? String(obj.frequency).trim() : "",
+    obj.instruction != null ? String(obj.instruction).trim() : "",
+    showStatus ? `[${statusRaw}]` : "",
+    timeVal ? `(${String(timeVal).trim()})` : "",
+  ].filter(Boolean);
+  return parts.join(" ");
+}
+
+function formatProcedureObject(obj: Record<string, any>): string {
+  const name = String(obj.name || obj.procedure || obj.description || "").trim();
+  const metaParts: string[] = [];
+  const timeVal = obj.time || obj.timestamp;
+  if (timeVal) metaParts.push(String(timeVal).trim());
+  const performer = obj.performer || obj.performedBy;
+  if (performer) metaParts.push(`by ${String(performer).trim()}`);
+  if (obj.site) metaParts.push(`site: ${String(obj.site).trim()}`);
+  if (obj.size) metaParts.push(`size: ${String(obj.size).trim()}`);
+  if (obj.status) metaParts.push(String(obj.status).trim());
+  if (obj.outcome) metaParts.push(`outcome: ${String(obj.outcome).trim()}`);
+  const meta = metaParts.length > 0 ? ` (${metaParts.join(", ")})` : "";
+  const compRaw = obj.complications ?? obj.complication;
+  const compStr = Array.isArray(compRaw)
+    ? compRaw.map(formatClinicalItemSafe).filter(Boolean).join(", ")
+    : compRaw != null
+    ? String(compRaw).trim()
+    : "";
+  const comp = compStr ? ` — complications: ${compStr}` : "";
+  return `${name}${meta}${comp}`.trim();
+}
+
+function formatInvestigationObject(obj: Record<string, any>): string {
+  const name = String(obj.name || obj.test || obj.testName || "").trim();
+  if (!name) return "";
+  const rawVal = obj.value != null && String(obj.value).trim() !== "" ? String(obj.value).trim() : "";
+  const rawRes = obj.result != null && String(obj.result).trim() !== "" ? String(obj.result).trim() : "";
+  const primaryVal = rawVal || rawRes;
+  const time = String(obj.timestamp || obj.resultTime || obj.orderTime || obj.time || "").trim();
+
+  if (primaryVal) {
+    const structured = formatStructuredInvestigationResult({
+      name,
+      value: primaryVal,
+      unit: obj.unit != null ? String(obj.unit).trim() : undefined,
+      referenceRange: obj.referenceRange != null ? String(obj.referenceRange).trim() : undefined,
+      flag: obj.flag != null ? String(obj.flag).trim() : undefined,
+      isAbnormal: typeof obj.isAbnormal === "boolean" ? obj.isAbnormal : undefined,
+      timestamp: time || undefined,
+    });
+    if (structured) {
+      if (rawVal && rawRes && rawRes.toLowerCase() !== rawVal.toLowerCase()) {
+        return `${structured} — ${rawRes}`;
+      }
+      return structured;
+    }
+  }
+
+  const invLine = investigationLine({
+    name,
+    result: rawRes || undefined,
+    value: rawVal || undefined,
+    status: obj.status != null ? String(obj.status).trim() : undefined,
+    orderTime: obj.orderTime != null ? String(obj.orderTime).trim() : obj.time != null ? String(obj.time).trim() : undefined,
+    resultTime: obj.resultTime != null ? String(obj.resultTime).trim() : obj.timestamp != null ? String(obj.timestamp).trim() : undefined,
+    isAbnormal: typeof obj.isAbnormal === "boolean" ? obj.isAbnormal : undefined,
+  });
+  return invLine ? invLine.text : name;
+}
 
 export function formatClinicalItemSafe(item: unknown): string {
   if (item == null) return "";
@@ -46,40 +217,29 @@ export function formatClinicalItemSafe(item: unknown): string {
   }
   if (typeof item === "object") {
     const obj = item as Record<string, any>;
-    // Medication-like object
-    if (obj.drugName || obj.drug) {
-      const parts = [
-        obj.drugName || obj.drug,
-        obj.dose,
-        obj.route,
-        obj.frequency,
-        obj.status && obj.status !== "given" ? `[${obj.status}]` : null,
-        obj.timeGiven ? `(${obj.timeGiven})` : obj.time ? `(${obj.time})` : null,
-      ]
-        .filter((x) => typeof x === "string" || typeof x === "number")
-        .map((x) => String(x).trim())
-        .filter(Boolean);
-      return parts.join(" ");
+    // 1. Infusion object (start/stop/rate/concentration)
+    if (isInfusionObject(obj)) {
+      return formatInfusionObject(obj);
     }
-    // Lab / Investigation / Imaging object
-    if (obj.name || obj.test) {
-      const name = String(obj.name || obj.test).trim();
-      const val = obj.value != null ? String(obj.value).trim() : "";
-      const unit = obj.unit ? ` ${String(obj.unit).trim()}` : "";
-      const flag = obj.flag ? ` [${String(obj.flag).trim()}]` : "";
-      const ref = obj.referenceRange ? ` (ref ${String(obj.referenceRange).trim()})` : "";
-      const time = obj.timestamp || obj.time ? ` (${String(obj.timestamp || obj.time).trim()})` : "";
-      const comp = obj.complication ? ` — complication: ${String(obj.complication).trim()}` : "";
-      const resultPart = val ? `: ${val}${unit}${flag}${ref}` : "";
-      return `${name}${resultPart}${time}${comp}`.trim();
+    // 2. Medication object (supports both `drugName`/`drug` AND schema alias `name`)
+    if (isMedicationObject(obj)) {
+      return formatMedicationObject(obj);
     }
-    // Event / Task object
+    // 3. Procedure object (performer/complication/complications/site/size)
+    if (isProcedureObject(obj)) {
+      return formatProcedureObject(obj);
+    }
+    // 4. Lab / Investigation / Imaging object (reuses handoverModel formatters)
+    if (obj.name || obj.test || obj.testName) {
+      return formatInvestigationObject(obj);
+    }
+    // 5. Event / Task object
     if (obj.description || obj.task || obj.text || obj.summary) {
       const main = String(obj.description || obj.task || obj.text || obj.summary).trim();
       const time = obj.time || obj.timestamp ? ` (${String(obj.time || obj.timestamp).trim()})` : "";
       return `${main}${time}`.trim();
     }
-    // Generic key:value object (never "[object Object]")
+    // 6. Generic key:value object (never "[object Object]")
     const entries = Object.entries(obj)
       .filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "")
       .map(([k, v]) => `${k}: ${formatClinicalItemSafe(v)}`);
@@ -93,13 +253,24 @@ function formatVitalsObjectToLine(vitals: Record<string, any> | string | null | 
   if (typeof vitals === "string") return vitals.trim();
   if (typeof vitals !== "object") return "";
   const parts: string[] = [];
-  if (vitals.hr != null) parts.push(`HR ${vitals.hr}`);
-  if (vitals.bp != null) parts.push(`BP ${vitals.bp}`);
-  if (vitals.rr != null) parts.push(`RR ${vitals.rr}`);
-  if (vitals.spo2 != null) parts.push(`SpO2 ${vitals.spo2}%`);
-  if (vitals.temp != null) parts.push(`Temp ${vitals.temp}`);
-  if (vitals.grbs != null) parts.push(`GRBS ${vitals.grbs}`);
-  if (vitals.gcs != null) parts.push(`GCS ${vitals.gcs}`);
+  if (vitals.hr != null && String(vitals.hr).trim() !== "") parts.push(`HR ${vitals.hr}`);
+  if (vitals.bp != null && String(vitals.bp).trim() !== "") parts.push(`BP ${vitals.bp}`);
+  if (vitals.rr != null && String(vitals.rr).trim() !== "") parts.push(`RR ${vitals.rr}`);
+  if (vitals.spo2 != null && String(vitals.spo2).trim() !== "") {
+    const sp = String(vitals.spo2).trim();
+    parts.push(sp.endsWith("%") ? `SpO2 ${sp}` : `SpO2 ${sp}%`);
+  }
+  if (vitals.temp != null && String(vitals.temp).trim() !== "") parts.push(`Temp ${vitals.temp}`);
+  if (vitals.grbs != null && String(vitals.grbs).trim() !== "") parts.push(`GRBS ${vitals.grbs}`);
+  if (vitals.gcs != null && String(vitals.gcs).trim() !== "") parts.push(`GCS ${vitals.gcs}`);
+  const painVal = vitals.painScore ?? vitals.pain;
+  if (painVal != null && String(painVal).trim() !== "") {
+    const ps = String(painVal).trim();
+    parts.push(ps.includes("/") ? `Pain ${ps}` : `Pain ${ps}/10`);
+  }
+  if (vitals.crt != null && String(vitals.crt).trim() !== "") parts.push(`CRT ${vitals.crt}`);
+  if (vitals.avpu != null && String(vitals.avpu).trim() !== "") parts.push(`AVPU ${vitals.avpu}`);
+  if (vitals.pupils != null && String(vitals.pupils).trim() !== "") parts.push(`Pupils ${vitals.pupils}`);
   if (vitals.o2Delivery) parts.push(`O2 ${vitals.o2Delivery}`);
   const time = vitals.timestamp || vitals.time;
   const line = parts.join(", ");
@@ -650,11 +821,18 @@ export interface HandoverDownstreamPatientContract {
   treatmentGiven: Array<string | Record<string, any>>;
   medicationsOrdered: Array<string | Record<string, any>>;
   procedures: Array<string | Record<string, any>>;
+  infusions: Array<string | Record<string, any>>;
   pendingTasks: string[];
   progressNotes: string | null;
   bystander: string | null;
   disposition: string | null;
   summary: string | null;
+  treatingPhysician?: string | null;
+  admittingConsultant?: string | null;
+  reviewingConsultant?: string | null;
+  reviewWarning?: string | null;
+  lastReviewedAt?: string | null;
+  clinicianEditedFields?: string[];
 }
 
 export interface HandoverDownstreamContract {
@@ -672,6 +850,17 @@ function toCanonicalHandoverTableRow(p: HandoverDownstreamPatientContract, index
       : p.arrivalVitals
       ? formatVitalsObjectToLine(p.arrivalVitals)
       : "";
+  const historyLines = p.vitalsHistory
+    .map((vh) => formatVitalsObjectToLine(vh))
+    .filter(Boolean);
+  const resolvedVitals = vitalsLine || (historyLines.length === 1 ? historyLines[0] : "");
+  const resolvedVitalsTrend =
+    historyLines.length > 1
+      ? historyLines.join(" -> ")
+      : historyLines.length === 1 && historyLines[0] !== resolvedVitals
+      ? historyLines[0]
+      : undefined;
+
   const abcdeLine =
     typeof p.abcde === "string" ? p.abcde : p.abcde ? formatClinicalItemSafe(p.abcde) : "";
   const secondaryLine =
@@ -680,16 +869,73 @@ function toCanonicalHandoverTableRow(p: HandoverDownstreamPatientContract, index
       : p.secondaryAssessment
       ? formatClinicalItemSafe(p.secondaryAssessment)
       : "";
-  const invLine = p.investigations.map(formatClinicalItemSafe).filter(Boolean).join("; ");
-  const sentLine = p.investigationsSent.map(formatClinicalItemSafe).filter(Boolean).join("; ");
-  const txParts = [
-    ...p.treatmentGiven.map(formatClinicalItemSafe),
-    ...p.procedures.map(formatClinicalItemSafe),
-  ].filter(Boolean);
-  const pendingParts = [
-    ...p.pendingTasks,
-    ...p.medicationsOrdered.map((m) => `Ordered: ${formatClinicalItemSafe(m)}`),
-  ].filter(Boolean);
+  const invLine = p.investigations
+    .map((inv) =>
+      inv && typeof inv === "object" ? formatInvestigationObject(inv as Record<string, any>) : formatClinicalItemSafe(inv)
+    )
+    .filter(Boolean)
+    .join("; ");
+  const sentLine = p.investigationsSent
+    .map((inv) =>
+      inv && typeof inv === "object" ? formatInvestigationObject(inv as Record<string, any>) : formatClinicalItemSafe(inv)
+    )
+    .filter(Boolean)
+    .join("; ");
+
+  const doneParts: string[] = [];
+  const pendingParts: string[] = [...p.pendingTasks];
+
+  const routeMedItem = (m: string | Record<string, any>, defaultBucket: "done" | "pending") => {
+    if (typeof m === "string") {
+      const s = m.trim();
+      if (!s) return;
+      if (defaultBucket === "pending") {
+        pendingParts.push(/^(?:ordered|planned|pending|scheduled)\s*:/i.test(s) ? s : `Ordered: ${s}`);
+      } else {
+        doneParts.push(s);
+      }
+      return;
+    }
+    if (!m || typeof m !== "object") return;
+    const statusLower = typeof m.status === "string" ? m.status.trim().toLowerCase() : "";
+    if (["ordered", "pending", "scheduled"].includes(statusLower)) {
+      const text = formatMedicationObject(m, { omitStatusTag: true });
+      if (text) pendingParts.push(`Ordered: ${text}`);
+      return;
+    }
+    if (statusLower === "planned") {
+      const text = formatMedicationObject(m, { omitStatusTag: true });
+      if (text) pendingParts.push(`Planned: ${text}`);
+      return;
+    }
+    if (["held", "withheld", "cancelled", "canceled", "stopped", "not_given", "not given"].includes(statusLower)) {
+      const text = formatMedicationObject(m);
+      if (text) doneParts.push(text);
+      return;
+    }
+    if (defaultBucket === "pending") {
+      const text = formatMedicationObject(m, { omitStatusTag: true });
+      if (text) pendingParts.push(`Ordered: ${text}`);
+    } else {
+      const text = formatMedicationObject(m);
+      if (text) doneParts.push(text);
+    }
+  };
+
+  for (const m of p.treatmentGiven) routeMedItem(m, "done");
+  for (const m of p.medicationsOrdered) routeMedItem(m, "pending");
+
+  for (const proc of p.procedures) {
+    const formatted =
+      proc && typeof proc === "object" ? formatProcedureObject(proc as Record<string, any>) : formatClinicalItemSafe(proc);
+    if (formatted) doneParts.push(formatted);
+  }
+
+  for (const inf of p.infusions) {
+    const formatted =
+      inf && typeof inf === "object" ? formatInfusionObject(inf as Record<string, any>) : formatClinicalItemSafe(inf);
+    if (formatted) doneParts.push(formatted);
+  }
 
   const assessmentParts = [p.provisionalDiagnosis, p.summary, abcdeLine, invLine].filter(Boolean);
 
@@ -710,21 +956,24 @@ function toCanonicalHandoverTableRow(p: HandoverDownstreamPatientContract, index
     differentials: p.differentials.length > 0 ? p.differentials.join(", ") : undefined,
     allergies: p.allergies || undefined,
     o2Delivery: p.o2Delivery || undefined,
-    vitals: vitalsLine || undefined,
+    vitals: resolvedVitals || undefined,
     arrivalVitals: arrivalVitalsLine || undefined,
-    vitalsTrend:
-      p.vitalsHistory.length > 1
-        ? p.vitalsHistory.map((vh) => formatVitalsObjectToLine(vh)).filter(Boolean).join(" -> ")
-        : undefined,
+    vitalsTrend: resolvedVitalsTrend,
     abcde: abcdeLine || undefined,
     secondaryAssessment: secondaryLine || undefined,
     results: invLine || undefined,
     investigationsSent: sentLine || undefined,
-    planDone: txParts.join("; "),
+    planDone: doneParts.join("; "),
     planToBeDone: pendingParts.join("; "),
     progressNotes: p.progressNotes || undefined,
     disposition: p.disposition || undefined,
     bystander: p.bystander || "",
+    treatingPhysician: p.treatingPhysician || undefined,
+    admittingConsultant: p.admittingConsultant || undefined,
+    reviewingConsultant: p.reviewingConsultant || undefined,
+    reviewWarning: p.reviewWarning || undefined,
+    lastReviewedAt: p.lastReviewedAt || undefined,
+    clinicianEditedFields: p.clinicianEditedFields && p.clinicianEditedFields.length > 0 ? p.clinicianEditedFields : undefined,
   };
 }
 
@@ -784,11 +1033,20 @@ export function mapHandoverOutputToContract(validatedData: Record<string, any>):
           treatmentGiven: normalizeStringOrArrayToMixedList(p?.treatmentGiven),
           medicationsOrdered: normalizeStringOrArrayToMixedList(p?.medicationsOrdered),
           procedures: normalizeStringOrArrayToMixedList(p?.procedures),
+          infusions: normalizeStringOrArrayToMixedList(p?.infusions),
           pendingTasks: normalizeStringOrArrayToStrings(p?.pendingTasks),
           progressNotes: typeof p?.progressNotes === "string" && p.progressNotes.trim() ? p.progressNotes.trim() : null,
           bystander: typeof p?.bystander === "string" && p.bystander.trim() ? p.bystander.trim() : null,
           disposition: typeof p?.disposition === "string" && p.disposition.trim() ? p.disposition.trim() : null,
           summary: typeof p?.summary === "string" && p.summary.trim() ? p.summary.trim() : null,
+          treatingPhysician: typeof p?.treatingPhysician === "string" && p.treatingPhysician.trim() ? p.treatingPhysician.trim() : null,
+          admittingConsultant: typeof p?.admittingConsultant === "string" && p.admittingConsultant.trim() ? p.admittingConsultant.trim() : null,
+          reviewingConsultant: typeof p?.reviewingConsultant === "string" && p.reviewingConsultant.trim() ? p.reviewingConsultant.trim() : null,
+          reviewWarning: typeof p?.reviewWarning === "string" && p.reviewWarning.trim() ? p.reviewWarning.trim() : null,
+          lastReviewedAt: typeof p?.lastReviewedAt === "string" && p.lastReviewedAt.trim() ? p.lastReviewedAt.trim() : null,
+          clinicianEditedFields: Array.isArray(p?.clinicianEditedFields)
+            ? p.clinicianEditedFields.map((x: any) => String(x).trim()).filter(Boolean)
+            : undefined,
         };
       })
     : [];
