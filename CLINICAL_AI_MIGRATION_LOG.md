@@ -362,3 +362,60 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
 - **Max Estimated Expenditure (`USD_INR_RATE=88`)**: **₹152.49 ($1.7328)** total (**₹51.30** `production_baseline` + **₹101.19** `candidate_modernized`).
 - **Provider Key Presence (bool only)**: `OPENAI_API_KEY: false`, `ANTHROPIC_API_KEY: false`, `GEMINI_API_KEY: true`.
 - **Verification**: `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `verify_mate_dictation_flow.ts` (**29/29**), `verify_mate_stage0_write_target.ts` (**46/46**), `verify_whatsapp_share.ts` (**ALL PASS**), `verify_server_import_safety.ts` (**PASS**), **13/13** `verify_handover_*.ts`, `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
+
+---
+
+## 13. Phase 3C.1 — Provider Connectivity & Runtime Verification (18 Dec 2026)
+
+**Release Status**: **HOLD (awaiting explicit approval before live benchmarking)** — zero paid inference calls executed, all 4 `AI_ENGINE_*_ENABLED` flags remain `false`, `AI_ASTRA_BENCHMARK_APPROVED` and `GEMINI_NEON_QUOTA_CONFIRMED` remain unset, `ENABLE_PHASE3C_DIAGNOSTIC` remains unset, and default routing ladders are unchanged. *(Workspace has no `.git` directory.)*
+
+### A. Why a Temporary Diagnostic Endpoint Was Unavoidable
+- The preview server process (`tsx server.ts --port 3000 --host 0.0.0.0`) receives Secrets panel environment variables (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `SARVAM_API_KEY` confirmed via `/api/health`).
+- The standalone CLI shell only has `GEMINI_API_KEY` injected (no `.env` file on disk) and has no IPC handle/socket into the already-running preview process.
+- Implemented temporary route `GET /api/internal/phase3c/provider-check` (`server/routes/phase3cDiagnostic.routes.ts`, mounted in `server.ts`): disabled by default (`404` before `requireAuth`), hard-blocked in `NODE_ENV=production` or non-`ais-dev-*` `K_SERVICE`, requires verified platform admin (`isVerifiedPlatformAdmin`), `Cache-Control: no-store`, header-only API key forwarding, read-only `GET` requests only, zero secret values returned or logged, zero Firestore/credit/aiUsage writes.
+
+### B. Read-Only Model-List Verification Status (CLI vs Preview Runtime)
+- **Google Gemini (verified directly via read-only `GET /v1beta/models`, HTTP 200, 75 models)**:
+  - `models/gemini-4-hydrogen`: listed, 1M in / 65K out, `thinking: true`; inference unverified in this turn (confirmed live in Phase 1).
+  - `models/gemini-4-neon`: listed, 1M in / 65K out, `thinking: true`; prior Phase 1 noted HTTP `429` free-tier `limit: 0` (paid-tier quota gate active).
+  - `models/gemini-4-helium`: listed, 1M in / 65K out, `thinking: true`; inference access `unverified_read_only_check`.
+  - `models/gemini-3.1-pro-preview`: listed, 1M in / 65K out, `thinking: true`, `createCachedContent` supported; inference access `unverified_read_only_check`.
+- **OpenAI (`gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-4o-mini`, `gpt-4o`) & Anthropic (`claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-haiku-4-5-20251001`, `claude-sonnet-4-6`, `claude-sonnet-4-5-20250929`)**:
+  - Not injected into the CLI shell; preview server was not restarted during this session (no restart tool available), so `/api/internal/phase3c/provider-check` requires a preview restart with `ENABLE_PHASE3C_DIAGNOSTIC=true` to report live preview-server catalog visibility. `ANTHROPIC_API_KEY` presence is confirmed via `/api/health`; `OPENAI_API_KEY` presence is not exposed by `/api/health`.
+
+### C. Gemini 4 Helium Scope & Pricing
+- Added `"gemini-4-helium"` pricing (`$1.50` input / `$7.50` output per 1M tokens) in `server/services/aiPrices.ts` and catalog entry (`tier: "fast_extract"`, `useInteractionsApi: true`) in `server/aiEngine/policies.ts`.
+- Added to `allowedModels` (NOT `modelLadder`) ONLY on the 4 eligible `fast_extract` candidate tasks: `case_sheet_extract`, `case_sheet_hpi`, `mate_interpret`, `mate_clinical_extract`. Strictly blocked on complex, discharge, handover, advanced documentation, ABG, compile, and Clinical Q&A tasks.
+
+### D. Revised Dry-Run Benchmark Plan & Max Budget (`benchmark-results/latest-benchmark-report.{json,md}`)
+- **Totals**: **47 planned calls** (43 prior + 4 eligible Helium calls), `USD_INR_RATE=88`:
+  - Single run (no retries): **₹160.95 ($1.8290)** (`₹51.30` baseline + `₹109.66` candidate)
+  - Single run (with 1 worst-case retry/call): **₹321.90 ($3.6580)**
+  - 3-run repeatability (no retries): **₹482.85 ($5.4870)**
+  - 3-run repeatability (with 1 worst-case retry/call): **₹965.71 ($10.9740)**
+- **By Clinical Section**:
+  - **Case Sheet** (5 fixtures, 24 calls): ₹90.71 no retries / **₹181.42 ($2.0616)** w/ 1 retry
+  - **Discharge Summary** (1 fixture, 5 calls): ₹28.48 no retries / **₹56.96 ($0.6473)** w/ 1 retry
+  - **Handover** (1 fixture, 6 calls): ₹30.14 no retries / **₹60.27 ($0.6849)** w/ 1 retry
+  - **MATE** (2 fixtures, 12 calls): ₹11.63 no retries / **₹23.26 ($0.2643)** w/ 1 retry
+- **Verification**: `verify_clinical_ai_phase3c1.ts` (**7/7**), `verify_server_import_safety.ts` (**13/13**), `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
+
+---
+
+## 14. Phase 3C.2 — Final Read-Only Provider Verification (18 Dec 2026)
+
+**Release Status**: **HOLD (awaiting explicit budget approval)** — zero code changes, zero live inference calls, zero credential/Firebase modifications, no deploy.
+
+- **Restarted preview server verification (`buildTime: 2026-12-18T19:28:36.528Z`)**:
+  - `GET /api/health` → `200 OK` (`geminiConfigured: true`, `anthropicConfigured: true`, `sarvamConfigured: true`; `OPENAI_API_KEY` not exposed).
+  - `GET /api/internal/phase3c/provider-check` (unauthenticated) → `404 Not Found` (`ENABLE_PHASE3C_DIAGNOSTIC` unset/disabled).
+  - Authenticated preview-server checks for OpenAI & Anthropic remain **pending** because `ENABLE_PHASE3C_DIAGNOSTIC` is disabled and no platform-admin Firebase ID token is available in this CLI environment.
+- **Live Gemini catalog (`GET /v1beta/models`, HTTP 200, 75 models)**:
+  - `models/gemini-4-hydrogen`, `models/gemini-4-neon`, `models/gemini-4-helium` (plus `models/gemini-helium`), `models/gemini-3.1-pro-preview` (plus `models/gemini-3.1-pro-preview-customtools`).
+- **Authoritative pricing audit**:
+  - All OpenAI, Anthropic, and Gemini 4 rates in `server/services/aiPrices.ts` **match** authoritative docs.
+  - **Gap found (code left untouched pending approval)**: `gemini-3.1-pro-preview` is `$1.25/$10.00` in `aiPrices.ts` vs **`$2.00/$12.00`** on `ai.google.dev` (≤200K tokens). Difference on Handover benchmark call: **`+₹1.20` (`₹5.60` → `₹6.80`)**.
+  - **Authoritative-adjusted ceilings (`USD_INR_RATE=88`, 47 planned calls)**: single run no retries **₹162.15 ($1.8426)**; single run w/ 1 retry/call **₹324.30 ($3.6852)**; 3-run no retries **₹486.45 ($5.5278)**; 3-run w/ 1 retry/call **₹972.89 ($11.0556)**.
+- **Confirmed unchanged**: `ENABLE_PHASE3C_DIAGNOSTIC=false` (unset), `defaultPolicyMode=production_baseline`, all 4 `AI_ENGINE_*_ENABLED=false`, `AI_ASTRA_BENCHMARK_APPROVED=false`, `GEMINI_NEON_QUOTA_CONFIRMED=false`, and all 12 baseline/candidate `modelLadder` routes intact.
+
+

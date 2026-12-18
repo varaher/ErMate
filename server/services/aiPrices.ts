@@ -46,6 +46,7 @@ const TOKEN_RATES: Record<string, TokenRate> = {
   // Google
   "gemini-4-neon":      { inUsdPerM: 3.0,  outUsdPerM: 15 },
   "gemini-4-hydrogen":  { inUsdPerM: 1.5,  outUsdPerM: 7.5 },
+  "gemini-4-helium":    { inUsdPerM: 1.5,  outUsdPerM: 7.5 },
   "gemini-3.1-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
   "gemini-2.5-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
   "gemini-2.5-flash":   { inUsdPerM: 0.3,  outUsdPerM: 2.5 },

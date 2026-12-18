@@ -121,6 +121,18 @@ export const MODEL_CATALOG: Record<string, ModelSpec> = {
     supportsStructuredSchema: true,
     maxOutputTokensCap: 8192,
   },
+  "gemini-4-helium": {
+    id: "gemini-4-helium",
+    displayName: "Gemini Helium",
+    provider: "google",
+    tier: "fast_extract",
+    apiStatus: "documented_paid_tier_only",
+    supportsTemperature: false,
+    useInteractionsApi: true,
+    defaultEffort: "low",
+    supportsStructuredSchema: true,
+    maxOutputTokensCap: 8192,
+  },
   "gemini-4-neon": {
     id: "gemini-4-neon",
     displayName: "Gemini Neon",
@@ -405,7 +417,7 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     description: "Candidate: Standard Case Sheet extraction (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   case_sheet_extract_complex: {
@@ -423,7 +435,7 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     description: "Candidate: Case Sheet HPI synthesis (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   case_sheet_clinical_abg: {
@@ -488,7 +500,7 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     description: "Candidate: MATE command interpretation (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   mate_clinical_extract: {
@@ -497,7 +509,7 @@ const CANDIDATE_POLICIES: Record<ClinicalAiTaskId, TaskPolicy> = {
     description: "Candidate: MATE clinical extraction (GPT-6 Luna -> Claude Haiku 5.5 -> Gemini Hydrogen)",
     allowedProviders: ["openai", "anthropic", "google"],
     forbiddenProviders: [],
-    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    allowedModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     modelLadder: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
   },
   clinical_qa: {

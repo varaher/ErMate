@@ -1,0 +1,593 @@
+/**
+ * server/routes/phase3cDiagnostic.routes.ts
+ *
+ * TEMPORARY Phase 3C.1 server-side, platform-admin-only diagnostic route.
+ *
+ * Why this exists:
+ *   The AI Studio preview server process receives Secrets panel environment variables
+ *   (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, SARVAM_API_KEY), whereas the
+ *   standalone CLI shell does not. No IPC mechanism exists to run the benchmark runner
+ *   privately inside the already-running Express process without an HTTP entry point.
+ *
+ * Hard safety gates:
+ *   1. DISABLED BY DEFAULT: returns 404 unless ENABLE_PHASE3C_DIAGNOSTIC === "true".
+ *   2. UNAVAILABLE IN PRODUCTION: returns 404 whenever NODE_ENV === "production" or
+ *      when running on a non-dev Cloud Run service (K_SERVICE not starting with "ais-dev-").
+ *   3. PLATFORM-ADMIN ONLY: requires verified Firebase Auth (`requireAuth`) AND
+ *      `isVerifiedPlatformAdmin(req.user)` (owner email + email_verified + ADMIN_UIDS).
+ *   4. READ-ONLY MODEL-LIST ONLY: issues GET requests to provider model-list APIs only.
+ *      Zero paid inference calls, zero Firestore writes, zero credit/aiUsage mutations.
+ *   5. ZERO SECRET EXPOSURE: never returns, logs, copies, prefixes, or hashes secret values.
+ */
+
+import { Router, type Response } from "express";
+import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
+import { isVerifiedPlatformAdmin } from "../services/platformAdmin.ts";
+import {
+  getDefaultPolicyMode,
+  isAstraBenchmarkApproved,
+  isGeminiNeonQuotaConfirmed,
+} from "../aiEngine/policies.ts";
+
+const router = Router();
+const PROVIDER_TIMEOUT_MS = 8_000;
+
+export interface ProviderModelStatus {
+  modelId: string;
+  exactCatalogId: string | null;
+  displayLabel: string;
+  credentialAvailable: boolean;
+  authenticationStatus:
+    | "ok"
+    | "missing_credential"
+    | "auth_failed"
+    | "forbidden"
+    | "rate_limited"
+    | "network_error";
+  modelListed: boolean | null;
+  accountPermissions:
+    | "model_list_allowed"
+    | "list_forbidden_403"
+    | "unauthorized_401"
+    | "unknown";
+  knownQuotaRestriction: string | null;
+  inferenceAccess: "unverified_read_only_check";
+  supportedMethods?: string[];
+  inputTokenLimit?: number | null;
+  outputTokenLimit?: number | null;
+}
+
+export interface ProviderDiagnosticResult {
+  provider: "openai" | "anthropic" | "google";
+  envVarName: "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" | "GEMINI_API_KEY";
+  credentialAvailable: boolean;
+  authenticationStatus:
+    | "ok"
+    | "missing_credential"
+    | "auth_failed"
+    | "forbidden"
+    | "rate_limited"
+    | "network_error";
+  accountPermissions:
+    | "model_list_allowed"
+    | "list_forbidden_403"
+    | "unauthorized_401"
+    | "unknown";
+  httpStatus: number | null;
+  totalModelsListed: number | null;
+  discoveredMatchingIds: string[];
+  errorSummary: string | null;
+  models: ProviderModelStatus[];
+}
+
+export interface Phase3cDiagnosticDeps {
+  fetchFn?: typeof fetch;
+  env?: NodeJS.ProcessEnv;
+}
+
+export function isPhase3cDiagnosticEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (String(env.NODE_ENV || "").trim().toLowerCase() === "production") {
+    return false;
+  }
+  const kService = String(env.K_SERVICE || "").trim().toLowerCase();
+  if (kService && !kService.startsWith("ais-dev-")) {
+    return false;
+  }
+  return env.ENABLE_PHASE3C_DIAGNOSTIC === "true";
+}
+
+function isUsableSecret(value: string | undefined): boolean {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return false;
+  if (/^MY_.*_KEY$/i.test(trimmed)) return false;
+  if (trimmed === "undefined" || trimmed === "null") return false;
+  return true;
+}
+
+function classifyHttpAuth(status: number): {
+  authenticationStatus: ProviderDiagnosticResult["authenticationStatus"];
+  accountPermissions: ProviderDiagnosticResult["accountPermissions"];
+} {
+  if (status >= 200 && status < 300) {
+    return {
+      authenticationStatus: "ok",
+      accountPermissions: "model_list_allowed",
+    };
+  }
+  if (status === 401) {
+    return {
+      authenticationStatus: "auth_failed",
+      accountPermissions: "unauthorized_401",
+    };
+  }
+  if (status === 403) {
+    return {
+      authenticationStatus: "forbidden",
+      accountPermissions: "list_forbidden_403",
+    };
+  }
+  if (status === 429) {
+    return {
+      authenticationStatus: "rate_limited",
+      accountPermissions: "unknown",
+    };
+  }
+  return {
+    authenticationStatus: "network_error",
+    accountPermissions: "unknown",
+  };
+}
+
+async function fetchJsonWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  headers: Record<string, string>
+): Promise<{ status: number; json: any | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROVIDER_TIMEOUT_MS);
+  try {
+    const res = await fetchFn(url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      json = null;
+    }
+    return { status: res.status, json };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function missingCredentialModels(
+  targets: Array<{ modelId: string; displayLabel: string; knownQuotaRestriction?: string | null }>
+): ProviderModelStatus[] {
+  return targets.map((t) => ({
+    modelId: t.modelId,
+    exactCatalogId: null,
+    displayLabel: t.displayLabel,
+    credentialAvailable: false,
+    authenticationStatus: "missing_credential",
+    modelListed: null,
+    accountPermissions: "unknown",
+    knownQuotaRestriction: t.knownQuotaRestriction ?? null,
+    inferenceAccess: "unverified_read_only_check",
+  }));
+}
+
+async function checkOpenAi(
+  fetchFn: typeof fetch,
+  env: NodeJS.ProcessEnv
+): Promise<ProviderDiagnosticResult> {
+  const targets = [
+    { modelId: "gpt-6-luna", displayLabel: "GPT-6 Luna" },
+    { modelId: "gpt-6.2-sol", displayLabel: "GPT-6.2 Sol" },
+    {
+      modelId: "gpt-6.3-astra",
+      displayLabel: "GPT-6.3 Astra",
+      knownQuotaRestriction: "Production benchmark gate active (AI_ASTRA_BENCHMARK_APPROVED=false).",
+    },
+    { modelId: "gpt-4o-mini", displayLabel: "GPT-4o mini (baseline)" },
+    { modelId: "gpt-4o", displayLabel: "GPT-4o (baseline)" },
+  ];
+
+  const key = (env.OPENAI_API_KEY || "").trim();
+  if (!isUsableSecret(key)) {
+    return {
+      provider: "openai",
+      envVarName: "OPENAI_API_KEY",
+      credentialAvailable: false,
+      authenticationStatus: "missing_credential",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "OPENAI_API_KEY is not configured in this runtime.",
+      models: missingCredentialModels(targets),
+    };
+  }
+
+  try {
+    const { status, json } = await fetchJsonWithTimeout(fetchFn, "https://api.openai.com/v1/models", {
+      Authorization: `Bearer ${key}`,
+    });
+    const auth = classifyHttpAuth(status);
+    const ids: string[] = Array.isArray(json?.data)
+      ? json.data.map((m: any) => String(m?.id || "")).filter(Boolean).sort()
+      : [];
+    const matching = ids.filter((id) => /luna|sol|astra|gpt-6|gpt-4o/i.test(id));
+    const ok = status >= 200 && status < 300;
+    return {
+      provider: "openai",
+      envVarName: "OPENAI_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: auth.authenticationStatus,
+      accountPermissions: auth.accountPermissions,
+      httpStatus: status,
+      totalModelsListed: ok ? ids.length : null,
+      discoveredMatchingIds: matching,
+      errorSummary: ok ? null : String(json?.error?.message || `HTTP ${status}`).slice(0, 200),
+      models: targets.map((t) => {
+        const listed = ok ? ids.includes(t.modelId) : null;
+        return {
+          modelId: t.modelId,
+          exactCatalogId: listed ? t.modelId : null,
+          displayLabel: t.displayLabel,
+          credentialAvailable: true,
+          authenticationStatus: auth.authenticationStatus,
+          modelListed: listed,
+          accountPermissions: auth.accountPermissions,
+          knownQuotaRestriction: t.knownQuotaRestriction ?? null,
+          inferenceAccess: "unverified_read_only_check",
+        };
+      }),
+    };
+  } catch {
+    return {
+      provider: "openai",
+      envVarName: "OPENAI_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: "network_error",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "Read-only model-list request failed or timed out.",
+      models: targets.map((t) => ({
+        modelId: t.modelId,
+        exactCatalogId: null,
+        displayLabel: t.displayLabel,
+        credentialAvailable: true,
+        authenticationStatus: "network_error",
+        modelListed: null,
+        accountPermissions: "unknown",
+        knownQuotaRestriction: t.knownQuotaRestriction ?? null,
+        inferenceAccess: "unverified_read_only_check",
+      })),
+    };
+  }
+}
+
+async function checkAnthropic(
+  fetchFn: typeof fetch,
+  env: NodeJS.ProcessEnv
+): Promise<ProviderDiagnosticResult> {
+  const targets = [
+    { modelId: "claude-haiku-5-5", displayLabel: "Claude Haiku 5.5 (latest candidate)" },
+    { modelId: "claude-sonnet-5-5", displayLabel: "Claude Sonnet 5.5 (latest candidate)" },
+    { modelId: "claude-haiku-4-5-20251001", displayLabel: "Claude Haiku 4.5 (baseline)" },
+    { modelId: "claude-sonnet-4-6", displayLabel: "Claude Sonnet 4.6 (baseline)" },
+    { modelId: "claude-sonnet-4-5-20250929", displayLabel: "Claude Sonnet 4.5 (baseline fallback)" },
+  ];
+
+  const key = (env.ANTHROPIC_API_KEY || "").trim();
+  if (!isUsableSecret(key)) {
+    return {
+      provider: "anthropic",
+      envVarName: "ANTHROPIC_API_KEY",
+      credentialAvailable: false,
+      authenticationStatus: "missing_credential",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "ANTHROPIC_API_KEY is not configured in this runtime.",
+      models: missingCredentialModels(targets),
+    };
+  }
+
+  try {
+    const ids: string[] = [];
+    let afterId: string | null = null;
+    let lastStatus = 200;
+    let lastErr: string | null = null;
+
+    for (let page = 0; page < 5; page++) {
+      const url = new URL("https://api.anthropic.com/v1/models");
+      url.searchParams.set("limit", "100");
+      if (afterId) url.searchParams.set("after_id", afterId);
+
+      const { status, json } = await fetchJsonWithTimeout(fetchFn, url.toString(), {
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+      });
+      lastStatus = status;
+      if (status < 200 || status >= 300) {
+        lastErr = String(json?.error?.message || `HTTP ${status}`).slice(0, 200);
+        break;
+      }
+      if (Array.isArray(json?.data)) {
+        for (const m of json.data) {
+          if (m?.id) ids.push(String(m.id));
+        }
+      }
+      if (json?.has_more && json?.last_id) {
+        afterId = String(json.last_id);
+      } else {
+        break;
+      }
+    }
+
+    ids.sort();
+    const auth = classifyHttpAuth(lastStatus);
+    const ok = lastStatus >= 200 && lastStatus < 300;
+    const matching = ids.filter((id) => /haiku|sonnet/i.test(id));
+    return {
+      provider: "anthropic",
+      envVarName: "ANTHROPIC_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: auth.authenticationStatus,
+      accountPermissions: auth.accountPermissions,
+      httpStatus: lastStatus,
+      totalModelsListed: ok ? ids.length : null,
+      discoveredMatchingIds: matching,
+      errorSummary: lastErr,
+      models: targets.map((t) => {
+        const listed = ok ? ids.includes(t.modelId) : null;
+        return {
+          modelId: t.modelId,
+          exactCatalogId: listed ? t.modelId : null,
+          displayLabel: t.displayLabel,
+          credentialAvailable: true,
+          authenticationStatus: auth.authenticationStatus,
+          modelListed: listed,
+          accountPermissions: auth.accountPermissions,
+          knownQuotaRestriction: null,
+          inferenceAccess: "unverified_read_only_check",
+        };
+      }),
+    };
+  } catch {
+    return {
+      provider: "anthropic",
+      envVarName: "ANTHROPIC_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: "network_error",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "Read-only model-list request failed or timed out.",
+      models: targets.map((t) => ({
+        modelId: t.modelId,
+        exactCatalogId: null,
+        displayLabel: t.displayLabel,
+        credentialAvailable: true,
+        authenticationStatus: "network_error",
+        modelListed: null,
+        accountPermissions: "unknown",
+        knownQuotaRestriction: null,
+        inferenceAccess: "unverified_read_only_check",
+      })),
+    };
+  }
+}
+
+async function checkGoogle(
+  fetchFn: typeof fetch,
+  env: NodeJS.ProcessEnv
+): Promise<ProviderDiagnosticResult> {
+  const targets = [
+    { modelId: "gemini-4-hydrogen", displayLabel: "Gemini 4 Hydrogen" },
+    {
+      modelId: "gemini-4-neon",
+      displayLabel: "Gemini 4 Neon",
+      knownQuotaRestriction:
+        "Prior Phase 1 check noted HTTP 429 (free-tier limit: 0). Paid-tier quota gate active (GEMINI_NEON_QUOTA_CONFIRMED=false).",
+    },
+    { modelId: "gemini-4-helium", displayLabel: "Gemini 4 Helium" },
+    { modelId: "gemini-3.1-pro-preview", displayLabel: "Gemini 3.1 Pro Preview (baseline)" },
+  ];
+
+  const key = (env.GEMINI_API_KEY || "").trim();
+  if (!isUsableSecret(key)) {
+    return {
+      provider: "google",
+      envVarName: "GEMINI_API_KEY",
+      credentialAvailable: false,
+      authenticationStatus: "missing_credential",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "GEMINI_API_KEY is not configured in this runtime.",
+      models: missingCredentialModels(targets),
+    };
+  }
+
+  try {
+    const modelsMap = new Map<string, any>();
+    let pageToken: string | null = null;
+    let lastStatus = 200;
+    let lastErr: string | null = null;
+
+    for (let page = 0; page < 10; page++) {
+      const url = new URL("https://generativelanguage.googleapis.com/v1beta/models");
+      url.searchParams.set("pageSize", "100");
+      if (pageToken) url.searchParams.set("pageToken", pageToken);
+
+      // Key passed strictly in header, NEVER in URL query string
+      const { status, json } = await fetchJsonWithTimeout(fetchFn, url.toString(), {
+        "x-goog-api-key": key,
+      });
+      lastStatus = status;
+      if (status < 200 || status >= 300) {
+        lastErr = String(json?.error?.message || `HTTP ${status}`).slice(0, 200);
+        break;
+      }
+      if (Array.isArray(json?.models)) {
+        for (const m of json.models) {
+          if (m?.name) modelsMap.set(String(m.name), m);
+        }
+      }
+      if (json?.nextPageToken) {
+        pageToken = String(json.nextPageToken);
+      } else {
+        break;
+      }
+    }
+
+    const auth = classifyHttpAuth(lastStatus);
+    const ok = lastStatus >= 200 && lastStatus < 300;
+    const allNames = Array.from(modelsMap.keys()).sort();
+    const matching = allNames.filter((n) => /hydrogen|neon|helium|gemini-3\.1-pro|gemini-4/i.test(n));
+
+    return {
+      provider: "google",
+      envVarName: "GEMINI_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: auth.authenticationStatus,
+      accountPermissions: auth.accountPermissions,
+      httpStatus: lastStatus,
+      totalModelsListed: ok ? allNames.length : null,
+      discoveredMatchingIds: matching,
+      errorSummary: lastErr,
+      models: targets.map((t) => {
+        const fullName = `models/${t.modelId}`;
+        const meta = ok ? modelsMap.get(fullName) : null;
+        return {
+          modelId: t.modelId,
+          exactCatalogId: meta ? fullName : null,
+          displayLabel: t.displayLabel,
+          credentialAvailable: true,
+          authenticationStatus: auth.authenticationStatus,
+          modelListed: ok ? Boolean(meta) : null,
+          accountPermissions: auth.accountPermissions,
+          knownQuotaRestriction: t.knownQuotaRestriction ?? null,
+          inferenceAccess: "unverified_read_only_check",
+          ...(meta
+            ? {
+                supportedMethods: Array.isArray(meta.supportedGenerationMethods)
+                  ? meta.supportedGenerationMethods
+                  : [],
+                inputTokenLimit: typeof meta.inputTokenLimit === "number" ? meta.inputTokenLimit : null,
+                outputTokenLimit: typeof meta.outputTokenLimit === "number" ? meta.outputTokenLimit : null,
+              }
+            : {}),
+        };
+      }),
+    };
+  } catch {
+    return {
+      provider: "google",
+      envVarName: "GEMINI_API_KEY",
+      credentialAvailable: true,
+      authenticationStatus: "network_error",
+      accountPermissions: "unknown",
+      httpStatus: null,
+      totalModelsListed: null,
+      discoveredMatchingIds: [],
+      errorSummary: "Read-only model-list request failed or timed out.",
+      models: targets.map((t) => ({
+        modelId: t.modelId,
+        exactCatalogId: null,
+        displayLabel: t.displayLabel,
+        credentialAvailable: true,
+        authenticationStatus: "network_error",
+        modelListed: null,
+        accountPermissions: "unknown",
+        knownQuotaRestriction: t.knownQuotaRestriction ?? null,
+        inferenceAccess: "unverified_read_only_check",
+      })),
+    };
+  }
+}
+
+export function createPhase3cDiagnosticHandler(deps: Phase3cDiagnosticDeps = {}) {
+  const fetchFn = deps.fetchFn || globalThis.fetch;
+  const env = deps.env || process.env;
+
+  return async (req: AuthRequest, res: Response) => {
+    // 1. Hard gate: disabled by default and never available in production
+    if (!isPhase3cDiagnosticEnabled(env)) {
+      return res.status(404).json({ error: "Not found" });
+    }
+
+    // 2. Platform-admin-only verification
+    if (!req.user || !isVerifiedPlatformAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: "Verified platform admin access required.",
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    const [openai, anthropic, google] = await Promise.all([
+      checkOpenAi(fetchFn, env),
+      checkAnthropic(fetchFn, env),
+      checkGoogle(fetchFn, env),
+    ]);
+
+    return res.json({
+      success: true,
+      checkedAt: new Date().toISOString(),
+      readOnly: true,
+      paidInferenceCallsMade: 0,
+      firestoreWritesMade: 0,
+      creditsCharged: 0,
+      credentialPresence: {
+        openaiConfigured: openai.credentialAvailable,
+        anthropicConfigured: anthropic.credentialAvailable,
+        geminiConfigured: google.credentialAvailable,
+        sarvamConfigured: isUsableSecret(env.SARVAM_API_KEY || env.SARVAM_AI_API_KEY),
+      },
+      gates: {
+        defaultPolicyMode: getDefaultPolicyMode(),
+        astraBenchmarkApproved: isAstraBenchmarkApproved(),
+        geminiNeonQuotaConfirmed: isGeminiNeonQuotaConfirmed(),
+        aiEngineCaseSheetEnabled: env.AI_ENGINE_CASE_SHEET_ENABLED === "true",
+        aiEngineDischargeEnabled: env.AI_ENGINE_DISCHARGE_ENABLED === "true",
+        aiEngineHandoverEnabled: env.AI_ENGINE_HANDOVER_ENABLED === "true",
+        aiEngineMateEnabled: env.AI_ENGINE_MATE_ENABLED === "true",
+      },
+      providers: {
+        openai,
+        anthropic,
+        google,
+      },
+      note:
+        "Model-list availability confirms catalog visibility only. Actual inference access, billing tier, and rate limits remain unverified until explicitly approved Phase 3C calls execute.",
+    });
+  };
+}
+
+// Disabled-by-default gate runs BEFORE requireAuth so disabled/prod environments reveal zero auth surface
+router.get(
+  "/provider-check",
+  (req, res, next) => {
+    if (!isPhase3cDiagnosticEnabled()) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    return next();
+  },
+  requireAuth,
+  createPhase3cDiagnosticHandler()
+);
+
+export default router;

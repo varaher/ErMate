@@ -60,6 +60,31 @@ import { setAiUsageSinkForTests } from "./server/services/aiUsage.ts";
 
 export type BenchmarkMode = "single_model" | "fallback_reliability";
 
+export type ClinicalSectionId = "case_sheet" | "discharge_summary" | "handover" | "mate";
+
+export const CLINICAL_SECTION_ORDER: ClinicalSectionId[] = [
+  "case_sheet",
+  "discharge_summary",
+  "handover",
+  "mate",
+];
+
+export const CLINICAL_SECTION_LABELS: Record<ClinicalSectionId, string> = {
+  case_sheet: "Case Sheet",
+  discharge_summary: "Discharge Summary",
+  handover: "Handover",
+  mate: "MATE",
+};
+
+export function taskIdToClinicalSection(taskId: ClinicalAiTaskId): ClinicalSectionId {
+  if (taskId === "discharge_summary") return "discharge_summary";
+  if (taskId === "handover_parse" || taskId === "handover_refine" || taskId === "handover_compile") {
+    return "handover";
+  }
+  if (taskId === "mate_interpret" || taskId === "mate_clinical_extract") return "mate";
+  return "case_sheet";
+}
+
 export type EvaluationStatus =
   | "dry_run_planned"
   | "evaluated_pass"
@@ -100,6 +125,8 @@ export interface BenchmarkRunnerOptions {
   liveAuthorized?: boolean;
   authorizationToken?: string;
   maxBudgetInr?: number;
+  /** Worst-case retries per planned call used in retry-inclusive budget ceilings (default: 1). */
+  maxRetriesPerCall?: number;
   mode?: BenchmarkMode;
   policyMode?: PolicyMode;
   /** When true (default), evaluates production_baseline models alongside candidate_modernized models. */
@@ -117,6 +144,7 @@ export interface BenchmarkRunnerOptions {
 
 export interface BenchmarkAttemptRecord {
   fixtureId: string;
+  section: ClinicalSectionId;
   taskId: ClinicalAiTaskId;
   modelGroup: PolicyMode;
   modelId: string;
@@ -161,6 +189,7 @@ export interface BenchmarkAttemptRecord {
 }
 
 export interface PlannedCallSummaryRow {
+  section: ClinicalSectionId;
   taskId: ClinicalAiTaskId;
   modelGroup: PolicyMode;
   modelId: string;
@@ -171,10 +200,43 @@ export interface PlannedCallSummaryRow {
   keyAvailable: boolean;
   gateNote: string;
   enforcedMaxOutputTokens: number;
+  reservedThoughtTokens: number;
   estInputTokensPerCall: number;
   estMaxCostInrPerCall: number;
   estMaxTotalCostInr: number;
   estMaxTotalCostUsd: number;
+}
+
+export interface BenchmarkSectionSummary {
+  section: ClinicalSectionId;
+  label: string;
+  taskIds: ClinicalAiTaskId[];
+  fixtureCount: number;
+  plannedCalls: number;
+  executedCalls: number;
+  clinicallyScored: number;
+  blockedOrUnavailable: number;
+  baselineMaxInr: number;
+  candidateMaxInr: number;
+  totalMaxNoRetriesInr: number;
+  totalMaxWithRetriesInr: number;
+  totalMaxWithRetriesUsd: number;
+  actualInr: number;
+}
+
+export interface BenchmarkBudgetScenarios {
+  maxRetriesPerCall: number;
+  includesSchemaOverhead: true;
+  includesEnforcedOutputLimits: true;
+  includesReasoningTokenBudget: true;
+  singleRunNoRetriesInr: number;
+  singleRunNoRetriesUsd: number;
+  singleRunWithRetriesInr: number;
+  singleRunWithRetriesUsd: number;
+  threeRunRepeatabilityNoRetriesInr: number;
+  threeRunRepeatabilityNoRetriesUsd: number;
+  threeRunRepeatabilityWithRetriesInr: number;
+  threeRunRepeatabilityWithRetriesUsd: number;
 }
 
 export interface BenchmarkReport {
@@ -194,6 +256,7 @@ export interface BenchmarkReport {
     policyMode: PolicyMode;
     includeBaselineComparison: boolean;
     runsPerPair: number;
+    maxRetriesPerCall: number;
     maxBudgetInr: number;
     usdToInr: number;
     liveAuthorizationStatus: "dry_run_default" | "authorized" | "rejected_missing_authorization";
@@ -212,6 +275,8 @@ export interface BenchmarkReport {
     actualExpenditureUsd: number;
     localTelemetryEventsCaptured: number;
   };
+  budgetScenarios: BenchmarkBudgetScenarios;
+  sectionSummary: BenchmarkSectionSummary[];
   plannedMatrix: PlannedCallSummaryRow[];
   records: BenchmarkAttemptRecord[];
   repeatabilitySummary: Array<{
@@ -312,7 +377,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
     baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
-    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     estimatedMaxOutputTokens: 1600,
   },
   {
@@ -361,7 +426,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
     baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
-    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     estimatedMaxOutputTokens: 600,
   },
   {
@@ -452,7 +517,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "requests_clarification", check: (d) => d?.needsClarification === true },
     ],
     baselineModels: ["gpt-4o-mini", "claude-sonnet-4-6"],
-    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     estimatedMaxOutputTokens: 600,
   },
   {
@@ -473,7 +538,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "preserves_ondansetron", check: (d) => JSON.stringify(d).toLowerCase().includes("ondansetron") },
     ],
     baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
-    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
+    candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen", "gemini-4-helium"],
     estimatedMaxOutputTokens: 1200,
   },
   {
@@ -565,7 +630,7 @@ function gateNoteForModel(modelId: string): string {
 
 function buildMarkdownReport(report: BenchmarkReport): string {
   const lines: string[] = [];
-  lines.push("# ErMate Phase 3A — Isolated Clinical AI Benchmark Report");
+  lines.push("# ErMate Phase 3C.1 — Isolated Clinical AI Benchmark Report");
   lines.push("");
   lines.push(`- **Generated:** ${report.generatedAt}`);
   lines.push(`- **Dry Run:** ${report.config.dryRun ? "YES (zero paid API calls)" : "NO (live authorized)"}`);
@@ -574,6 +639,7 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push(`- **Live Authorization:** \`${report.config.liveAuthorizationStatus}\``);
   lines.push(`- **Include Baseline Comparison:** ${report.config.includeBaselineComparison ? "YES" : "NO"}`);
   lines.push(`- **Max Budget Cap:** ₹${report.config.maxBudgetInr.toFixed(2)} (USD/INR: ${report.config.usdToInr})`);
+  lines.push(`- **Worst-Case Retry Allowance:** ${report.config.maxRetriesPerCall} retry per call (multiplier: ${1 + report.config.maxRetriesPerCall}x)`);
   lines.push(`- **Isolation:** \`AI_BENCHMARK_ISOLATED=true\`, Firestore writes=0, credits charged=0, prod aiUsage rows=0, real patient data=false`);
   lines.push("");
   lines.push("## Totals");
@@ -585,22 +651,48 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push(`| Clinically Scored | ${report.totals.totalClinicallyScored} |`);
   lines.push(`| Blocked / Unavailable / Quota-Limited | ${report.totals.totalBlockedOrUnavailable} |`);
   lines.push(`| Aborted (Budget Exceeded) | ${report.totals.totalBudgetExceeded} |`);
-  lines.push(`| Max Estimated Expenditure (Total) | ₹${report.totals.maxEstimatedExpenditureInr.toFixed(2)} ($${report.totals.maxEstimatedExpenditureUsd.toFixed(4)}) |`);
-  lines.push(`| Max Est. (Production Baseline) | ₹${report.totals.baselineMaxEstimatedExpenditureInr.toFixed(2)} |`);
-  lines.push(`| Max Est. (Candidate Modernized) | ₹${report.totals.candidateMaxEstimatedExpenditureInr.toFixed(2)} |`);
+  lines.push(`| Max Estimated Expenditure (Total, no retries) | ₹${report.totals.maxEstimatedExpenditureInr.toFixed(2)} ($${report.totals.maxEstimatedExpenditureUsd.toFixed(4)}) |`);
+  lines.push(`| Max Est. (Production Baseline, no retries) | ₹${report.totals.baselineMaxEstimatedExpenditureInr.toFixed(2)} |`);
+  lines.push(`| Max Est. (Candidate Modernized, no retries) | ₹${report.totals.candidateMaxEstimatedExpenditureInr.toFixed(2)} |`);
   lines.push(`| Actual Expenditure | ₹${report.totals.actualExpenditureInr.toFixed(4)} ($${report.totals.actualExpenditureUsd.toFixed(4)}) |`);
   lines.push(`| Local Telemetry Events Captured | ${report.totals.localTelemetryEventsCaptured} |`);
   lines.push("");
-  lines.push("## Planned Live Call Matrix (By Task, Policy Group & Model)");
+  lines.push("## Maximum Benchmark Budget Scenarios (incl. Retries, Reasoning Tokens & Enforced Output Limits)");
   lines.push("");
-  lines.push("| Task | Group | Model | Provider | Enforced Max Out | Est In Tokens (incl Schema) | Calls | Key | Max Est (INR) | Max Est (USD) | Gate / Status |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
-  for (const row of report.plannedMatrix) {
+  lines.push("| Scenario | Max INR | Max USD |");
+  lines.push("|---|---|---|");
+  lines.push(`| Single Run (no retries) | ₹${report.budgetScenarios.singleRunNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunNoRetriesUsd.toFixed(4)} |`);
+  lines.push(`| Single Run (with ${report.budgetScenarios.maxRetriesPerCall} worst-case retry/call) | ₹${report.budgetScenarios.singleRunWithRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunWithRetriesUsd.toFixed(4)} |`);
+  lines.push(`| 3-Run Repeatability (no retries) | ₹${report.budgetScenarios.threeRunRepeatabilityNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.threeRunRepeatabilityNoRetriesUsd.toFixed(4)} |`);
+  lines.push(`| 3-Run Repeatability (with ${report.budgetScenarios.maxRetriesPerCall} worst-case retry/call) | ₹${report.budgetScenarios.threeRunRepeatabilityWithRetriesInr.toFixed(2)} | $${report.budgetScenarios.threeRunRepeatabilityWithRetriesUsd.toFixed(4)} |`);
+  lines.push("");
+  lines.push("> **Reasoning & limit accounting:** OpenAI `output_tokens` already includes reasoning tokens within `enforcedMaxOutputTokens` (never double-counted). Google Gemini bills `thoughtTokens` separately, so an additional +50% thinking headroom (`reservedThoughtTokens`) is reserved on top of `enforcedMaxOutputTokens`. Input estimates include system prompt, synthetic source, and serialized provider-projected JSON schema.");
+  lines.push("");
+  lines.push("## Evaluation Summary by Clinical Section");
+  lines.push("");
+  lines.push("| Section | Fixtures | Tasks | Planned Calls | Baseline Max (INR) | Candidate Max (INR) | Total Max No Retries (INR) | Total Max w/ Retries (INR) | Total Max w/ Retries (USD) |");
+  lines.push("|---|---|---|---|---|---|---|---|---|");
+  for (const s of report.sectionSummary) {
     lines.push(
-      `| \`${row.taskId}\` | \`${row.modelGroup}\` | \`${row.modelId}\` | ${row.provider} | ${row.enforcedMaxOutputTokens} | ${row.estInputTokensPerCall} | ${row.plannedCalls} | ${row.keyAvailable ? "yes" : "no"} | ₹${row.estMaxTotalCostInr.toFixed(2)} | $${row.estMaxTotalCostUsd.toFixed(4)} | ${row.gateNote} |`
+      `| **${s.label}** | ${s.fixtureCount} | ${s.taskIds.map((t) => `\`${t}\``).join(", ")} | ${s.plannedCalls} | ₹${s.baselineMaxInr.toFixed(2)} | ₹${s.candidateMaxInr.toFixed(2)} | ₹${s.totalMaxNoRetriesInr.toFixed(2)} | ₹${s.totalMaxWithRetriesInr.toFixed(2)} | $${s.totalMaxWithRetriesUsd.toFixed(4)} |`
     );
   }
   lines.push("");
+  lines.push("## Planned Live Call Matrix — By Clinical Section");
+  lines.push("");
+  report.sectionSummary.forEach((s, idx) => {
+    const rows = report.plannedMatrix.filter((r) => r.section === s.section);
+    lines.push(`### ${idx + 1}. ${s.label}`);
+    lines.push("");
+    lines.push("| Task | Group | Model | Provider | Enforced Max Out | Thought Reserve | Est In Tokens (incl Schema) | Calls | Key | Max Est (INR) | Max Est (USD) | Gate / Status |");
+    lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (const row of rows) {
+      lines.push(
+        `| \`${row.taskId}\` | \`${row.modelGroup}\` | \`${row.modelId}\` | ${row.provider} | ${row.enforcedMaxOutputTokens} | ${row.reservedThoughtTokens} | ${row.estInputTokensPerCall} | ${row.plannedCalls} | ${row.keyAvailable ? "yes" : "no"} | ₹${row.estMaxTotalCostInr.toFixed(2)} | $${row.estMaxTotalCostUsd.toFixed(4)} | ${row.gateNote} |`
+      );
+    }
+    lines.push("");
+  });
   lines.push("## Model Availability & Gate Notes");
   lines.push("");
   lines.push("| Model | Provider | Key Configured | Catalog Status | Prod Gate Active | Note |");
@@ -649,6 +741,7 @@ export async function runIsolatedClinicalAiBenchmark(
   const policyMode: PolicyMode = options.policyMode || "candidate_modernized";
   const includeBaselineComparison = options.includeBaselineComparison !== false;
   const runsPerPair = Math.max(1, Math.min(10, Math.floor(options.runsPerPair ?? 1)));
+  const maxRetriesPerCall = Math.max(0, Math.min(5, Math.floor(options.maxRetriesPerCall ?? 1)));
   const keyCheck = options.providerKeyAvailable || defaultProviderKeyAvailable;
   const rate = usdToInrRate();
 
@@ -777,6 +870,7 @@ export async function runIsolatedClinicalAiBenchmark(
       } else {
         const totalForRow = round4(estMaxCostInrPerCall * runsPerPair);
         plannedMap.set(mapKey, {
+          section: taskIdToClinicalSection(fixture.taskId),
           taskId: fixture.taskId,
           modelGroup,
           modelId,
@@ -787,6 +881,7 @@ export async function runIsolatedClinicalAiBenchmark(
           keyAvailable,
           gateNote: gateNoteForModel(modelId),
           enforcedMaxOutputTokens,
+          reservedThoughtTokens,
           estInputTokensPerCall: estInTokens,
           estMaxCostInrPerCall,
           estMaxTotalCostInr: totalForRow,
@@ -811,6 +906,7 @@ export async function runIsolatedClinicalAiBenchmark(
 
         const baseRecord = {
           fixtureId: fixture.id,
+          section: taskIdToClinicalSection(fixture.taskId),
           taskId: fixture.taskId,
           modelGroup,
           modelId,
@@ -1121,6 +1217,61 @@ export async function runIsolatedClinicalAiBenchmark(
   );
   const maxEstimatedExpenditureUsd = round4(maxEstimatedExpenditureInr / rate);
 
+  const retryMultiplier = 1 + maxRetriesPerCall;
+  const singleRunNoRetriesInr = round4(maxEstimatedExpenditureInr / runsPerPair);
+  const singleRunWithRetriesInr = round4(singleRunNoRetriesInr * retryMultiplier);
+  const threeRunRepeatabilityNoRetriesInr = round4(singleRunNoRetriesInr * 3);
+  const threeRunRepeatabilityWithRetriesInr = round4(singleRunNoRetriesInr * 3 * retryMultiplier);
+
+  const budgetScenarios: BenchmarkBudgetScenarios = {
+    maxRetriesPerCall,
+    includesSchemaOverhead: true,
+    includesEnforcedOutputLimits: true,
+    includesReasoningTokenBudget: true,
+    singleRunNoRetriesInr,
+    singleRunNoRetriesUsd: round4(singleRunNoRetriesInr / rate),
+    singleRunWithRetriesInr,
+    singleRunWithRetriesUsd: round4(singleRunWithRetriesInr / rate),
+    threeRunRepeatabilityNoRetriesInr,
+    threeRunRepeatabilityNoRetriesUsd: round4(threeRunRepeatabilityNoRetriesInr / rate),
+    threeRunRepeatabilityWithRetriesInr,
+    threeRunRepeatabilityWithRetriesUsd: round4(threeRunRepeatabilityWithRetriesInr / rate),
+  };
+
+  const sectionSummary: BenchmarkSectionSummary[] = CLINICAL_SECTION_ORDER.map((section) => {
+    const sectionFixtures = fixtures.filter((f) => taskIdToClinicalSection(f.taskId) === section);
+    const sectionRows = plannedMatrix.filter((r) => r.section === section);
+    const sectionRecords = records.filter((r) => r.section === section);
+    const baselineMaxInr = round4(
+      sectionRows
+        .filter((r) => r.modelGroup === "production_baseline")
+        .reduce((sum, r) => sum + r.estMaxTotalCostInr, 0)
+    );
+    const candidateMaxInr = round4(
+      sectionRows
+        .filter((r) => r.modelGroup === "candidate_modernized")
+        .reduce((sum, r) => sum + r.estMaxTotalCostInr, 0)
+    );
+    const totalMaxNoRetriesInr = round4(sectionRows.reduce((sum, r) => sum + r.estMaxTotalCostInr, 0));
+    const totalMaxWithRetriesInr = round4(totalMaxNoRetriesInr * retryMultiplier);
+    return {
+      section,
+      label: CLINICAL_SECTION_LABELS[section],
+      taskIds: Array.from(new Set(sectionFixtures.map((f) => f.taskId))),
+      fixtureCount: sectionFixtures.length,
+      plannedCalls: sectionRows.reduce((sum, r) => sum + r.plannedCalls, 0),
+      executedCalls: sectionRecords.filter((r) => r.status !== "dry_run_planned" && r.status !== "blocked_key_unset" && r.status !== "blocked_policy" && r.status !== "budget_exceeded").length,
+      clinicallyScored: sectionRecords.filter((r) => r.clinicallyScored).length,
+      blockedOrUnavailable: sectionRecords.filter((r) => r.status === "blocked_key_unset" || r.status === "blocked_policy" || r.status === "quota_limited" || r.status === "model_unavailable").length,
+      baselineMaxInr,
+      candidateMaxInr,
+      totalMaxNoRetriesInr,
+      totalMaxWithRetriesInr,
+      totalMaxWithRetriesUsd: round4(totalMaxWithRetriesInr / rate),
+      actualInr: round4(sectionRecords.reduce((sum, r) => sum + r.actualCostInr, 0)),
+    };
+  });
+
   // Repeatability summary
   const repGroups = new Map<string, BenchmarkAttemptRecord[]>();
   for (const r of records) {
@@ -1187,6 +1338,7 @@ export async function runIsolatedClinicalAiBenchmark(
       policyMode,
       includeBaselineComparison,
       runsPerPair,
+      maxRetriesPerCall,
       maxBudgetInr,
       usdToInr: rate,
       liveAuthorizationStatus,
@@ -1205,6 +1357,8 @@ export async function runIsolatedClinicalAiBenchmark(
       actualExpenditureUsd: round4(actualSpendInr / rate),
       localTelemetryEventsCaptured: localTelemetryEvents.length,
     },
+    budgetScenarios,
+    sectionSummary,
     plannedMatrix,
     records,
     repeatabilitySummary,

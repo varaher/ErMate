@@ -59,6 +59,7 @@ import protocolFlagsRouter from "./server/routes/protocolFlags.routes.ts";
 import icuRouter from "./server/routes/icu.routes.ts";
 import opdRouter from "./server/routes/opd.routes.ts";
 import hpiRouter from "./server/routes/hpi.routes.ts";
+import phase3cDiagnosticRouter from "./server/routes/phase3cDiagnostic.routes.ts";
 
 import { generateMortalityAudit, generateMortalityAuditDocx } from "./server/mortalityAudit.ts";
 import { legacySqlGuard, buildSyncUserRecord, evaluateCreditGate, learningFeedbackRejectHandler, errorForLog } from "./server/legacyContainment.ts";
@@ -238,6 +239,7 @@ app.use("/api/admin", adminRouter);
 app.use("/api/mate", mateRouter);
 app.use("/api/protocol-flags", protocolFlagsRouter);
 app.use("/api/case-sheet", hpiRouter); // HPI written from the whole case (server/caseSummaryHpi.ts)
+app.use("/api/internal/phase3c", phase3cDiagnosticRouter); // Disabled by default & unavailable in prod
 app.use(icuRouter);
 app.use(opdRouter);
 const upload = multer({ storage: multer.memoryStorage() });
