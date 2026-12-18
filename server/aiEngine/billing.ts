@@ -35,7 +35,13 @@ export interface IdempotentChargeResult {
   duplicate: boolean;
   idempotencyKey: string;
   balanceAfter?: number;
-  skippedReason?: "not_chargeable" | "invalid_params" | "unknown_balance" | "scope_mismatch" | "payload_mismatch";
+  skippedReason?:
+    | "not_chargeable"
+    | "invalid_params"
+    | "unknown_balance"
+    | "insufficient_credits"
+    | "scope_mismatch"
+    | "payload_mismatch";
 }
 
 function canonicalizeValue(value: unknown): string {
@@ -327,7 +333,17 @@ export async function chargeCreditsIdempotently(
       };
     }
 
-    const charged = Math.min(cost, Math.max(0, before));
+    if (before < cost) {
+      return {
+        charged: 0,
+        duplicate: false,
+        idempotencyKey,
+        balanceAfter: before,
+        skippedReason: "insufficient_credits",
+      };
+    }
+
+    const charged = cost;
     const after = before - charged;
     const at = now.toISOString();
 

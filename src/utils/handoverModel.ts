@@ -915,7 +915,9 @@ export function classifyMedications(
         ? "contradictory: marked given/timed, but clinical note documents held/not given"
         : hasNegTime
           ? `contradictory: status ${st || "timed"} conflicts with timeGiven "${tg}"`
-          : `contradictory: ${st || "timed"} conflicts with instruction "${instr}"`;
+          : hasNegStatus && isClock && !instr
+            ? `contradictory: status ${st} conflicts with clock time "${tg}"`
+            : `contradictory: ${st || "timed"} conflicts with instruction "${instr}"`;
     } else if ((hasPosStatus || isClock) && noteGiven && !noteNegated && (doseMismatch || routeMismatch)) {
       status = "contradictory";
       evidence = doseMismatch && recDose && noteDose

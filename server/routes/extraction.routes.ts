@@ -605,8 +605,14 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
-        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        : aiRes.safeError?.code === 'INSUFFICIENT_CREDITS'
+        ? 402
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' ||
+          aiRes.safeError?.code === 'REQUEST_IN_PROGRESS' ||
+          aiRes.safeError?.code === 'ALREADY_COMPLETED'
         ? 409
+        : aiRes.safeError?.code === 'BILLING_TRANSACTION_FAILED'
+        ? 503
         : aiRes.clarificationRequired ||
           aiRes.verificationStatus === 'incomplete_clinician_review' ||
           aiRes.verificationStatus === 'policy_blocked'
@@ -757,8 +763,14 @@ export function createDischargeSummaryHandler(deps: ExtractionRouteDeps = {}) {
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
-        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        : aiRes.safeError?.code === 'INSUFFICIENT_CREDITS'
+        ? 402
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' ||
+          aiRes.safeError?.code === 'REQUEST_IN_PROGRESS' ||
+          aiRes.safeError?.code === 'ALREADY_COMPLETED'
         ? 409
+        : aiRes.safeError?.code === 'BILLING_TRANSACTION_FAILED'
+        ? 503
         : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
         ? 422
         : 503;
@@ -855,8 +867,14 @@ export function createDischargeSummaryGenerateHandler(deps: ExtractionRouteDeps 
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
-        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        : aiRes.safeError?.code === 'INSUFFICIENT_CREDITS'
+        ? 402
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' ||
+          aiRes.safeError?.code === 'REQUEST_IN_PROGRESS' ||
+          aiRes.safeError?.code === 'ALREADY_COMPLETED'
         ? 409
+        : aiRes.safeError?.code === 'BILLING_TRANSACTION_FAILED'
+        ? 503
         : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
         ? 422
         : 503;

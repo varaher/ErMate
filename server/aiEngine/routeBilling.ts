@@ -245,6 +245,22 @@ export async function executeMeteredClinicalTask<T = any>(
     taskId,
     requestId,
   });
+  const reqBody = req.body && typeof req.body === "object" ? req.body : {};
+  const caseIdForHash =
+    typeof reqBody.caseId === "string" && reqBody.caseId.trim()
+      ? reqBody.caseId.trim()
+      : typeof reqBody.inUseCaseId === "string" && reqBody.inUseCaseId.trim()
+      ? reqBody.inUseCaseId.trim()
+      : typeof reqBody.focusCaseId === "string" && reqBody.focusCaseId.trim()
+      ? reqBody.focusCaseId.trim()
+      : null;
+  const caseRevisionForHash =
+    reqBody.expectedCaseRevision !== undefined && reqBody.expectedCaseRevision !== null
+      ? String(reqBody.expectedCaseRevision).trim()
+      : reqBody.caseRevision !== undefined && reqBody.caseRevision !== null
+      ? String(reqBody.caseRevision).trim()
+      : null;
+
   const payloadHash = computeBillingPayloadHash({
     section,
     taskId,
@@ -252,6 +268,8 @@ export async function executeMeteredClinicalTask<T = any>(
     sourceText: params.sourceText,
     hasImageInput: Boolean(params.hasImageInput),
     caseWorkspaceId: caseWorkspaceId || null,
+    caseId: caseIdForHash,
+    caseRevision: caseRevisionForHash,
   });
 
   const { inFlight, completed } = getDbScopeMaps(db);
@@ -354,7 +372,8 @@ export async function executeMeteredClinicalTask<T = any>(
       }
 
       if (claim.status === "completed") {
-        // Completed in another worker or after replay cache eviction without storing PHI in Firestore
+        // Completed in another worker or prior to server restart (zero PHI stored in Firestore).
+        // Never re-run provider or re-charge; report explicit already-completed status.
         return {
           aiRes: buildBlockedResponse<T>({
             section,
@@ -363,8 +382,8 @@ export async function executeMeteredClinicalTask<T = any>(
             workspaceId,
             requestId,
             idempotencyKey,
-            code: "IDEMPOTENCY_CONFLICT",
-            message: "This request identifier has already completed; start a fresh request identifier to run again.",
+            code: "ALREADY_COMPLETED",
+            message: "This operation has already completed; no additional credits were charged.",
           }),
           billingResult: {
             charged: 0,
@@ -419,16 +438,47 @@ export async function executeMeteredClinicalTask<T = any>(
         aiRes.billing.chargeable &&
         aiRes.billing.reason === "verified_ai_success"
       ) {
-        billingResult = await chargeCreditsIdempotently(db, {
-          uid,
-          workspaceId,
-          taskId,
-          requestId,
-          action,
-          cost,
-          payloadHash,
-          receipt: aiRes.billing,
-        });
+        try {
+          billingResult = await chargeCreditsIdempotently(db, {
+            uid,
+            workspaceId,
+            taskId,
+            requestId,
+            action,
+            cost,
+            payloadHash,
+            receipt: aiRes.billing,
+          });
+        } catch {
+          await finalizeExecutionIdempotency(db, {
+            uid,
+            workspaceId,
+            taskId,
+            requestId,
+            action,
+            payloadHash,
+            status: "failed_released",
+            cost: 0,
+          }).catch(() => undefined);
+          return {
+            aiRes: buildBlockedResponse<T>({
+              section,
+              taskId,
+              uid,
+              workspaceId,
+              requestId,
+              idempotencyKey,
+              code: "BILLING_TRANSACTION_FAILED",
+              message: "Credit accounting could not be completed. Please retry this operation.",
+            }),
+            billingResult: null,
+            requestId,
+            workspaceId,
+            creditExempt,
+            workspaceConflict: false,
+          };
+        }
+
         if (billingResult.skippedReason === "payload_mismatch") {
           return {
             aiRes: buildBlockedResponse<T>({
@@ -442,6 +492,66 @@ export async function executeMeteredClinicalTask<T = any>(
               message: "This request identifier was already used with different clinical input.",
             }),
             billingResult: null,
+            requestId,
+            workspaceId,
+            creditExempt,
+            workspaceConflict: false,
+          };
+        }
+
+        if (billingResult.skippedReason === "insufficient_credits") {
+          await finalizeExecutionIdempotency(db, {
+            uid,
+            workspaceId,
+            taskId,
+            requestId,
+            action,
+            payloadHash,
+            status: "failed_released",
+            cost: 0,
+          }).catch(() => undefined);
+          return {
+            aiRes: buildBlockedResponse<T>({
+              section,
+              taskId,
+              uid,
+              workspaceId,
+              requestId,
+              idempotencyKey,
+              code: "INSUFFICIENT_CREDITS",
+              message: "Insufficient AI credits to complete this paid clinical request.",
+            }),
+            billingResult,
+            requestId,
+            workspaceId,
+            creditExempt,
+            workspaceConflict: false,
+          };
+        }
+
+        if (!billingResult.duplicate && (billingResult.charged <= 0 || Boolean(billingResult.skippedReason))) {
+          await finalizeExecutionIdempotency(db, {
+            uid,
+            workspaceId,
+            taskId,
+            requestId,
+            action,
+            payloadHash,
+            status: "failed_released",
+            cost: 0,
+          }).catch(() => undefined);
+          return {
+            aiRes: buildBlockedResponse<T>({
+              section,
+              taskId,
+              uid,
+              workspaceId,
+              requestId,
+              idempotencyKey,
+              code: "BILLING_TRANSACTION_FAILED",
+              message: "Credit accounting could not be verified. Please retry this operation.",
+            }),
+            billingResult,
             requestId,
             workspaceId,
             creditExempt,

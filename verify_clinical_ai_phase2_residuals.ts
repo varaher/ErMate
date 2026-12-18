@@ -863,6 +863,84 @@ async function run() {
       });
       assert.equal(recovered.status, 200);
       assert.equal(db.state.users["doc-1"].aiCredits, 100 - CREDIT_COSTS.scribe_extract * 2);
+
+      // 6. Server restart (new DB wrapper + fresh handler referencing same persisted state -> cold in-memory cache)
+      const callsBeforeRestart = calls.length;
+      const restartedDb = { ...db };
+      const restartedHandler = createScribeExtractHandler({ db: restartedDb, engineOptions });
+      const afterRestart = await invokeMeteredRoute({
+        action: "scribe_extract",
+        db: restartedDb,
+        handler: restartedHandler,
+        reqOpts: { headers: { "x-idempotency-key": "idem-key-1" }, body: { dictation: "40M headache BP 120/80" } },
+      });
+      assert.equal(afterRestart.status, 409);
+      assert.equal(afterRestart.json.code, "ALREADY_COMPLETED");
+      assert.equal(calls.length, callsBeforeRestart, "Restarted server must NOT re-run AI provider for completed key");
+      assert.equal(db.state.users["doc-1"].aiCredits, 100 - CREDIT_COSTS.scribe_extract * 2);
+
+      // 7. Exhausted balance -> 402 INSUFFICIENT_CREDITS (must NOT return verified paid success)
+      db.state.users["doc-1"].aiCredits = 0;
+      const exhausted = await invokeMeteredRoute({
+        action: "scribe_extract",
+        db,
+        handler,
+        reqOpts: { headers: { "x-idempotency-key": "idem-key-exhausted" }, body: { dictation: "40M headache BP 120/80" } },
+      });
+      assert.equal(exhausted.status, 402);
+      assert.equal(exhausted.json.code, "INSUFFICIENT_CREDITS");
+      assert.equal(db.state.users["doc-1"].aiCredits, 0);
+
+      // 7b. Bypass pre-flight check (simulate concurrent drain between meterCredits and atomic debit)
+      //     routeBilling must still fail closed with 402 INSUFFICIENT_CREDITS (never 200 verified paid success)
+      const raceRes = await invokeMeteredRoute({
+        action: null,
+        db,
+        handler,
+        reqOpts: { headers: { "x-idempotency-key": "idem-key-race-drain" }, body: { dictation: "40M headache BP 120/80" } },
+      });
+      assert.equal(raceRes.status, 402);
+      assert.equal(raceRes.json.code, "INSUFFICIENT_CREDITS");
+      assert.equal(db.state.users["doc-1"].aiCredits, 0);
+
+      // 7c. Billing transaction failure must fail closed with 503 BILLING_TRANSACTION_FAILED (never 200)
+      db.state.users["doc-1"].aiCredits = 50;
+      let txCallCount = 0;
+      const secondCallFailsDb = {
+        ...db,
+        async runTransaction<T>(fn: (tx: any) => Promise<T>): Promise<T> {
+          txCallCount += 1;
+          if (txCallCount === 2) throw new Error("simulated debit transaction outage");
+          return db.runTransaction(fn);
+        },
+      };
+      const debitFailHandler = createScribeExtractHandler({ db: secondCallFailsDb, engineOptions });
+      const txFailRes = await invokeMeteredRoute({
+        action: null,
+        db: secondCallFailsDb,
+        handler: debitFailHandler,
+        reqOpts: { headers: { "x-idempotency-key": "idem-key-tx-fail" }, body: { dictation: "40M headache BP 120/80" } },
+      });
+      assert.equal(txFailRes.status, 503);
+      assert.equal(txFailRes.json.code, "BILLING_TRANSACTION_FAILED");
+      assert.equal(db.state.users["doc-1"].aiCredits, 50);
+
+      // 8. Valid team/hospital subscription exemption succeeds even when personal balance is 0 (charges 0)
+      db.state.users["doc-1"].aiCredits = 0;
+      db.state.hospitalSubscriptions["hosp-a"] = {
+        active: true,
+        status: "active",
+        plan: "enterprise",
+        expiresAt: new Date(Date.now() + 86400_000).toISOString(),
+      };
+      const exemptRes = await invokeMeteredRoute({
+        action: "scribe_extract",
+        db,
+        handler,
+        reqOpts: { headers: { "x-idempotency-key": "idem-key-exempt" }, body: { dictation: "40M headache BP 120/80" } },
+      });
+      assert.equal(exemptRes.status, 200);
+      assert.equal(db.state.users["doc-1"].aiCredits, 0);
     });
 
     await test("P2-04b. Client operation ID helper & clinical frontend callers wire X-Idempotency-Key + requestId", async () => {

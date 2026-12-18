@@ -83,12 +83,15 @@ function billingSummary(res: ClinicalAiResponse<any>) {
 
 function failureHttpStatus(aiRes: ClinicalAiResponse<any>, workspaceConflict: boolean): number {
   if (workspaceConflict) return 403;
+  if (aiRes.safeError?.code === "INSUFFICIENT_CREDITS") return 402;
   if (
     aiRes.safeError?.code === "IDEMPOTENCY_CONFLICT" ||
-    aiRes.safeError?.code === "REQUEST_IN_PROGRESS"
+    aiRes.safeError?.code === "REQUEST_IN_PROGRESS" ||
+    aiRes.safeError?.code === "ALREADY_COMPLETED"
   ) {
     return 409;
   }
+  if (aiRes.safeError?.code === "BILLING_TRANSACTION_FAILED") return 503;
   if (aiRes.verificationStatus === "policy_blocked") {
     return aiRes.safeError?.code === "KEY_UNSET" ? 503 : 422;
   }
@@ -765,7 +768,31 @@ export function createScribeChatHandler(deps: Phase2HandlerDeps = {}) {
           taskId: primaryAiRes.taskId,
           requestId,
         });
-        await chargeCreditsIdempotently(db, singleTaskReq);
+        const chatCharge = await chargeCreditsIdempotently(db, singleTaskReq);
+        if (chatCharge.skippedReason === "insufficient_credits") {
+          return res.status(402).json({
+            success: false,
+            code: "INSUFFICIENT_CREDITS",
+            error: "Insufficient AI credits to complete this paid clinical request.",
+            billing: { chargeable: false, reason: "insufficient_credits", committed: false },
+          });
+        }
+        if (chatCharge.skippedReason === "payload_mismatch") {
+          return res.status(409).json({
+            success: false,
+            code: "IDEMPOTENCY_CONFLICT",
+            error: "This request identifier was already used with different clinical input.",
+            billing: { chargeable: false, reason: "payload_mismatch", committed: false },
+          });
+        }
+        if (!chatCharge.duplicate && (chatCharge.charged <= 0 || Boolean(chatCharge.skippedReason))) {
+          return res.status(503).json({
+            success: false,
+            code: "BILLING_TRANSACTION_FAILED",
+            error: "Credit accounting could not be verified. Please retry this operation.",
+            billing: { chargeable: false, reason: "billing_failed", committed: false },
+          });
+        }
       }
 
       return res.json({
