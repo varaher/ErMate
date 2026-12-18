@@ -88,7 +88,13 @@ function billingSummary(res: ClinicalAiResponse<any>) {
 
 function alreadyCompletedFields(aiRes: ClinicalAiResponse<any>) {
   return aiRes.safeError?.code === "ALREADY_COMPLETED"
-    ? { alreadyCompleted: true, duplicate: true }
+    ? {
+        alreadyCompleted: true,
+        duplicate: true,
+        resultRecovered: false,
+        recoveryMode: "reconcile_without_recharge",
+        chargeProtection: "no_additional_credit_charged",
+      }
     : {};
 }
 
@@ -582,17 +588,25 @@ export function createScribeChatHandler(deps: Phase2HandlerDeps = {}) {
     const qaCfg = resolveSectionExecutionConfig("case_sheet", "clinical_qa");
     const turnTaskId = safeBody.fromMate === true ? "mate_clinical_extract" : "case_sheet_extract";
     const msgs = Array.isArray(safeBody.messages) ? safeBody.messages : [];
-    const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+    // Store ONLY the SHA-256 digest of the complete relevant clinical payload (zero raw PHI persisted).
     const payloadHash = computeBillingPayloadHash({
       route: "scribe_chat",
       userInput,
       caseId: String(safeBody.caseId || "C-default"),
       caseWorkspaceId,
+      expectedCaseRevision: safeBody.expectedCaseRevision ?? safeBody.caseRevision ?? null,
+      expectedUpdatedAt: safeBody.expectedUpdatedAt ?? null,
       patientAgeYears: safeBody.patientAgeYears ?? null,
+      establishedDemographics: safeBody.establishedDemographics ?? null,
+      isPediatric: typeof safeBody.isPediatric === "boolean" ? safeBody.isPediatric : null,
+      caseContext: safeBody.caseContext ?? null,
+      caseData: safeBody.caseData ?? null,
       includeReasoning: safeBody.includeReasoning === true,
       fromMate: safeBody.fromMate === true,
-      messageCount: msgs.length,
-      lastMessagePreview: lastMsg ? String(lastMsg.content || lastMsg.text || "").slice(0, 200) : "",
+      messages: msgs.map((m: any) => ({
+        role: m?.role || m?.sender || "user",
+        content: String(m?.content ?? m?.text ?? ""),
+      })),
     });
 
     try {
@@ -895,8 +909,13 @@ export function createScribeChatHandler(deps: Phase2HandlerDeps = {}) {
           code: "ALREADY_COMPLETED",
           alreadyCompleted: true,
           duplicate: true,
+          resultRecovered: false,
+          recoveryMode: "reconcile_without_recharge",
+          chargeProtection: "no_additional_credit_charged",
+          resultDigest: idempOutcome.resultDigest,
+          completedAt: idempOutcome.completedAt,
           error: idempOutcome.message || "This operation has already completed; no additional credits were charged.",
-          billing: { chargeable: false, reason: "already_completed", committed: true, duplicate: true },
+          billing: { chargeable: false, reason: "already_completed", committed: true, duplicate: true, charged: 0 },
         });
       }
 

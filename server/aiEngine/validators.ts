@@ -1138,8 +1138,8 @@ export function extractSourceAge(sourceText: string): ParsedSourceAge | null {
 
   // Years (e.g., "6yo", "6 y/o", "6-year-old", "54M", "54/F", "Age: 54", "Age: 54 years")
   m =
-    s.match(/\b(\d{1,3})\s*(?:-?\s*(?:years?\s*old|y\/o|yo|yrs?\s*old))\b/i) ||
-    s.match(/\b(\d{1,3})\s*\/?\s*([MF])\b/) ||
+    s.match(/\b(\d{1,3})\s*(?:-?\s*(?:years?[-\s]*old|y\/o|yo|yrs?[-\s]*old))\b/i) ||
+    s.match(/(?<![.\d])\b(\d{1,3})\s*\/?\s*([MF])\b/) ||
     s.match(/\bage\s*[:=]?\s*(\d{1,3})\s*(?:y|yr|yrs|years?)?\b/i);
   if (m) {
     const v = parseInt(m[1], 10);
@@ -1573,12 +1573,12 @@ export function checkClinicalExtractionCompleteness(
   // 4. Explicit positive clinical exam findings
   const positiveFindings: Array<{ label: string; re: RegExp; negRe: RegExp; outRe: RegExp }> = [
     { label: "wheeze", re: /\bwheez(?:e|ing)\b/i, negRe: /\b(?:no|without|absent|denies)\s+(?:bilateral\s+)?wheez/i, outRe: /\bwheez/i },
-    { label: "crepitations/crackles", re: /\b(?:crepitations?|crepts|crackles)\b/i, negRe: /\b(?:no|without|absent)\s+(?:basal\s+)?(?:crepitations?|crepts|crackles)/i, outRe: /\b(?:crepitations?|crepts|crackles)/i },
-    { label: "guarding/rigidity", re: /\b(?:guarding|rigidity)\b/i, negRe: /\b(?:no|without|absent)\s+(?:guarding|rigidity)/i, outRe: /\b(?:guarding|rigidity)/i },
-    { label: "murmur", re: /\bmurmur\b/i, negRe: /\b(?:no|without|absent)\s+(?:audible\s+)?murmur/i, outRe: /\bmurmur\b/i },
-    { label: "neck stiffness", re: /\bneck\s+stiffness\b/i, negRe: /\b(?:no|without|absent)\s+neck\s+stiffness/i, outRe: /\bneck\s+stiffness\b/i },
-    { label: "hemiparesis", re: /\bhemiparesis\b/i, negRe: /\b(?:no|without|absent)\s+hemiparesis/i, outRe: /\bhemiparesis\b/i },
-    { label: "cyanosis", re: /\bcyanosis\b/i, negRe: /\b(?:no|without|absent)\s+cyanosis/i, outRe: /\bcyanosis\b/i },
+    { label: "crepitations/crackles", re: /\b(?:crepitations?|crepts|crackles)\b/i, negRe: /\b(?:no|without|absent|denies)\s+(?:basal\s+)?(?:crepitations?|crepts|crackles)/i, outRe: /\b(?:crepitations?|crepts|crackles)/i },
+    { label: "guarding/rigidity", re: /\b(?:guarding|rigidity)\b/i, negRe: /\b(?:no|without|absent|denies)\s+(?:guarding|rigidity)/i, outRe: /\b(?:guarding|rigidity)/i },
+    { label: "murmur", re: /\bmurmur\b/i, negRe: /\b(?:no|without|absent|denies)\s+(?:audible\s+)?murmur/i, outRe: /\bmurmur\b/i },
+    { label: "neck stiffness", re: /\bneck\s+stiffness\b/i, negRe: /\b(?:no|without|absent|denies)\s+neck\s+stiffness/i, outRe: /\bneck\s+stiffness\b/i },
+    { label: "hemiparesis", re: /\bhemiparesis\b/i, negRe: /\b(?:no|without|absent|denies)\s+hemiparesis/i, outRe: /\bhemiparesis\b/i },
+    { label: "cyanosis", re: /\bcyanosis\b/i, negRe: /\b(?:no|without|absent|denies)\s+cyanosis/i, outRe: /\bcyanosis\b/i },
   ];
   for (const pf of positiveFindings) {
     if (pf.re.test(s) && !pf.negRe.test(s) && !pf.outRe.test(outTextLower)) {

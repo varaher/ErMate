@@ -20,7 +20,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { FieldValue } from "firebase-admin/firestore";
 import { db } from "../../src/lib/firebase-admin.ts";
 import {
-  audioCostInr, tokenCostInr, round4, type CostBasis,
+  audioCostInr, calculateProviderTokenCostInr, round4, type CostBasis,
   PER_CALL_FALLBACK_INR, SARVAM_TRANSLATE_INR_PER_10K_CHARS, SARVAM_OCR_INR_PER_PAGE,
 } from "./aiPrices.ts";
 
@@ -33,6 +33,10 @@ export interface AiUsageEvent {
   uid?: string | null;       // defaults to the current request's signed-in doctor
   inputTokens?: number;
   outputTokens?: number;
+  thoughtTokens?: number;
+  cachedInputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
   audioSeconds?: number;
   characters?: number;
   pages?: number;            // OCR pages (Sarvam Vision)
@@ -117,8 +121,17 @@ function costFor(e: AiUsageEvent): { costInr: number; basis: CostBasis; priceKno
     return { costInr: PER_CALL_FALLBACK_INR.sarvam, basis: "per_call_estimate", priceKnown: false };
   }
   if (num(e.inputTokens) || num(e.outputTokens)) {
-    const { costInr, known } = tokenCostInr(e.provider, e.model, num(e.inputTokens), num(e.outputTokens));
-    return { costInr, basis: "tokens", priceKnown: known };
+    const priced = calculateProviderTokenCostInr({
+      provider: e.provider,
+      model: e.model,
+      inputTokens: num(e.inputTokens),
+      outputTokens: num(e.outputTokens),
+      thoughtTokens: num(e.thoughtTokens),
+      cachedInputTokens: num(e.cachedInputTokens),
+      cacheReadInputTokens: num(e.cacheReadInputTokens),
+      cacheCreationInputTokens: num(e.cacheCreationInputTokens),
+    });
+    return { costInr: priced.costInr, basis: "tokens", priceKnown: priced.known };
   }
   return { costInr: 0, basis: "none", priceKnown: false };
 }

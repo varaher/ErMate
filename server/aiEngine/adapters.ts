@@ -31,6 +31,14 @@ export class ProviderAdapterError extends Error {
   readonly model: string;
   readonly httpStatus?: number;
   readonly retryable: boolean;
+  readonly usage?: {
+    inputTokens: number;
+    outputTokens: number;
+    thoughtTokens?: number;
+    cachedInputTokens?: number;
+    cacheCreationInputTokens?: number;
+    cacheReadInputTokens?: number;
+  };
 
   constructor(opts: {
     code: AdapterErrorCode;
@@ -39,6 +47,14 @@ export class ProviderAdapterError extends Error {
     message: string;
     httpStatus?: number;
     retryable?: boolean;
+    usage?: {
+      inputTokens: number;
+      outputTokens: number;
+      thoughtTokens?: number;
+      cachedInputTokens?: number;
+      cacheCreationInputTokens?: number;
+      cacheReadInputTokens?: number;
+    };
   }) {
     super(opts.message);
     this.name = "ProviderAdapterError";
@@ -47,6 +63,7 @@ export class ProviderAdapterError extends Error {
     this.model = opts.model;
     this.httpStatus = opts.httpStatus;
     this.retryable = opts.retryable ?? true;
+    this.usage = opts.usage;
   }
 }
 
@@ -296,6 +313,12 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
           message: `OpenAI response truncated (${res?.incomplete_details?.reason || "max_output_tokens"}).`,
           httpStatus: 200,
           retryable: true,
+          usage: {
+            inputTokens: Number(res?.usage?.input_tokens || 0),
+            outputTokens: Number(res?.usage?.output_tokens || 0),
+            thoughtTokens: Number(res?.usage?.output_tokens_details?.reasoning_tokens || 0),
+            cachedInputTokens: Number(res?.usage?.input_tokens_details?.cached_tokens || 0),
+          },
         });
       }
       if (res?.status === "cancelled") {
@@ -478,6 +501,9 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
       });
     }
     if (msg?.stop_reason === "max_tokens") {
+      const cu = msg?.usage || {};
+      const cWrite = Number(cu.cache_creation_input_tokens || 0);
+      const cRead = Number(cu.cache_read_input_tokens || 0);
       throw new ProviderAdapterError({
         code: "TRUNCATED_OUTPUT",
         provider: "anthropic",
@@ -485,6 +511,13 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
         message: "Anthropic output truncated at max_tokens.",
         httpStatus: 200,
         retryable: true,
+        usage: {
+          inputTokens: Number(cu.input_tokens || 0) + cWrite + cRead,
+          outputTokens: Number(cu.output_tokens || 0),
+          cachedInputTokens: cRead,
+          cacheCreationInputTokens: cWrite,
+          cacheReadInputTokens: cRead,
+        },
       });
     }
     if (msg?.stop_reason && !["end_turn", "stop_sequence"].includes(msg.stop_reason)) {
@@ -597,6 +630,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       const latencyMs = Date.now() - started;
 
       if (res?.status === "incomplete") {
+        const gu = res?.usage || {};
         throw new ProviderAdapterError({
           code: "TRUNCATED_OUTPUT",
           provider: "google",
@@ -604,6 +638,12 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
           message: "Gemini interaction returned incomplete (truncated) status.",
           httpStatus: 200,
           retryable: true,
+          usage: {
+            inputTokens: Number(gu.total_input_tokens || 0),
+            outputTokens: Number(gu.total_output_tokens || 0),
+            thoughtTokens: Number(gu.total_thought_tokens || 0),
+            cachedInputTokens: Number(gu.total_cached_tokens || 0),
+          },
         });
       }
       if (res?.status === "cancelled") {

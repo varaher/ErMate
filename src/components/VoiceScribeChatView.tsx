@@ -138,7 +138,7 @@ interface VoiceScribeChatViewProps {
   onNavigateToTab?: (tabId: string) => void;
   onCaseSheetUpdated?: (fields: any) => void;
   onSaveExtractedCase?: (extracted: any, options?: { autoNavigate?: boolean; existingCaseId?: string; expectedCaseRevision?: number | null; expectedUpdatedAt?: string | null }) => Promise<string>;
-  onPrepareDischarge?: (extractedData: any, messageId: string, caseId: string) => Promise<void>;
+  onPrepareDischarge?: (extractedData: any, messageId: string, caseId: string, options?: { expectedCaseRevision?: number | null; expectedUpdatedAt?: string | null }) => Promise<void>;
   onPreviewCaseSheet?: (extracted: any, options?: { existingCaseId?: string | null; msgId?: string; contributingMsgIds?: string[]; scribeSessionId?: string | null }) => void | Promise<void>;
   onPreviewDischargeSummary?: (extracted: any, options?: { existingCaseId?: string | null; msgId?: string; contributingMsgIds?: string[]; scribeSessionId?: string | null; standalone?: boolean }) => void | Promise<void>;
   profile?: any;
@@ -1500,7 +1500,15 @@ export default function VoiceScribeChatView({
     setSaveError(null);
     try {
       if (onPrepareDischarge && activeCaseId) {
-        await onPrepareDischarge(extractionData, msgId, activeCaseId);
+        const caseBeforeDischarge =
+          allCases?.find((c: any) => c?.id === activeCaseId) ||
+          (caseData?.id === activeCaseId ? caseData : null);
+        await onPrepareDischarge(extractionData, msgId, activeCaseId, {
+          expectedCaseRevision:
+            typeof caseBeforeDischarge?.revision === "number" ? caseBeforeDischarge.revision : null,
+          expectedUpdatedAt:
+            typeof caseBeforeDischarge?.updatedAt === "string" ? caseBeforeDischarge.updatedAt : null,
+        });
       }
       
       if (activeSessionId && msgId) {

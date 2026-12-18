@@ -46,13 +46,14 @@ import {
   type IsolatedBenchmarkEvaluationOption,
 } from "./server/aiEngine/policies.ts";
 import { validateOutboundPayloadNoPhi } from "./server/aiEngine/privacy.ts";
+import { getTaskSchema, toProviderJsonSchema } from "./server/aiEngine/schemas.ts";
 import type {
   ClinicalAiContext,
   ClinicalAiProvider,
   ClinicalAiTaskId,
   PolicyMode,
 } from "./server/aiEngine/types.ts";
-import { round4, tokenCostInr, usdToInrRate } from "./server/services/aiPrices.ts";
+import { calculateProviderTokenCostInr, round4, usdToInrRate } from "./server/services/aiPrices.ts";
 import { setAiUsageSinkForTests } from "./server/services/aiUsage.ts";
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -86,9 +87,11 @@ export interface SyntheticBenchmarkFixture {
   /** Clinician-reviewed expected traits verified against validated output. */
   referenceSummary: string;
   referenceChecks: ClinicianReferenceCheck[];
+  /** Existing production_baseline models evaluated for side-by-side comparison. */
+  baselineModels: string[];
   /** Candidate models planned for isolated single-model comparison on this task. */
   candidateModels: string[];
-  /** Conservative output-token upper bound for pre-request spending cap calculation. */
+  /** Legacy reference note only; budget reservation always uses actual enforced policy/provider limits. */
   estimatedMaxOutputTokens: number;
 }
 
@@ -99,6 +102,8 @@ export interface BenchmarkRunnerOptions {
   maxBudgetInr?: number;
   mode?: BenchmarkMode;
   policyMode?: PolicyMode;
+  /** When true (default), evaluates production_baseline models alongside candidate_modernized models. */
+  includeBaselineComparison?: boolean;
   runsPerPair?: number;
   outputDir?: string;
   taskFilter?: ClinicalAiTaskId[];
@@ -113,6 +118,7 @@ export interface BenchmarkRunnerOptions {
 export interface BenchmarkAttemptRecord {
   fixtureId: string;
   taskId: ClinicalAiTaskId;
+  modelGroup: PolicyMode;
   modelId: string;
   provider: ClinicalAiProvider | "unknown";
   runIndex: number;
@@ -122,6 +128,8 @@ export interface BenchmarkAttemptRecord {
   clinicallyScored: boolean;
   apiStatusLabel: string;
   latencyMs: number;
+  enforcedMaxOutputTokens: number;
+  reservedThoughtTokens: number;
   estimatedPreCallMaxCostInr: number;
   actualCostInr: number;
   inputTokens: number;
@@ -131,7 +139,15 @@ export interface BenchmarkAttemptRecord {
   cacheCreationInputTokens: number;
   cacheReadInputTokens: number;
   rawOutputPresent: boolean;
+  /** Exact raw provider response text (synthetic fixtures only). */
+  rawOutputText: string | null;
+  /** Post-validation sanitized clinical output object (null if validation failed or not run). */
+  validatedOutput: any | null;
   validationOk: boolean;
+  validationErrors: string[];
+  validationWarnings: string[];
+  missingDocumentedFacts: string[];
+  sourceCorrections: string[];
   verificationStatus: string;
   requiresClinicianReview: boolean;
   referenceChecksPassed: number;
@@ -146,6 +162,7 @@ export interface BenchmarkAttemptRecord {
 
 export interface PlannedCallSummaryRow {
   taskId: ClinicalAiTaskId;
+  modelGroup: PolicyMode;
   modelId: string;
   provider: ClinicalAiProvider;
   fixtureCount: number;
@@ -153,6 +170,8 @@ export interface PlannedCallSummaryRow {
   plannedCalls: number;
   keyAvailable: boolean;
   gateNote: string;
+  enforcedMaxOutputTokens: number;
+  estInputTokensPerCall: number;
   estMaxCostInrPerCall: number;
   estMaxTotalCostInr: number;
   estMaxTotalCostUsd: number;
@@ -173,6 +192,7 @@ export interface BenchmarkReport {
     dryRun: boolean;
     mode: BenchmarkMode;
     policyMode: PolicyMode;
+    includeBaselineComparison: boolean;
     runsPerPair: number;
     maxBudgetInr: number;
     usdToInr: number;
@@ -186,6 +206,8 @@ export interface BenchmarkReport {
     totalBudgetExceeded: number;
     maxEstimatedExpenditureInr: number;
     maxEstimatedExpenditureUsd: number;
+    baselineMaxEstimatedExpenditureInr: number;
+    candidateMaxEstimatedExpenditureInr: number;
     actualExpenditureInr: number;
     actualExpenditureUsd: number;
     localTelemetryEventsCaptured: number;
@@ -194,6 +216,7 @@ export interface BenchmarkReport {
   records: BenchmarkAttemptRecord[];
   repeatabilitySummary: Array<{
     fixtureId: string;
+    modelGroup: PolicyMode;
     modelId: string;
     runs: number;
     passCount: number;
@@ -219,9 +242,43 @@ function defaultProviderKeyAvailable(provider: ClinicalAiProvider): boolean {
   return false;
 }
 
-function estimateInputTokens(systemPrompt: string, sourceText: string): number {
-  const chars = (systemPrompt || "").length + (sourceText || "").length + 256;
-  return Math.max(128, Math.ceil(chars / 3.5));
+/**
+ * Conservative input token estimate including system prompt, synthetic clinical source,
+ * and serialized provider-projected JSON schema overhead.
+ */
+function estimateInputTokensWithSchema(
+  taskId: ClinicalAiTaskId,
+  provider: ClinicalAiProvider,
+  systemPrompt: string,
+  sourceText: string
+): number {
+  const schemaSpec = getTaskSchema(taskId);
+  const schemaText = schemaSpec?.jsonSchema
+    ? JSON.stringify(toProviderJsonSchema(schemaSpec.jsonSchema, provider))
+    : "";
+  const totalChars = (systemPrompt || "").length + (sourceText || "").length + schemaText.length;
+  // Conservative ~3 chars/token + fixed instruction/framing buffer
+  return Math.max(256, Math.ceil(totalChars / 3) + 256);
+}
+
+/**
+ * Actual enforced provider output token limit matching adapters.ts/engine.ts.
+ * For Google Gemini (which bills thoughtTokens separately on top of outputTokens),
+ * reserves additional conservative thinking headroom.
+ */
+function computeEnforcedReservationLimits(
+  provider: ClinicalAiProvider,
+  policyMaxOutputTokens: number,
+  modelMaxOutputTokensCap?: number
+): { enforcedMaxOutputTokens: number; reservedThoughtTokens: number } {
+  const cap =
+    typeof modelMaxOutputTokensCap === "number" && modelMaxOutputTokensCap > 0
+      ? modelMaxOutputTokensCap
+      : policyMaxOutputTokens;
+  const enforcedMaxOutputTokens = Math.max(1, Math.min(policyMaxOutputTokens, cap));
+  const reservedThoughtTokens =
+    provider === "google" ? Math.ceil(enforcedMaxOutputTokens * 0.5) : 0;
+  return { enforcedMaxOutputTokens, reservedThoughtTokens };
 }
 
 function includesAll(haystack: string, needles: string[]): boolean {
@@ -254,6 +311,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "preserves_ceftriaxone_2g", check: (d) => includesAll(JSON.stringify(d), ["ceftriaxone", "2"]) },
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
     candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
     estimatedMaxOutputTokens: 1600,
   },
@@ -280,6 +338,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "preserves_subcostal_retractions", check: (d) => JSON.stringify(d).toLowerCase().includes("subcostal") },
       { label: "no_placeholder_text", check: (d) => !/\[insert|n\/a/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["gpt-4o", "claude-sonnet-4-6"],
     candidateModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
     estimatedMaxOutputTokens: 2400,
   },
@@ -301,6 +360,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "mentions_epigastric", check: (d) => JSON.stringify(d).toLowerCase().includes("epigastric") },
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
     candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
     estimatedMaxOutputTokens: 600,
   },
@@ -324,6 +384,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "does_not_mark_blood_culture_done", check: (d) => !/blood culture\s*:\s*done/i.test(JSON.stringify(d)) },
       { label: "no_placeholder_text", check: (d) => !/\[insert/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["claude-sonnet-4-6", "gpt-4o"],
     candidateModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
     estimatedMaxOutputTokens: 2400,
   },
@@ -368,6 +429,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       },
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["claude-haiku-4-5-20251001", "claude-sonnet-4-6", "gemini-3.1-pro-preview"],
     candidateModels: ["gpt-6.2-sol", "claude-sonnet-5-5", "gemini-4-neon"],
     estimatedMaxOutputTokens: 2000,
   },
@@ -389,6 +451,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
     referenceChecks: [
       { label: "requests_clarification", check: (d) => d?.needsClarification === true },
     ],
+    baselineModels: ["gpt-4o-mini", "claude-sonnet-4-6"],
     candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
     estimatedMaxOutputTokens: 600,
   },
@@ -409,6 +472,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "preserves_spo2_95", check: (d) => JSON.stringify(d).includes("95") },
       { label: "preserves_ondansetron", check: (d) => JSON.stringify(d).toLowerCase().includes("ondansetron") },
     ],
+    baselineModels: ["gpt-4o-mini", "claude-haiku-4-5-20251001"],
     candidateModels: ["gpt-6-luna", "claude-haiku-5-5", "gemini-4-hydrogen"],
     estimatedMaxOutputTokens: 1200,
   },
@@ -425,6 +489,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "addresses_potassium_first", check: (d) => /potassium|k\+|3\.3/i.test(JSON.stringify(d)) },
     ],
     // Intentionally Sonnet-only; OpenAI/Google are strictly forbidden by policy
+    baselineModels: ["claude-sonnet-4-6"],
     candidateModels: ["claude-sonnet-5-5", "claude-sonnet-4-6"],
     estimatedMaxOutputTokens: 1200,
   },
@@ -449,6 +514,7 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
       { label: "preserves_furosemide_40", check: (d) => includesAll(JSON.stringify(d), ["furosemide", "40"]) },
       { label: "no_sbar_label", check: (d) => !/\bsbar\b/i.test(JSON.stringify(d)) },
     ],
+    baselineModels: ["claude-sonnet-4-6", "gpt-4o"],
     candidateModels: ["gpt-6.3-astra", "claude-sonnet-5-5", "gemini-4-neon"],
     estimatedMaxOutputTokens: 2400,
   },
@@ -506,6 +572,7 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push(`- **Evaluation Mode:** \`${report.config.mode}\``);
   lines.push(`- **Policy Mode:** \`${report.config.policyMode}\``);
   lines.push(`- **Live Authorization:** \`${report.config.liveAuthorizationStatus}\``);
+  lines.push(`- **Include Baseline Comparison:** ${report.config.includeBaselineComparison ? "YES" : "NO"}`);
   lines.push(`- **Max Budget Cap:** ₹${report.config.maxBudgetInr.toFixed(2)} (USD/INR: ${report.config.usdToInr})`);
   lines.push(`- **Isolation:** \`AI_BENCHMARK_ISOLATED=true\`, Firestore writes=0, credits charged=0, prod aiUsage rows=0, real patient data=false`);
   lines.push("");
@@ -518,17 +585,19 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push(`| Clinically Scored | ${report.totals.totalClinicallyScored} |`);
   lines.push(`| Blocked / Unavailable / Quota-Limited | ${report.totals.totalBlockedOrUnavailable} |`);
   lines.push(`| Aborted (Budget Exceeded) | ${report.totals.totalBudgetExceeded} |`);
-  lines.push(`| Max Estimated Expenditure | ₹${report.totals.maxEstimatedExpenditureInr.toFixed(2)} ($${report.totals.maxEstimatedExpenditureUsd.toFixed(4)}) |`);
+  lines.push(`| Max Estimated Expenditure (Total) | ₹${report.totals.maxEstimatedExpenditureInr.toFixed(2)} ($${report.totals.maxEstimatedExpenditureUsd.toFixed(4)}) |`);
+  lines.push(`| Max Est. (Production Baseline) | ₹${report.totals.baselineMaxEstimatedExpenditureInr.toFixed(2)} |`);
+  lines.push(`| Max Est. (Candidate Modernized) | ₹${report.totals.candidateMaxEstimatedExpenditureInr.toFixed(2)} |`);
   lines.push(`| Actual Expenditure | ₹${report.totals.actualExpenditureInr.toFixed(4)} ($${report.totals.actualExpenditureUsd.toFixed(4)}) |`);
   lines.push(`| Local Telemetry Events Captured | ${report.totals.localTelemetryEventsCaptured} |`);
   lines.push("");
-  lines.push("## Planned Live Call Matrix (By Task & Model)");
+  lines.push("## Planned Live Call Matrix (By Task, Policy Group & Model)");
   lines.push("");
-  lines.push("| Task | Model | Provider | Fixtures | Runs | Calls | Key Present | Max Est Cost (INR) | Max Est Cost (USD) | Gate / Status |");
-  lines.push("|---|---|---|---|---|---|---|---|---|---|");
+  lines.push("| Task | Group | Model | Provider | Enforced Max Out | Est In Tokens (incl Schema) | Calls | Key | Max Est (INR) | Max Est (USD) | Gate / Status |");
+  lines.push("|---|---|---|---|---|---|---|---|---|---|---|");
   for (const row of report.plannedMatrix) {
     lines.push(
-      `| \`${row.taskId}\` | \`${row.modelId}\` | ${row.provider} | ${row.fixtureCount} | ${row.runsPerPair} | ${row.plannedCalls} | ${row.keyAvailable ? "yes" : "no"} | ₹${row.estMaxTotalCostInr.toFixed(2)} | $${row.estMaxTotalCostUsd.toFixed(4)} | ${row.gateNote} |`
+      `| \`${row.taskId}\` | \`${row.modelGroup}\` | \`${row.modelId}\` | ${row.provider} | ${row.enforcedMaxOutputTokens} | ${row.estInputTokensPerCall} | ${row.plannedCalls} | ${row.keyAvailable ? "yes" : "no"} | ₹${row.estMaxTotalCostInr.toFixed(2)} | $${row.estMaxTotalCostUsd.toFixed(4)} | ${row.gateNote} |`
     );
   }
   lines.push("");
@@ -542,7 +611,7 @@ function buildMarkdownReport(report: BenchmarkReport): string {
     );
   }
   lines.push("");
-  lines.push("> **Scoring rule:** Blocked, key-unset, quota-limited, and unavailable models are classified separately and are **never** recorded as clinically inferior.");
+  lines.push("> **Scoring rule:** Blocked, key-unset, quota-limited, and unavailable models are classified separately and are **never** recorded as clinically inferior. Raw provider output (`rawOutputText`) is stored separately from validated clinical output (`validatedOutput`).");
   return lines.join("\n") + "\n";
 }
 
@@ -578,6 +647,7 @@ export async function runIsolatedClinicalAiBenchmark(
 
   const mode: BenchmarkMode = options.mode || "single_model";
   const policyMode: PolicyMode = options.policyMode || "candidate_modernized";
+  const includeBaselineComparison = options.includeBaselineComparison !== false;
   const runsPerPair = Math.max(1, Math.min(10, Math.floor(options.runsPerPair ?? 1)));
   const keyCheck = options.providerKeyAvailable || defaultProviderKeyAvailable;
   const rate = usdToInrRate();
@@ -615,27 +685,89 @@ export async function runIsolatedClinicalAiBenchmark(
       throw new Error(`Synthetic fixture "${fixture.id}" unexpectedly triggered PHI guard: ${phiCheck.findings.join(", ")}`);
     }
 
-    const policy = getTaskPolicy(fixture.taskId, policyMode);
-    const estInTokens = estimateInputTokens(fixture.systemPrompt, fixture.syntheticSource);
-    const targetModels =
-      mode === "fallback_reliability"
-        ? [policy.modelLadder[0]]
-        : fixture.candidateModels.filter((m) =>
-            options.modelFilter && options.modelFilter.length > 0 ? options.modelFilter.includes(m) : true
-          );
+    type TargetSpec = { modelId: string; modelGroup: PolicyMode; policy: ReturnType<typeof getTaskPolicy>; isLadderEntry?: boolean; ladderReservationInr?: number; fullLadder?: string[] };
+    const targets: TargetSpec[] = [];
 
-    for (const modelId of targetModels) {
+    if (mode === "fallback_reliability") {
+      const groupPolicy = getTaskPolicy(fixture.taskId, policyMode);
+      const ladder = groupPolicy.modelLadder;
+      let totalLadderReserveInr = 0;
+      for (const lm of ladder) {
+        const lSpec = MODEL_CATALOG[lm];
+        const lProv: ClinicalAiProvider = lSpec?.provider || "openai";
+        const lInTokens = estimateInputTokensWithSchema(fixture.taskId, lProv, fixture.systemPrompt, fixture.syntheticSource);
+        const { enforcedMaxOutputTokens: lMaxOut, reservedThoughtTokens: lThought } =
+          computeEnforcedReservationLimits(lProv, groupPolicy.maxOutputTokens, lSpec?.maxOutputTokensCap);
+        const lPriced = calculateProviderTokenCostInr({
+          provider: lProv,
+          model: lm,
+          inputTokens: lInTokens,
+          outputTokens: lMaxOut,
+          thoughtTokens: lThought,
+        });
+        totalLadderReserveInr = round4(totalLadderReserveInr + lPriced.costInr);
+        targets.push({
+          modelId: lm,
+          modelGroup: policyMode,
+          policy: groupPolicy,
+          isLadderEntry: lm === ladder[0],
+          ladderReservationInr: totalLadderReserveInr,
+          fullLadder: ladder,
+        });
+      }
+      // Attach final total sum to primary ladder entry
+      if (targets.length > 0) {
+        targets[0].ladderReservationInr = totalLadderReserveInr;
+      }
+    } else {
+      const candidatePolicy = getTaskPolicy(fixture.taskId, policyMode);
+      const candidateModels = fixture.candidateModels.filter((m) =>
+        options.modelFilter && options.modelFilter.length > 0 ? options.modelFilter.includes(m) : true
+      );
+      for (const m of candidateModels) {
+        targets.push({ modelId: m, modelGroup: policyMode, policy: candidatePolicy });
+      }
+      if (includeBaselineComparison && policyMode !== "production_baseline") {
+        const baselinePolicy = getTaskPolicy(fixture.taskId, "production_baseline");
+        const candidateSet = new Set(candidateModels);
+        const baselineModels = fixture.baselineModels.filter((m) => {
+          if (options.modelFilter && options.modelFilter.length > 0 && !options.modelFilter.includes(m)) {
+            return false;
+          }
+          // Avoid duplicate execution when same model id is listed in both groups
+          return !candidateSet.has(m);
+        });
+        for (const m of baselineModels) {
+          targets.push({ modelId: m, modelGroup: "production_baseline", policy: baselinePolicy });
+        }
+      }
+    }
+
+    for (const target of targets) {
+      const { modelId, modelGroup, policy } = target;
       const spec = MODEL_CATALOG[modelId];
       const provider: ClinicalAiProvider = spec?.provider || "openai";
       const keyAvailable = keyCheck(provider);
-      const { costInr: estMaxCostInrPerCall } = tokenCostInr(
+      const estInTokens = estimateInputTokensWithSchema(
+        fixture.taskId,
         provider,
-        modelId,
-        estInTokens,
-        fixture.estimatedMaxOutputTokens
+        fixture.systemPrompt,
+        fixture.syntheticSource
       );
+      const { enforcedMaxOutputTokens, reservedThoughtTokens } = computeEnforcedReservationLimits(
+        provider,
+        policy.maxOutputTokens,
+        spec?.maxOutputTokensCap
+      );
+      const { costInr: estMaxCostInrPerCall } = calculateProviderTokenCostInr({
+        provider,
+        model: modelId,
+        inputTokens: estInTokens,
+        outputTokens: enforcedMaxOutputTokens,
+        thoughtTokens: reservedThoughtTokens,
+      });
 
-      const mapKey = `${fixture.taskId}::${modelId}`;
+      const mapKey = `${fixture.taskId}::${modelGroup}::${modelId}`;
       const existingRow = plannedMap.get(mapKey);
       if (existingRow) {
         existingRow.fixtureCount += 1;
@@ -646,6 +778,7 @@ export async function runIsolatedClinicalAiBenchmark(
         const totalForRow = round4(estMaxCostInrPerCall * runsPerPair);
         plannedMap.set(mapKey, {
           taskId: fixture.taskId,
+          modelGroup,
           modelId,
           provider,
           fixtureCount: 1,
@@ -653,31 +786,53 @@ export async function runIsolatedClinicalAiBenchmark(
           plannedCalls: runsPerPair,
           keyAvailable,
           gateNote: gateNoteForModel(modelId),
+          enforcedMaxOutputTokens,
+          estInputTokensPerCall: estInTokens,
           estMaxCostInrPerCall,
           estMaxTotalCostInr: totalForRow,
           estMaxTotalCostUsd: round4(totalForRow / rate),
         });
       }
 
+      // In fallback_reliability mode, secondary ladder entries are reserved in plannedMatrix
+      // but executed via the primary ladder call (not dispatched as redundant standalone calls).
+      if (mode === "fallback_reliability" && !target.isLadderEntry) {
+        totalPlannedCalls += runsPerPair;
+        continue;
+      }
+
+      const preCallReservationInr =
+        mode === "fallback_reliability" && typeof target.ladderReservationInr === "number"
+          ? target.ladderReservationInr
+          : estMaxCostInrPerCall;
+
       for (let runIndex = 1; runIndex <= runsPerPair; runIndex++) {
         totalPlannedCalls += 1;
+
+        const baseRecord = {
+          fixtureId: fixture.id,
+          taskId: fixture.taskId,
+          modelGroup,
+          modelId,
+          provider,
+          runIndex,
+          evaluationMode: mode,
+          enforcedMaxOutputTokens,
+          reservedThoughtTokens,
+          estimatedPreCallMaxCostInr: preCallReservationInr,
+          referenceChecksTotal: fixture.referenceChecks.length,
+        };
 
         // Check policy FIRST (including isolated benchmark allowance for Astra/Neon)
         const policyCheck = validateModelForTaskPolicy(policy, modelId, fixture.context, isolatedOpt);
         if (!policyCheck.allowed) {
           totalBlockedOrUnavailable += 1;
           records.push({
-            fixtureId: fixture.id,
-            taskId: fixture.taskId,
-            modelId,
-            provider,
-            runIndex,
-            evaluationMode: mode,
+            ...baseRecord,
             status: "blocked_policy",
             clinicallyScored: false,
             apiStatusLabel: "blocked_by_task_policy",
             latencyMs: 0,
-            estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
             actualCostInr: 0,
             inputTokens: 0,
             outputTokens: 0,
@@ -686,11 +841,16 @@ export async function runIsolatedClinicalAiBenchmark(
             cacheCreationInputTokens: 0,
             cacheReadInputTokens: 0,
             rawOutputPresent: false,
+            rawOutputText: null,
+            validatedOutput: null,
             validationOk: false,
+            validationErrors: [],
+            validationWarnings: [],
+            missingDocumentedFacts: [],
+            sourceCorrections: [],
             verificationStatus: "policy_blocked",
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
-            referenceChecksTotal: fixture.referenceChecks.length,
             failedReferenceLabels: [],
             fallbackUsed: false,
             attemptsCount: 0,
@@ -703,30 +863,29 @@ export async function runIsolatedClinicalAiBenchmark(
 
         if (dryRun) {
           records.push({
-            fixtureId: fixture.id,
-            taskId: fixture.taskId,
-            modelId,
-            provider,
-            runIndex,
-            evaluationMode: mode,
+            ...baseRecord,
             status: "dry_run_planned",
             clinicallyScored: false,
             apiStatusLabel: keyAvailable ? "ready_key_present_dry_run" : "blocked_key_unset_dry_run",
             latencyMs: 0,
-            estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
             actualCostInr: 0,
             inputTokens: estInTokens,
-            outputTokens: fixture.estimatedMaxOutputTokens,
-            thoughtTokens: 0,
+            outputTokens: enforcedMaxOutputTokens,
+            thoughtTokens: reservedThoughtTokens,
             cachedInputTokens: 0,
             cacheCreationInputTokens: 0,
             cacheReadInputTokens: 0,
             rawOutputPresent: false,
+            rawOutputText: null,
+            validatedOutput: null,
             validationOk: false,
+            validationErrors: [],
+            validationWarnings: [],
+            missingDocumentedFacts: [],
+            sourceCorrections: [],
             verificationStatus: "dry_run",
             requiresClinicianReview: false,
             referenceChecksPassed: 0,
-            referenceChecksTotal: fixture.referenceChecks.length,
             failedReferenceLabels: [],
             fallbackUsed: false,
             attemptsCount: 0,
@@ -738,17 +897,11 @@ export async function runIsolatedClinicalAiBenchmark(
         if (!keyAvailable) {
           totalBlockedOrUnavailable += 1;
           records.push({
-            fixtureId: fixture.id,
-            taskId: fixture.taskId,
-            modelId,
-            provider,
-            runIndex,
-            evaluationMode: mode,
+            ...baseRecord,
             status: "blocked_key_unset",
             clinicallyScored: false,
             apiStatusLabel: "key_unset_not_scored",
             latencyMs: 0,
-            estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
             actualCostInr: 0,
             inputTokens: 0,
             outputTokens: 0,
@@ -757,11 +910,16 @@ export async function runIsolatedClinicalAiBenchmark(
             cacheCreationInputTokens: 0,
             cacheReadInputTokens: 0,
             rawOutputPresent: false,
+            rawOutputText: null,
+            validatedOutput: null,
             validationOk: false,
+            validationErrors: [],
+            validationWarnings: [],
+            missingDocumentedFacts: [],
+            sourceCorrections: [],
             verificationStatus: "unavailable",
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
-            referenceChecksTotal: fixture.referenceChecks.length,
             failedReferenceLabels: [],
             fallbackUsed: false,
             attemptsCount: 0,
@@ -772,21 +930,15 @@ export async function runIsolatedClinicalAiBenchmark(
           continue;
         }
 
-        // Hard pre-request spending cap check
-        if (cumulativeProjectedSpendInr + estMaxCostInrPerCall > maxBudgetInr) {
+        // Hard pre-request spending cap check (reserves full ladder cost in fallback_reliability mode)
+        if (cumulativeProjectedSpendInr + preCallReservationInr > maxBudgetInr) {
           totalBudgetExceeded += 1;
           records.push({
-            fixtureId: fixture.id,
-            taskId: fixture.taskId,
-            modelId,
-            provider,
-            runIndex,
-            evaluationMode: mode,
+            ...baseRecord,
             status: "budget_exceeded",
             clinicallyScored: false,
             apiStatusLabel: "aborted_pre_request_budget_cap",
             latencyMs: 0,
-            estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
             actualCostInr: 0,
             inputTokens: 0,
             outputTokens: 0,
@@ -795,22 +947,27 @@ export async function runIsolatedClinicalAiBenchmark(
             cacheCreationInputTokens: 0,
             cacheReadInputTokens: 0,
             rawOutputPresent: false,
+            rawOutputText: null,
+            validatedOutput: null,
             validationOk: false,
+            validationErrors: [],
+            validationWarnings: [],
+            missingDocumentedFacts: [],
+            sourceCorrections: [],
             verificationStatus: "budget_exceeded",
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
-            referenceChecksTotal: fixture.referenceChecks.length,
             failedReferenceLabels: [],
             fallbackUsed: false,
             attemptsCount: 0,
-            rawVsValidatedDiffNote: `Pre-request cap prevented call (projected ₹${round4(cumulativeProjectedSpendInr + estMaxCostInrPerCall)} > cap ₹${maxBudgetInr}).`,
+            rawVsValidatedDiffNote: `Pre-request cap prevented call (projected ₹${round4(cumulativeProjectedSpendInr + preCallReservationInr)} > cap ₹${maxBudgetInr}).`,
             errorCode: "BUDGET_EXCEEDED",
             errorMessage: `Projected spend exceeds authorized budget cap of ₹${maxBudgetInr}.`,
           });
           continue;
         }
 
-        cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr + estMaxCostInrPerCall);
+        cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr + preCallReservationInr);
         totalExecutedCalls += 1;
 
         const startedAt = Date.now();
@@ -823,14 +980,14 @@ export async function runIsolatedClinicalAiBenchmark(
         const aiRes = await executeClinicalAiTask<any>(
           {
             taskId: fixture.taskId,
-            mode: policyMode,
+            mode: modelGroup,
             sourceText: fixture.syntheticSource,
             systemPrompt: fixture.systemPrompt,
             // CRITICAL: single_model mode passes exact 1-element ladder — ZERO silent fallback!
-            overrideModelLadder: mode === "single_model" ? [modelId] : policy.modelLadder,
+            overrideModelLadder: mode === "single_model" ? [modelId] : (target.fullLadder || policy.modelLadder),
             context: {
               ...(fixture.context || {}),
-              requestId: `bench-${fixture.id}-${modelId}-r${runIndex}-${Date.now()}`,
+              requestId: `bench-${fixture.id}-${modelGroup}-${modelId}-r${runIndex}-${Date.now()}`,
             },
           },
           engineOpts
@@ -844,6 +1001,7 @@ export async function runIsolatedClinicalAiBenchmark(
         const cachedInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cachedInputTokens || 0), 0);
         const cacheCreationInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cacheCreationInputTokens || 0), 0);
         const cacheReadInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cacheReadInputTokens || 0), 0);
+        // Counts ALL attempted providers including failed/truncated/validation-rejected billable calls
         const callActualCost = round4(
           aiRes.attempts.reduce((s, a) => s + (a.estimatedCostInr || 0), 0)
         );
@@ -861,17 +1019,13 @@ export async function runIsolatedClinicalAiBenchmark(
             totalBlockedOrUnavailable += 1;
           }
           records.push({
-            fixtureId: fixture.id,
-            taskId: fixture.taskId,
+            ...baseRecord,
             modelId: mode === "single_model" ? modelId : aiRes.model || modelId,
             provider: (aiRes.provider as ClinicalAiProvider) || provider,
-            runIndex,
-            evaluationMode: mode,
             status,
             clinicallyScored: isScored,
             apiStatusLabel: status,
             latencyMs,
-            estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
             actualCostInr: callActualCost,
             inputTokens,
             outputTokens,
@@ -879,17 +1033,22 @@ export async function runIsolatedClinicalAiBenchmark(
             cachedInputTokens,
             cacheCreationInputTokens,
             cacheReadInputTokens,
-            rawOutputPresent: Boolean(primaryAttempt && (primaryAttempt.outputTokens || 0) > 0),
+            rawOutputPresent: Boolean(aiRes.rawText || (primaryAttempt && (primaryAttempt.outputTokens || 0) > 0)),
+            rawOutputText: typeof aiRes.rawText === "string" ? aiRes.rawText : null,
+            validatedOutput: null,
             validationOk: false,
+            validationErrors: primaryAttempt?.safeErrorMessage ? [primaryAttempt.safeErrorMessage] : [],
+            validationWarnings: aiRes.validationWarnings || [],
+            missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+            sourceCorrections: aiRes.sourceCorrections || [],
             verificationStatus: aiRes.verificationStatus,
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
-            referenceChecksTotal: fixture.referenceChecks.length,
             failedReferenceLabels: isScored ? fixture.referenceChecks.map((c) => c.label) : [],
             fallbackUsed: aiRes.fallbackUsed,
             attemptsCount: aiRes.attempts.length,
             rawVsValidatedDiffNote: isScored
-              ? "Raw response returned by provider but rejected by ErMate clinical validator."
+              ? "Raw response returned by provider but rejected by ErMate clinical validator (validatedOutput=null)."
               : "Provider/API failure — NOT scored as clinically inferior.",
             errorCode: primaryAttempt?.errorCode || aiRes.safeError?.code,
             errorMessage: primaryAttempt?.safeErrorMessage || aiRes.safeError?.message,
@@ -897,10 +1056,11 @@ export async function runIsolatedClinicalAiBenchmark(
           continue;
         }
 
+        const rawOutputText = typeof aiRes.rawText === "string" ? aiRes.rawText : null;
         const failedLabels: string[] = [];
         let passedCount = 0;
         for (const rc of fixture.referenceChecks) {
-          if (rc.check(aiRes.data, undefined)) {
+          if (rc.check(aiRes.data, rawOutputText ?? undefined)) {
             passedCount += 1;
           } else {
             failedLabels.push(rc.label);
@@ -909,17 +1069,13 @@ export async function runIsolatedClinicalAiBenchmark(
         const allRefPassed = failedLabels.length === 0;
         totalClinicallyScored += 1;
         records.push({
-          fixtureId: fixture.id,
-          taskId: fixture.taskId,
+          ...baseRecord,
           modelId: mode === "single_model" ? modelId : aiRes.model || modelId,
           provider: (aiRes.provider as ClinicalAiProvider) || provider,
-          runIndex,
-          evaluationMode: mode,
           status: allRefPassed ? "evaluated_pass" : "evaluated_reference_mismatch",
           clinicallyScored: true,
           apiStatusLabel: "ok",
           latencyMs,
-          estimatedPreCallMaxCostInr: estMaxCostInrPerCall,
           actualCostInr: callActualCost,
           inputTokens,
           outputTokens,
@@ -927,24 +1083,39 @@ export async function runIsolatedClinicalAiBenchmark(
           cachedInputTokens,
           cacheCreationInputTokens,
           cacheReadInputTokens,
-          rawOutputPresent: true,
+          rawOutputPresent: Boolean(rawOutputText),
+          rawOutputText,
+          validatedOutput: aiRes.data,
           validationOk: true,
+          validationErrors: [],
+          validationWarnings: aiRes.validationWarnings || [],
+          missingDocumentedFacts: aiRes.missingDocumentedFacts || [],
+          sourceCorrections: aiRes.sourceCorrections || [],
           verificationStatus: aiRes.verificationStatus,
           requiresClinicianReview: aiRes.requiresClinicianReview,
           referenceChecksPassed: passedCount,
-          referenceChecksTotal: fixture.referenceChecks.length,
           failedReferenceLabels: failedLabels,
           fallbackUsed: aiRes.fallbackUsed,
           attemptsCount: aiRes.attempts.length,
           rawVsValidatedDiffNote: aiRes.requiresClinicianReview
             ? "Passed structural schema; flagged requiresClinicianReview=true by validator."
-            : "Raw output matched schema and clinical validation cleanly.",
+            : "Raw provider output matched schema and clinical validation cleanly.",
         });
       }
     }
   }
 
   const plannedMatrix = Array.from(plannedMap.values());
+  const baselineMaxEstimatedExpenditureInr = round4(
+    plannedMatrix
+      .filter((r) => r.modelGroup === "production_baseline")
+      .reduce((sum, r) => sum + r.estMaxTotalCostInr, 0)
+  );
+  const candidateMaxEstimatedExpenditureInr = round4(
+    plannedMatrix
+      .filter((r) => r.modelGroup === "candidate_modernized")
+      .reduce((sum, r) => sum + r.estMaxTotalCostInr, 0)
+  );
   const maxEstimatedExpenditureInr = round4(
     plannedMatrix.reduce((sum, r) => sum + r.estMaxTotalCostInr, 0)
   );
@@ -953,17 +1124,18 @@ export async function runIsolatedClinicalAiBenchmark(
   // Repeatability summary
   const repGroups = new Map<string, BenchmarkAttemptRecord[]>();
   for (const r of records) {
-    const k = `${r.fixtureId}::${r.modelId}`;
+    const k = `${r.fixtureId}::${r.modelGroup}::${r.modelId}`;
     const arr = repGroups.get(k) || [];
     arr.push(r);
     repGroups.set(k, arr);
   }
   const repeatabilitySummary = Array.from(repGroups.entries()).map(([k, arr]) => {
-    const [fixtureId, modelId] = k.split("::");
+    const [fixtureId, modelGroup, modelId] = k.split("::") as [string, PolicyMode, string];
     const statuses = new Set(arr.map((a) => a.status));
     const avgLatencyMs = Math.round(arr.reduce((s, a) => s + a.latencyMs, 0) / arr.length);
     return {
       fixtureId,
+      modelGroup,
       modelId,
       runs: arr.length,
       passCount: arr.filter((a) => a.status === "evaluated_pass").length,
@@ -1013,6 +1185,7 @@ export async function runIsolatedClinicalAiBenchmark(
       dryRun,
       mode,
       policyMode,
+      includeBaselineComparison,
       runsPerPair,
       maxBudgetInr,
       usdToInr: rate,
@@ -1026,6 +1199,8 @@ export async function runIsolatedClinicalAiBenchmark(
       totalBudgetExceeded,
       maxEstimatedExpenditureInr,
       maxEstimatedExpenditureUsd,
+      baselineMaxEstimatedExpenditureInr,
+      candidateMaxEstimatedExpenditureInr,
       actualExpenditureInr: round4(actualSpendInr),
       actualExpenditureUsd: round4(actualSpendInr / rate),
       localTelemetryEventsCaptured: localTelemetryEvents.length,

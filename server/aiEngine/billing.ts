@@ -91,7 +91,15 @@ function normalizeScopeWorkspace(ws: string | null | undefined): string {
 
 export type ExecutionIdempotencyClaimResult =
   | { status: "claimed"; idempotencyKey: string; payloadHash: string }
-  | { status: "completed"; idempotencyKey: string; payloadHash: string; balanceAfter?: number }
+  | {
+      status: "completed";
+      idempotencyKey: string;
+      payloadHash: string;
+      balanceAfter?: number;
+      resultDigest?: string;
+      completedAt?: string;
+      persistedCaseId?: string;
+    }
   | { status: "conflict"; idempotencyKey: string; reason: "payload_mismatch" | "in_progress" };
 
 const STALE_LOCK_MS = 90_000;
@@ -140,6 +148,9 @@ export async function claimExecutionIdempotency(
           idempotencyKey,
           payloadHash: params.payloadHash,
           balanceAfter: typeof existing.balanceAfter === "number" ? existing.balanceAfter : undefined,
+          resultDigest: typeof existing.resultDigest === "string" ? existing.resultDigest : undefined,
+          completedAt: typeof existing.at === "string" ? existing.at : undefined,
+          persistedCaseId: typeof existing.persistedCaseId === "string" ? existing.persistedCaseId : undefined,
         };
       }
       if (existing.status === "in_progress") {
@@ -176,6 +187,8 @@ export async function finalizeExecutionIdempotency(
     payloadHash: string;
     status: "completed" | "failed_released";
     cost?: number;
+    resultDigest?: string;
+    persistedCaseId?: string;
     now?: Date;
   }
 ): Promise<void> {
@@ -207,6 +220,8 @@ export async function finalizeExecutionIdempotency(
       requestId,
       action: params.action || null,
       cost: params.cost ?? 0,
+      ...(params.resultDigest ? { resultDigest: params.resultDigest } : {}),
+      ...(params.persistedCaseId ? { persistedCaseId: params.persistedCaseId } : {}),
       at: now.toISOString(),
     });
   });

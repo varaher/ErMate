@@ -198,6 +198,12 @@ export async function resolveServerWorkspaceId(db: any, req: AuthRequest): Promi
   return tokenHospital;
 }
 
+export interface RecoveryStoreEntry<T = any> {
+  payloadHash: string;
+  value: T;
+  cachedAt: number;
+}
+
 export interface ExecutionIdempotencyResult<T> {
   status: "executed" | "replayed" | "conflict" | "already_completed";
   code?: "IDEMPOTENCY_CONFLICT" | "REQUEST_IN_PROGRESS" | "ALREADY_COMPLETED";
@@ -205,6 +211,12 @@ export interface ExecutionIdempotencyResult<T> {
   duplicate: boolean;
   idempotencyKey: string;
   balanceAfter?: number;
+  resultRecovered?: boolean;
+  recoveryMode?: "recovered_from_store" | "reconcile_without_recharge";
+  chargeProtection?: "no_additional_credit_charged";
+  resultDigest?: string;
+  completedAt?: string;
+  persistedCaseId?: string;
   value?: T;
 }
 
@@ -241,15 +253,19 @@ export async function withExecutionIdempotency<T>(params: {
   requestId: string;
   action?: string;
   payloadHash: string;
+  persistedCaseId?: string;
+  /** Optional shared cross-worker recovery cache (in-memory LRU by default per DB instance). */
+  recoveryStore?: Map<string, RecoveryStoreEntry<T>>;
   execute: () => Promise<{
     value: T;
     shouldComplete: boolean;
     finalizeCost?: number;
   }>;
 }): Promise<ExecutionIdempotencyResult<T>> {
-  const { db, uid, workspaceId, taskId, requestId, action, payloadHash, execute } = params;
+  const { db, uid, workspaceId, taskId, requestId, action, payloadHash, persistedCaseId, recoveryStore, execute } = params;
   const idempotencyKey = buildBillingIdempotencyKey({ uid, workspaceId, taskId, requestId });
-  const { inFlight, completed } = getGenericDbScopeMaps(db);
+  const { inFlight, completed: localCompleted } = getGenericDbScopeMaps(db);
+  const completed = recoveryStore || localCompleted;
 
   const existingFlight = inFlight.get(idempotencyKey);
   if (existingFlight) {
@@ -287,6 +303,9 @@ export async function withExecutionIdempotency<T>(params: {
           status: "replayed",
           duplicate: true,
           idempotencyKey,
+          resultRecovered: true,
+          recoveryMode: "recovered_from_store",
+          chargeProtection: "no_additional_credit_charged",
           value: cached.value,
         };
       }
@@ -317,11 +336,18 @@ export async function withExecutionIdempotency<T>(params: {
           duplicate: true,
           idempotencyKey,
           balanceAfter: claim.balanceAfter,
+          resultRecovered: false,
+          recoveryMode: "reconcile_without_recharge",
+          chargeProtection: "no_additional_credit_charged",
+          resultDigest: claim.resultDigest,
+          completedAt: claim.completedAt,
+          persistedCaseId: claim.persistedCaseId,
         };
       }
 
       const outcome = await execute();
       if (outcome.shouldComplete) {
+        const resultDigest = computeBillingPayloadHash(outcome.value ?? null);
         await finalizeExecutionIdempotency(db, {
           uid,
           workspaceId,
@@ -331,6 +357,8 @@ export async function withExecutionIdempotency<T>(params: {
           payloadHash,
           status: "completed",
           cost: outcome.finalizeCost ?? 0,
+          resultDigest,
+          persistedCaseId,
         }).catch(() => undefined);
         if (completed.size >= MAX_REPLAY_ENTRIES) {
           const oldest = completed.keys().next().value;

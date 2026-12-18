@@ -71,6 +71,11 @@ export interface CaseRevisionExpectation {
   expectedUpdatedAt?: string | null;
 }
 
+export interface CaseRevisionFreshnessOptions {
+  /** When true, persistent case checks fail closed if authoritative revision/updatedAt metadata is missing. */
+  requireMetadataOnPersistent?: boolean;
+}
+
 /**
  * Pure freshness check shared by server MATE final authorization and client case write
  * boundaries. Returns `{ fresh: false, reason }` whenever an expected revision or
@@ -78,28 +83,49 @@ export interface CaseRevisionExpectation {
  */
 export function checkCaseRevisionFreshness(
   expectation: CaseRevisionExpectation | null | undefined,
-  currentDoc: Record<string, any> | null | undefined
+  currentDoc: Record<string, any> | null | undefined,
+  options?: CaseRevisionFreshnessOptions
 ): { fresh: boolean; reason?: string } {
-  if (!expectation || !currentDoc) return { fresh: true };
+  const requireMeta = options?.requireMetadataOnPersistent === true;
+  if (!currentDoc) {
+    return requireMeta ? { fresh: false, reason: "case_deleted" } : { fresh: true };
+  }
 
-  if (
-    expectation.expectedRevision !== undefined &&
-    expectation.expectedRevision !== null &&
-    String(expectation.expectedRevision).trim() !== "" &&
+  const hasExpectedRev =
+    expectation?.expectedRevision !== undefined &&
+    expectation?.expectedRevision !== null &&
+    String(expectation.expectedRevision).trim() !== "";
+  const hasExpectedUpdatedAt =
+    typeof expectation?.expectedUpdatedAt === "string" &&
+    expectation.expectedUpdatedAt.trim().length > 0;
+  const hasCurrentRev =
     currentDoc.revision !== undefined &&
     currentDoc.revision !== null &&
-    String(currentDoc.revision).trim() !== "" &&
+    String(currentDoc.revision).trim() !== "";
+  const hasCurrentUpdatedAt =
+    typeof currentDoc.updatedAt === "string" &&
+    currentDoc.updatedAt.trim().length > 0;
+
+  if (requireMeta && !hasCurrentRev && !hasCurrentUpdatedAt) {
+    return { fresh: false, reason: "missing_revision_metadata" };
+  }
+
+  if (!expectation || (!hasExpectedRev && !hasExpectedUpdatedAt)) {
+    return requireMeta ? { fresh: false, reason: "missing_expected_revision" } : { fresh: true };
+  }
+
+  if (
+    hasExpectedRev &&
+    hasCurrentRev &&
     String(expectation.expectedRevision).trim() !== String(currentDoc.revision).trim()
   ) {
     return { fresh: false, reason: "revision_mismatch" };
   }
 
   if (
-    typeof expectation.expectedUpdatedAt === "string" &&
-    expectation.expectedUpdatedAt.trim() &&
-    typeof currentDoc.updatedAt === "string" &&
-    currentDoc.updatedAt.trim() &&
-    expectation.expectedUpdatedAt.trim() !== currentDoc.updatedAt.trim()
+    hasExpectedUpdatedAt &&
+    hasCurrentUpdatedAt &&
+    expectation.expectedUpdatedAt!.trim() !== currentDoc.updatedAt.trim()
   ) {
     return { fresh: false, reason: "updated_at_mismatch" };
   }

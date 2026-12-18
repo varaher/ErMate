@@ -30,7 +30,12 @@ import {
   mapDischargeOutputToContract,
   mapHandoverOutputToContract,
 } from '../aiEngine/mappers.ts';
-import { computeBillingPayloadHash } from '../aiEngine/billing.ts';
+import { CREDIT_COSTS } from '../../src/lib/pricing.ts';
+import {
+  buildBillingIdempotencyKey,
+  chargeCreditsIdempotently,
+  computeBillingPayloadHash,
+} from '../aiEngine/billing.ts';
 import {
   executeMeteredClinicalTask,
   extractStableRequestId,
@@ -492,6 +497,12 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
       const uid = String(req.user?.uid || '').trim();
       const requestId = extractStableRequestId(req);
       const workspaceId = await resolveServerWorkspaceId(activeDb, req);
+      const locals: Record<string, any> =
+        (res as any).locals && typeof (res as any).locals === 'object'
+          ? (res as any).locals
+          : ((res as any).locals = {});
+      locals.aiEngineBillingHandled = true;
+      const creditExempt = locals.creditCheckStatus === 'free' || (CREDIT_COSTS.handover_parse || 0) <= 0;
       const reviewObj =
         imageDeidentificationReview && typeof imageDeidentificationReview === 'object'
           ? (imageDeidentificationReview as HandoverImageDeidentificationReview)
@@ -518,51 +529,15 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
           action: 'handover_parse',
           payloadHash: imagePayloadHash,
           execute: async () => {
+            let parsedData: Record<string, any> | null = null;
             try {
-              const parsedData = await runImageVision({
+              parsedData = await runImageVision({
                 image,
                 mimeType: imgCheck.mimeType || mimeType || 'image/jpeg',
                 textPrompt,
                 systemInstruction,
                 schema,
               });
-
-              if (parsedData && typeof parsedData === 'object') {
-                return {
-                  shouldComplete: true,
-                  finalizeCost: 0,
-                  value: {
-                    httpStatus: 200,
-                    body: {
-                      success: true,
-                      imageProcessed: true,
-                      processingMode: hasText ? 'combined_image_and_text' : 'image_only',
-                      data: parsedData,
-                      extracted: parsedData,
-                    },
-                  },
-                };
-              }
-
-              // AI-21: Empty/malformed vision output on an approved image must NEVER silently fall back to text
-              return {
-                shouldComplete: false,
-                value: {
-                  httpStatus: 502,
-                  body: {
-                    success: false,
-                    code: 'IMAGE_PROCESSING_FAILED',
-                    error:
-                      'Approved clinical image could not be extracted. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
-                    imageProcessed: false,
-                    imagePreserved: true,
-                    canRetryImage: true,
-                    canContinueTextOnly: hasText,
-                    requiresClinicianReview: true,
-                    billing: { chargeable: false, reason: 'image_processing_failed' },
-                  },
-                },
-              };
             } catch (imgErr: any) {
               const safeErrMsg = sanitizeDiagnosticMessage(imgErr?.message || String(imgErr));
               const isTimeout =
@@ -596,6 +571,151 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
                 },
               };
             }
+
+            if (parsedData && typeof parsedData === 'object') {
+              let finalizeCost = 0;
+              const outerIdempKey = buildBillingIdempotencyKey({
+                uid,
+                workspaceId,
+                taskId: 'handover_parse',
+                requestId,
+              });
+              if (!creditExempt && activeDb && uid) {
+                let chargeRes: Awaited<ReturnType<typeof chargeCreditsIdempotently>>;
+                try {
+                  chargeRes = await chargeCreditsIdempotently(activeDb, {
+                    uid,
+                    workspaceId,
+                    taskId: 'handover_parse',
+                    requestId,
+                    action: 'handover_parse',
+                    cost: CREDIT_COSTS.handover_parse,
+                    payloadHash: imagePayloadHash,
+                    receipt: {
+                      chargeable: true,
+                      reason: 'verified_ai_success',
+                      commitToken: outerIdempKey,
+                      committed: false,
+                      uid,
+                      workspaceId,
+                      taskId: 'handover_parse',
+                      requestId,
+                      idempotencyKey: outerIdempKey,
+                    },
+                  });
+                } catch (billErr: any) {
+                  console.warn(
+                    '[Parse-Structured] Credit transaction failed after approved image extraction:',
+                    sanitizeDiagnosticMessage(billErr?.message || String(billErr))
+                  );
+                  return {
+                    shouldComplete: false,
+                    value: {
+                      httpStatus: 503,
+                      body: {
+                        success: false,
+                        code: 'BILLING_TRANSACTION_FAILED',
+                        error: 'Credit accounting could not be verified. Please retry this operation.',
+                        imageProcessed: false,
+                        imagePreserved: true,
+                        billing: { chargeable: false, reason: 'billing_failed', committed: false },
+                      },
+                    },
+                  };
+                }
+                if (chargeRes.skippedReason === 'insufficient_credits') {
+                  return {
+                    shouldComplete: false,
+                    value: {
+                      httpStatus: 402,
+                      body: {
+                        success: false,
+                        code: 'INSUFFICIENT_CREDITS',
+                        error: 'Insufficient AI credits to complete this approved image handover request.',
+                        imageProcessed: false,
+                        imagePreserved: true,
+                        billing: { chargeable: false, reason: 'insufficient_credits', committed: false },
+                      },
+                    },
+                  };
+                }
+                if (chargeRes.skippedReason === 'payload_mismatch') {
+                  return {
+                    shouldComplete: false,
+                    value: {
+                      httpStatus: 409,
+                      body: {
+                        success: false,
+                        code: 'IDEMPOTENCY_CONFLICT',
+                        error: 'This image request identifier was already used with different input.',
+                        imageProcessed: false,
+                        imagePreserved: true,
+                        billing: { chargeable: false, reason: 'payload_mismatch', committed: false },
+                      },
+                    },
+                  };
+                }
+                if (!chargeRes.duplicate && (chargeRes.charged <= 0 || Boolean(chargeRes.skippedReason))) {
+                  return {
+                    shouldComplete: false,
+                    value: {
+                      httpStatus: 503,
+                      body: {
+                        success: false,
+                        code: 'BILLING_TRANSACTION_FAILED',
+                        error: 'Credit accounting could not be verified. Please retry this operation.',
+                        imageProcessed: false,
+                        imagePreserved: true,
+                        billing: { chargeable: false, reason: 'billing_failed', committed: false },
+                      },
+                    },
+                  };
+                }
+                finalizeCost = chargeRes.charged;
+              }
+
+              return {
+                shouldComplete: true,
+                finalizeCost,
+                value: {
+                  httpStatus: 200,
+                  body: {
+                    success: true,
+                    imageProcessed: true,
+                    processingMode: hasText ? 'combined_image_and_text' : 'image_only',
+                    data: parsedData,
+                    extracted: parsedData,
+                    billing: {
+                      chargeable: !creditExempt,
+                      reason: creditExempt ? 'credit_exempt' : 'verified_ai_success',
+                      committed: !creditExempt,
+                      charged: finalizeCost,
+                      idempotencyKey: outerIdempKey,
+                    },
+                  },
+                },
+              };
+            }
+
+            // AI-21: Empty/malformed vision output on an approved image must NEVER silently fall back to text
+            return {
+              shouldComplete: false,
+              value: {
+                httpStatus: 502,
+                body: {
+                  success: false,
+                  code: 'IMAGE_PROCESSING_FAILED',
+                  error:
+                    'Approved clinical image could not be extracted. Your input has been preserved. Retry image processing or explicitly continue with text-only extraction.',
+                  imageProcessed: false,
+                  imagePreserved: true,
+                  canRetryImage: true,
+                  canContinueTextOnly: hasText,
+                  requiresClinicianReview: true,
+                  billing: { chargeable: false, reason: 'image_processing_failed' },
+                },
+              },
+            };
           },
         });
 
@@ -615,10 +735,15 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
             code: 'ALREADY_COMPLETED',
             alreadyCompleted: true,
             duplicate: true,
+            resultRecovered: false,
+            recoveryMode: 'reconcile_without_recharge',
+            chargeProtection: 'no_additional_credit_charged',
+            resultDigest: idempOutcome.resultDigest,
+            completedAt: idempOutcome.completedAt,
             error: idempOutcome.message || 'This operation has already completed; no additional credits were charged.',
             imageProcessed: false,
             imagePreserved: true,
-            billing: { chargeable: false, reason: 'already_completed', committed: true, duplicate: true },
+            billing: { chargeable: false, reason: 'already_completed', committed: true, duplicate: true, charged: 0 },
           });
         }
 

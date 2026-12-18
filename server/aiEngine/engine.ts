@@ -19,7 +19,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { deidentifyText } from "../deidentify.ts";
-import { tokenCostInr } from "../services/aiPrices.ts";
+import { calculateProviderTokenCostInr, round4 } from "../services/aiPrices.ts";
 import { logAiUsage, runWithAiUsageTracking } from "../services/aiUsage.ts";
 import { DEFAULT_ADAPTERS, ProviderAdapterError, type AdapterRegistry } from "./adapters.ts";
 import { buildBillingIdempotencyKey } from "./billing.ts";
@@ -277,6 +277,7 @@ export async function executeClinicalAiTask<T = any>(
   let lastSafeError = "Clinical AI is temporarily unavailable. Manual clinical documentation remains active.";
   let lastMissingFacts: string[] = [];
   let lastClarificationRequired = false;
+  let lastRawText: string | undefined;
 
   const permittedSpecs = [];
   for (const modelId of candidateLadder) {
@@ -368,9 +369,19 @@ export async function executeClinicalAiTask<T = any>(
 
       if (tracked.ok) {
         const res = tracked.value;
-        const billableOutTokens = res.outputTokens + (res.thoughtTokens || 0);
-        const { costInr, known } = tokenCostInr(spec.provider, spec.id, res.inputTokens, billableOutTokens);
-        totalCostInr = Math.round((totalCostInr + costInr) * 10000) / 10000;
+        const priced = calculateProviderTokenCostInr({
+          provider: spec.provider,
+          model: spec.id,
+          inputTokens: res.inputTokens,
+          outputTokens: res.outputTokens,
+          thoughtTokens: res.thoughtTokens || 0,
+          cachedInputTokens: res.cachedInputTokens,
+          cacheCreationInputTokens: res.cacheCreationInputTokens,
+          cacheReadInputTokens: res.cacheReadInputTokens,
+        });
+        const costInr = priced.costInr;
+        const known = priced.known;
+        totalCostInr = round4(totalCostInr + costInr);
 
         // Log usage ONLY if the global fetch hook did not already record the HTTP call (prevents 2x inflation)
         if (!req.skipUsageLogging && tracked.fetchLoggedCount === 0) {
@@ -380,7 +391,11 @@ export async function executeClinicalAiTask<T = any>(
             feature: featureName,
             uid: safeCtx?.uid ?? null,
             inputTokens: res.inputTokens,
-            outputTokens: billableOutTokens,
+            outputTokens: priced.billableOutputTokens,
+            thoughtTokens: res.thoughtTokens || 0,
+            cachedInputTokens: res.cachedInputTokens,
+            cacheCreationInputTokens: res.cacheCreationInputTokens,
+            cacheReadInputTokens: res.cacheReadInputTokens,
             ok: true,
             httpStatus: res.httpStatus ?? 200,
             latencyMs: res.latencyMs,
@@ -412,6 +427,7 @@ export async function executeClinicalAiTask<T = any>(
           lastErrorCode = "CLINICAL_VALIDATION_FAILED";
           lastMissingFacts = validation.missingDocumentedFacts || [];
           lastClarificationRequired = Boolean(validation.clarificationRequired);
+          lastRawText = res.rawText;
           lastSafeError = sanitizeDiagnosticMessage(
             `AI output failed clinical safety validation: ${validation.errors[0]}`
           );
@@ -487,6 +503,24 @@ export async function executeClinicalAiTask<T = any>(
 
         breaker.recordFailure(spec.provider, spec.id, adapterErr.code);
 
+        const errUsage = adapterErr.usage;
+        const errPriced =
+          errUsage && (errUsage.inputTokens > 0 || errUsage.outputTokens > 0)
+            ? calculateProviderTokenCostInr({
+                provider: spec.provider,
+                model: spec.id,
+                inputTokens: errUsage.inputTokens,
+                outputTokens: errUsage.outputTokens,
+                thoughtTokens: errUsage.thoughtTokens || 0,
+                cachedInputTokens: errUsage.cachedInputTokens,
+                cacheCreationInputTokens: errUsage.cacheCreationInputTokens,
+                cacheReadInputTokens: errUsage.cacheReadInputTokens,
+              })
+            : null;
+        if (errPriced) {
+          totalCostInr = round4(totalCostInr + errPriced.costInr);
+        }
+
         // AI-17: Never log usage for KEY_UNSET / POLICY_BLOCKED / CIRCUIT_OPEN or if fetch hook already logged it
         if (
           !req.skipUsageLogging &&
@@ -498,6 +532,12 @@ export async function executeClinicalAiTask<T = any>(
             model: spec.id,
             feature: featureName,
             uid: safeCtx?.uid ?? null,
+            inputTokens: errUsage?.inputTokens,
+            outputTokens: errPriced?.billableOutputTokens,
+            thoughtTokens: errUsage?.thoughtTokens,
+            cachedInputTokens: errUsage?.cachedInputTokens,
+            cacheCreationInputTokens: errUsage?.cacheCreationInputTokens,
+            cacheReadInputTokens: errUsage?.cacheReadInputTokens,
             ok: false,
             httpStatus: adapterErr.httpStatus,
             latencyMs: 0,
@@ -513,11 +553,14 @@ export async function executeClinicalAiTask<T = any>(
           errorCode: adapterErr.code,
           safeErrorMessage: safeMsg,
           latencyMs: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-          thoughtTokens: 0,
-          estimatedCostInr: 0,
-          costKnown: true,
+          inputTokens: errUsage?.inputTokens || 0,
+          outputTokens: errUsage?.outputTokens || 0,
+          thoughtTokens: errUsage?.thoughtTokens || 0,
+          cachedInputTokens: errUsage?.cachedInputTokens,
+          cacheCreationInputTokens: errUsage?.cacheCreationInputTokens,
+          cacheReadInputTokens: errUsage?.cacheReadInputTokens,
+          estimatedCostInr: errPriced?.costInr ?? 0,
+          costKnown: errPriced?.known ?? true,
           promptDigestSha256,
         });
         lastErrorCode = adapterErr.code;
@@ -540,6 +583,9 @@ export async function executeClinicalAiTask<T = any>(
     clarificationRequired: lastClarificationRequired,
     missingDocumentedFacts: lastMissingFacts,
     sourceCorrections: [],
+    ...(process.env.AI_BENCHMARK_ISOLATED === "true" && lastRawText !== undefined
+      ? { rawText: lastRawText }
+      : {}),
     deidentifiedSource: scrubbed,
     promptDigestSha256,
     phiStrippedCount: phiCount,

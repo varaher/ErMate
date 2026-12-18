@@ -4710,29 +4710,44 @@ const handleDeleteAllCases = async () => {
 
     try {
       const cleanCase = sanitizeForFirestore(newCase);
-      const hasRevisionExpectation =
-        isExistingPersistent &&
-        ((typeof options?.expectedCaseRevision === "number" && Number.isFinite(options.expectedCaseRevision)) ||
-          (typeof options?.expectedUpdatedAt === "string" && options.expectedUpdatedAt.trim().length > 0));
-      if (hasRevisionExpectation) {
+      if (isExistingPersistent) {
         const caseRef = doc(db, "cases", newCase.id);
         await runTransaction(db, async (tx) => {
           const liveSnap = await tx.get(caseRef);
-          if (liveSnap.exists()) {
-            const freshness = checkCaseRevisionFreshness(
-              {
-                expectedRevision: options?.expectedCaseRevision ?? null,
-                expectedUpdatedAt: options?.expectedUpdatedAt ?? null,
-              },
-              liveSnap.data()
+          if (!liveSnap.exists()) {
+            const deletedErr: any = new Error(
+              "This patient chart was deleted on another screen. Please refresh your patient list."
             );
-            if (!freshness.fresh) {
-              const staleErr: any = new Error(
-                freshness.reason || "This patient chart changed on another screen. Please refresh before saving."
-              );
-              staleErr.code = "STALE_CONTEXT";
-              throw staleErr;
-            }
+            deletedErr.code = "CASE_DELETED";
+            throw deletedErr;
+          }
+          const existingAny = existingMatch as any;
+          const expectedRev =
+            options?.expectedCaseRevision !== undefined && options?.expectedCaseRevision !== null
+              ? options.expectedCaseRevision
+              : typeof existingAny?.revision === "number"
+              ? existingAny.revision
+              : null;
+          const expectedUpdated =
+            typeof options?.expectedUpdatedAt === "string" && options.expectedUpdatedAt.trim().length > 0
+              ? options.expectedUpdatedAt
+              : typeof existingAny?.updatedAt === "string" && existingAny.updatedAt.trim().length > 0
+              ? existingAny.updatedAt
+              : null;
+          const freshness = checkCaseRevisionFreshness(
+            {
+              expectedRevision: expectedRev,
+              expectedUpdatedAt: expectedUpdated,
+            },
+            liveSnap.data(),
+            { requireMetadataOnPersistent: true }
+          );
+          if (!freshness.fresh) {
+            const staleErr: any = new Error(
+              freshness.reason || "This patient chart changed on another screen. Please refresh before saving."
+            );
+            staleErr.code = "STALE_CONTEXT";
+            throw staleErr;
           }
           tx.set(caseRef, cleanCase, { merge: true });
         });
@@ -4748,8 +4763,12 @@ const handleDeleteAllCases = async () => {
       }
     } catch (err: any) {
       console.error("Error saving extracted voice case:", err);
-      if (err?.code === "STALE_CONTEXT") {
-        triggerNotification("Chart Updated Elsewhere", err.message, "warning");
+      if (err?.code === "STALE_CONTEXT" || err?.code === "CASE_DELETED") {
+        triggerNotification(
+          err?.code === "CASE_DELETED" ? "Chart Removed Elsewhere" : "Chart Updated Elsewhere",
+          err.message,
+          "warning"
+        );
         throw err;
       }
       if (!err?.message?.includes("offline") && !err?.message?.includes("unavailable")) {
@@ -8477,7 +8496,7 @@ setTeamRosterSyncMessage(null);
             onEnsureDraftCase={handleEnsureDraftCase}
                         onAssignBed={handleAssignBedToCase}
             onSaveExtractedCase={handleSaveExtractedVoiceCase}
-            onPrepareDischarge={async (extraction, msgId, chatCaseId) => {
+            onPrepareDischarge={async (extraction, msgId, chatCaseId, revisionMeta) => {
               const targetCaseId = chatCaseId || voiceScribeCaseId || selectedCaseId;
               if (!targetCaseId) return;
               
@@ -8486,7 +8505,17 @@ setTeamRosterSyncMessage(null);
               try {
                 if (existingCase) {
                   // Ensure any new details are persisted to the existing case before opening discharge summary
-                  await handleSaveExtractedVoiceCase(extraction, { existingCaseId: targetCaseId, autoNavigate: false });
+                  const existingCaseAny = existingCase as any;
+                  await handleSaveExtractedVoiceCase(extraction, {
+                    existingCaseId: targetCaseId,
+                    autoNavigate: false,
+                    expectedCaseRevision:
+                      revisionMeta?.expectedCaseRevision ??
+                      (typeof existingCaseAny.revision === "number" ? existingCaseAny.revision : null),
+                    expectedUpdatedAt:
+                      revisionMeta?.expectedUpdatedAt ??
+                      (typeof existingCaseAny.updatedAt === "string" ? existingCaseAny.updatedAt : null),
+                  });
                 } else {
                   // No case saved yet, create the minimal quick discharge case
                   const minimalCase = createQuickDischargeCase(

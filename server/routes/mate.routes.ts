@@ -385,6 +385,34 @@ function buildStaleContextResponse(utterance: string, contextGeneration: number)
   };
 }
 
+function buildCaseDeletedResponse(utterance: string, contextGeneration: number) {
+  return {
+    success: false,
+    code: "CASE_DELETED",
+    error: "Patient chart was deleted or is no longer available. Please refresh before continuing.",
+    data: {
+      conversationalReply: "This patient chart was removed before the update could be applied.",
+      tasks: [],
+      needsClarification: true,
+      clarificationQuestion: "This patient chart no longer exists. Please refresh your patient list.",
+      confidence: "LOW" as const,
+    },
+    mateContract: {
+      writeAuthorization: {
+        authorized: false,
+        focusAuthorized: false,
+        requiresClarification: true,
+        clarificationQuestion: "This patient chart no longer exists. Please refresh your patient list.",
+        reason: "Target case was deleted during processing.",
+      },
+      heldUpdate: utterance.trim() ? appendHeldUpdate(null, utterance, contextGeneration) : null,
+      requiresConfirmation: true,
+      disambiguation: null,
+      validatedTasks: [],
+    },
+  };
+}
+
 export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
   return async (req: AuthRequest, res: Response) => {
     try {
@@ -461,13 +489,20 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
 
         const primaryId = inUseCaseId || focusCaseId;
         const primaryDoc = primaryId ? verifiedCaseDocs.get(primaryId) : null;
-        if (primaryDoc) {
+        const hasClientRevisionExpectation =
+          (safeBody.expectedCaseRevision !== undefined &&
+            safeBody.expectedCaseRevision !== null &&
+            String(safeBody.expectedCaseRevision).trim() !== "") ||
+          (typeof safeBody.expectedUpdatedAt === "string" &&
+            safeBody.expectedUpdatedAt.trim().length > 0);
+        if (primaryDoc && primaryId && !isLocalDraftCaseId(primaryId, explicitNewDraft)) {
           const fresh = checkCaseRevisionFreshness(
             {
               expectedRevision: safeBody.expectedCaseRevision,
               expectedUpdatedAt: safeBody.expectedUpdatedAt,
             },
-            primaryDoc
+            primaryDoc,
+            { requireMetadataOnPersistent: hasClientRevisionExpectation }
           );
           if (!fresh.fresh) {
             return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
@@ -551,7 +586,8 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
               expectedRevision: safeBody.expectedCaseRevision,
               expectedUpdatedAt: safeBody.expectedUpdatedAt,
             },
-            disData
+            disData,
+            { requireMetadataOnPersistent: true }
           );
           if (!disFresh.fresh) {
             return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
@@ -559,30 +595,42 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
         }
       }
 
-      if (
-        activeDb &&
-        contract.writeAuthorization.authorized === true &&
-        (safeBody.expectedCaseRevision !== undefined && safeBody.expectedCaseRevision !== null ||
-          (typeof safeBody.expectedUpdatedAt === "string" && safeBody.expectedUpdatedAt.trim()))
-      ) {
+      if (activeDb && contract.writeAuthorization.authorized === true) {
         const finalTargetId = contract.disambiguation?.caseId || inUseCaseId || focusCaseId;
         if (finalTargetId && !isLocalDraftCaseId(finalTargetId, explicitNewDraft)) {
           const latestSnap = await activeDb.collection("cases").doc(finalTargetId).get();
-          if (latestSnap?.exists) {
-            const latestDoc = latestSnap.data() || {};
-            if (!canActorAccessCaseDoc(latestDoc, actorUid, actorWorkspace, isPlatformAdmin)) {
-              return res.status(403).json(buildPolicyBlockedResponse("Target patient access changed during processing."));
-            }
-            const finalFresh = checkCaseRevisionFreshness(
-              {
+          if (!latestSnap?.exists) {
+            return res.status(409).json(buildCaseDeletedResponse(utterance, contextGeneration));
+          }
+          const latestDoc = latestSnap.data() || {};
+          if (!canActorAccessCaseDoc(latestDoc, actorUid, actorWorkspace, isPlatformAdmin)) {
+            return res.status(403).json(buildPolicyBlockedResponse("Target patient access changed during processing."));
+          }
+          const hasClientRevisionExpectation =
+            (safeBody.expectedCaseRevision !== undefined &&
+              safeBody.expectedCaseRevision !== null &&
+              String(safeBody.expectedCaseRevision).trim() !== "") ||
+            (typeof safeBody.expectedUpdatedAt === "string" &&
+              safeBody.expectedUpdatedAt.trim().length > 0);
+          const preDoc = verifiedCaseDocs.get(finalTargetId);
+          const finalExpectation = hasClientRevisionExpectation
+            ? {
                 expectedRevision: safeBody.expectedCaseRevision,
                 expectedUpdatedAt: safeBody.expectedUpdatedAt,
-              },
-              latestDoc
-            );
-            if (!finalFresh.fresh) {
-              return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
-            }
+              }
+            : preDoc
+            ? {
+                expectedRevision: preDoc.revision,
+                expectedUpdatedAt: preDoc.updatedAt,
+              }
+            : null;
+          const finalFresh = checkCaseRevisionFreshness(
+            finalExpectation,
+            latestDoc,
+            { requireMetadataOnPersistent: true }
+          );
+          if (!finalFresh.fresh) {
+            return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
           }
         }
       }

@@ -81,6 +81,88 @@ export const PER_CALL_FALLBACK_INR: Record<string, number> = {
 
 export type CostBasis = "tokens" | "audio" | "characters" | "pages" | "per_call_estimate" | "none";
 
+export interface ProviderTokenUsageInput {
+  provider: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens?: number;
+  cachedInputTokens?: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
+}
+
+export interface ProviderTokenCostResult {
+  costInr: number;
+  known: boolean;
+  billableOutputTokens: number;
+  uncachedInputTokens: number;
+  cacheReadInputTokens: number;
+  cacheCreationInputTokens: number;
+}
+
+/**
+ * Provider-specific output token accounting:
+ * - OpenAI (`output_tokens` / `completion_tokens`) ALREADY includes `reasoning_tokens`.
+ * - Anthropic (`usage.output_tokens`) ALREADY includes thinking tokens when present.
+ * - Google Gemini (`total_output_tokens` / `candidatesTokenCount`) is reported SEPARATELY
+ *   from `total_thought_tokens` / `thoughtsTokenCount`, so both must be summed.
+ */
+export function computeBillableOutputTokens(
+  provider: string,
+  outputTokens: number,
+  thoughtTokens: number = 0
+): number {
+  const out = Math.max(0, Number(outputTokens) || 0);
+  const thought = Math.max(0, Number(thoughtTokens) || 0);
+  return provider === "google" ? out + thought : out;
+}
+
+/**
+ * Separate cache read/write multipliers relative to base input token rate:
+ * - OpenAI: cached read = 0.5x input rate (conservative ceiling across GPT-4o / GPT-6 tiers)
+ * - Anthropic: cache creation (write) = 1.25x input rate; cache read = 0.10x input rate
+ * - Google Gemini: cached read = 0.25x input rate
+ */
+export function cacheRateMultipliers(provider: string): { read: number; write: number } {
+  if (provider === "anthropic") return { read: 0.1, write: 1.25 };
+  if (provider === "google") return { read: 0.25, write: 1.0 };
+  return { read: 0.5, write: 1.0 };
+}
+
+export function calculateProviderTokenCostInr(usage: ProviderTokenUsageInput): ProviderTokenCostResult {
+  const { rate, known } = tokenRateFor(usage.provider, usage.model);
+  const totalInput = Math.max(0, Number(usage.inputTokens) || 0);
+  const cacheRead = Math.max(
+    0,
+    Math.min(totalInput, Number(usage.cacheReadInputTokens ?? usage.cachedInputTokens ?? 0) || 0)
+  );
+  const cacheWrite = Math.max(
+    0,
+    Math.min(totalInput - cacheRead, Number(usage.cacheCreationInputTokens ?? 0) || 0)
+  );
+  const uncachedInput = Math.max(0, totalInput - cacheRead - cacheWrite);
+  const billableOutputTokens = computeBillableOutputTokens(
+    usage.provider,
+    usage.outputTokens,
+    usage.thoughtTokens
+  );
+  const mult = cacheRateMultipliers(usage.provider);
+  const inputUsd =
+    (uncachedInput / 1e6) * rate.inUsdPerM +
+    (cacheRead / 1e6) * rate.inUsdPerM * mult.read +
+    (cacheWrite / 1e6) * rate.inUsdPerM * mult.write;
+  const outputUsd = (billableOutputTokens / 1e6) * rate.outUsdPerM;
+  return {
+    costInr: round4((inputUsd + outputUsd) * usdToInrRate()),
+    known,
+    billableOutputTokens,
+    uncachedInputTokens: uncachedInput,
+    cacheReadInputTokens: cacheRead,
+    cacheCreationInputTokens: cacheWrite,
+  };
+}
+
 export function tokenCostInr(provider: string, model: string, inputTokens: number, outputTokens: number): { costInr: number; known: boolean } {
   const { rate, known } = tokenRateFor(provider, model);
   const usd = (inputTokens / 1e6) * rate.inUsdPerM + (outputTokens / 1e6) * rate.outUsdPerM;
