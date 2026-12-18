@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-18T19:23:29.690Z",
+  "generatedAt": "2026-12-18T19:39:21.597Z",
   "isolationMode": {
     "aiBenchmarkIsolated": true,
     "productionFirestoreWrites": 0,
@@ -8,6 +8,12 @@
     "astraEnvFlagMutated": false,
     "geminiNeonEnvFlagMutated": false,
     "realPatientDataUsed": false
+  },
+  "providerRuntimeAccess": {
+    "openaiKeyPresent": false,
+    "anthropicKeyPresent": false,
+    "geminiKeyPresent": true,
+    "note": "Boolean key presence detected inside the benchmark runner's execution runtime only; does not confirm preview-server Secrets or live inference access."
   },
   "config": {
     "dryRun": true,
@@ -26,9 +32,9 @@
     "totalClinicallyScored": 0,
     "totalBlockedOrUnavailable": 0,
     "totalBudgetExceeded": 0,
-    "maxEstimatedExpenditureInr": 160.9516,
-    "maxEstimatedExpenditureUsd": 1.829,
-    "baselineMaxEstimatedExpenditureInr": 51.2955,
+    "maxEstimatedExpenditureInr": 162.1504,
+    "maxEstimatedExpenditureUsd": 1.8426,
+    "baselineMaxEstimatedExpenditureInr": 52.4943,
     "candidateMaxEstimatedExpenditureInr": 109.6561,
     "actualExpenditureInr": 0,
     "actualExpenditureUsd": 0,
@@ -39,14 +45,21 @@
     "includesSchemaOverhead": true,
     "includesEnforcedOutputLimits": true,
     "includesReasoningTokenBudget": true,
-    "singleRunNoRetriesInr": 160.9516,
-    "singleRunNoRetriesUsd": 1.829,
-    "singleRunWithRetriesInr": 321.9032,
-    "singleRunWithRetriesUsd": 3.658,
-    "threeRunRepeatabilityNoRetriesInr": 482.8548,
-    "threeRunRepeatabilityNoRetriesUsd": 5.487,
-    "threeRunRepeatabilityWithRetriesInr": 965.7096,
-    "threeRunRepeatabilityWithRetriesUsd": 10.974
+    "sdkAutomaticRetriesDisabled": true,
+    "permanentErrorsNonRetryable": true,
+    "proposedBudgetCapInr": 325,
+    "isSpendingAuthorized": false,
+    "estimatedConnectivityProbeCostInr": 0.3228,
+    "singleRunNoRetriesInr": 162.1504,
+    "singleRunNoRetriesUsd": 1.8426,
+    "singleRunWithRetriesInr": 324.3008,
+    "singleRunWithRetriesUsd": 3.6852,
+    "singleRunWithRetriesAndProbesInr": 324.6236,
+    "proposedCapHeadroomInr": 0.3764,
+    "threeRunRepeatabilityNoRetriesInr": 486.4512,
+    "threeRunRepeatabilityNoRetriesUsd": 5.5279,
+    "threeRunRepeatabilityWithRetriesInr": 972.9024,
+    "threeRunRepeatabilityWithRetriesUsd": 11.0557
   },
   "sectionSummary": [
     {
@@ -100,11 +113,11 @@
       "executedCalls": 0,
       "clinicallyScored": 0,
       "blockedOrUnavailable": 0,
-      "baselineMaxInr": 13.5769,
+      "baselineMaxInr": 14.7757,
       "candidateMaxInr": 16.5583,
-      "totalMaxNoRetriesInr": 30.1352,
-      "totalMaxWithRetriesInr": 60.2704,
-      "totalMaxWithRetriesUsd": 0.6849,
+      "totalMaxNoRetriesInr": 31.334,
+      "totalMaxWithRetriesInr": 62.668,
+      "totalMaxWithRetriesUsd": 0.7121,
       "actualInr": 0
     },
     {
@@ -174,7 +187,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "confirmed_live",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 3500,
       "reservedThoughtTokens": 1750,
       "estInputTokensPerCall": 1897,
@@ -192,7 +205,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "documented_paid_tier_only",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 3500,
       "reservedThoughtTokens": 1750,
       "estInputTokensPerCall": 1897,
@@ -372,7 +385,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "confirmed_live",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 600,
       "reservedThoughtTokens": 300,
       "estInputTokensPerCall": 360,
@@ -390,7 +403,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "documented_paid_tier_only",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 600,
       "reservedThoughtTokens": 300,
       "estInputTokensPerCall": 360,
@@ -624,13 +637,13 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "documented_paid_tier_only",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 4096,
       "reservedThoughtTokens": 2048,
       "estInputTokensPerCall": 1779,
-      "estMaxCostInrPerCall": 5.6024,
-      "estMaxTotalCostInr": 5.6024,
-      "estMaxTotalCostUsd": 0.0637
+      "estMaxCostInrPerCall": 6.8012,
+      "estMaxTotalCostInr": 6.8012,
+      "estMaxTotalCostUsd": 0.0773
     },
     {
       "section": "mate",
@@ -678,7 +691,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "confirmed_live",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 800,
       "reservedThoughtTokens": 400,
       "estInputTokensPerCall": 773,
@@ -696,7 +709,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "documented_paid_tier_only",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 800,
       "reservedThoughtTokens": 400,
       "estInputTokensPerCall": 773,
@@ -786,7 +799,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "confirmed_live",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 3000,
       "reservedThoughtTokens": 1500,
       "estInputTokensPerCall": 1823,
@@ -804,7 +817,7 @@
       "runsPerPair": 1,
       "plannedCalls": 1,
       "keyAvailable": true,
-      "gateNote": "documented_paid_tier_only",
+      "gateNote": "catalog_listed_inference_unverified",
       "enforcedMaxOutputTokens": 3000,
       "reservedThoughtTokens": 1500,
       "estInputTokensPerCall": 1823,
@@ -2067,7 +2080,7 @@
       "evaluationMode": "single_model",
       "enforcedMaxOutputTokens": 4096,
       "reservedThoughtTokens": 2048,
-      "estimatedPreCallMaxCostInr": 5.6024,
+      "estimatedPreCallMaxCostInr": 6.8012,
       "referenceChecksTotal": 3,
       "status": "dry_run_planned",
       "clinicallyScored": false,
@@ -3289,7 +3302,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "claude-haiku-5-5",
@@ -3297,23 +3310,23 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "gemini-4-hydrogen",
       "provider": "google",
       "keyConfigured": true,
-      "catalogApiStatus": "confirmed_live",
+      "catalogApiStatus": "catalog_listed_inference_unverified",
       "productionGateActive": false,
-      "benchmarkNote": "Key configured; ready when authorized."
+      "benchmarkNote": "Key present in runner runtime; live inference unverified until approved run."
     },
     {
       "modelId": "gemini-4-helium",
       "provider": "google",
       "keyConfigured": true,
-      "catalogApiStatus": "documented_paid_tier_only",
+      "catalogApiStatus": "catalog_listed_inference_unverified",
       "productionGateActive": false,
-      "benchmarkNote": "Key configured; ready when authorized."
+      "benchmarkNote": "Key present in runner runtime; live inference unverified until approved run."
     },
     {
       "modelId": "gpt-4o-mini",
@@ -3321,7 +3334,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "claude-haiku-4-5-20251001",
@@ -3329,7 +3342,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "gpt-6.2-sol",
@@ -3337,7 +3350,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "claude-sonnet-5-5",
@@ -3345,15 +3358,15 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "gemini-4-neon",
       "provider": "google",
       "keyConfigured": true,
-      "catalogApiStatus": "documented_paid_tier_only",
+      "catalogApiStatus": "catalog_listed_paid_tier_only",
       "productionGateActive": true,
-      "benchmarkNote": "Key configured; ready when authorized. Paid-tier quota unconfirmed; HTTP 429 limit:0 classified as quota_limited."
+      "benchmarkNote": "Key present in runner runtime; live inference unverified until approved run. Paid-tier only; HTTP 429 limit:0 classified as non-retryable quota_limited."
     },
     {
       "modelId": "gpt-4o",
@@ -3361,7 +3374,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "claude-sonnet-4-6",
@@ -3369,15 +3382,15 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": false,
-      "benchmarkNote": "API key unset — cannot run live until configured."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment."
     },
     {
       "modelId": "gemini-3.1-pro-preview",
       "provider": "google",
       "keyConfigured": true,
-      "catalogApiStatus": "documented_paid_tier_only",
+      "catalogApiStatus": "catalog_listed_inference_unverified",
       "productionGateActive": false,
-      "benchmarkNote": "Key configured; ready when authorized."
+      "benchmarkNote": "Key present in runner runtime; live inference unverified until approved run."
     },
     {
       "modelId": "gpt-6.3-astra",
@@ -3385,7 +3398,7 @@
       "keyConfigured": false,
       "catalogApiStatus": "documented_key_unset",
       "productionGateActive": true,
-      "benchmarkNote": "API key unset — cannot run live until configured. Prod gate active; evaluated via isolatedBenchmarkEvaluation only."
+      "benchmarkNote": "API key unset in runner runtime — cannot execute live from this environment. Prod gate active; evaluated via isolatedBenchmarkEvaluation only."
     }
   ]
 }

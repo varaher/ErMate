@@ -67,6 +67,14 @@ export class ProviderAdapterError extends Error {
   }
 }
 
+export function isPermanentQuotaOrBillingError(httpStatus?: number, message?: string): boolean {
+  if (httpStatus === 402) return true;
+  const msg = String(message || "");
+  return /limit\s*:\s*0|quota.*zero|zero[- ]quota|free[- ]tier.*limit|billing.*disabled|insufficient[_\s]*(?:quota|credits?|balance)|credit\s*balance|exceeded\s+your\s+current\s+quota/i.test(
+    msg
+  );
+}
+
 function classifyProviderException(
   err: any,
   provider: ClinicalAiProvider,
@@ -119,13 +127,16 @@ function classifyProviderException(
     });
   }
   if (status === 429 || status === 402 || /rate\s*limit|quota|credit\s*balance|exhausted/i.test(msg)) {
+    const permanent = isPermanentQuotaOrBillingError(status, msg);
     return new ProviderAdapterError({
       code: "QUOTA_OR_RATE_LIMIT",
       provider,
       model,
-      message: `Rate limit or quota reached for ${provider}:${model}.`,
+      message: permanent
+        ? `Permanent quota or billing restriction for ${provider}:${model}.`
+        : `Rate limit or quota reached for ${provider}:${model}.`,
       httpStatus: status,
-      retryable: true,
+      retryable: !permanent,
     });
   }
   return new ProviderAdapterError({
@@ -270,7 +281,7 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
       provider: "openai",
       model: params.model.id,
       message: "OpenAI API key is not configured.",
-      retryable: true,
+      retryable: false,
     });
   }
 
@@ -451,7 +462,7 @@ export async function callAnthropicAdapter(params: AdapterCallParams): Promise<A
       provider: "anthropic",
       model: params.model.id,
       message: "Anthropic API key is not configured.",
-      retryable: true,
+      retryable: false,
     });
   }
 
@@ -587,7 +598,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       provider: "google",
       model: params.model.id,
       message: "Gemini API key is not configured.",
-      retryable: true,
+      retryable: false,
     });
   }
 
@@ -597,7 +608,10 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
   try {
     const ai = new GoogleGenAI({
       apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      httpOptions: {
+        headers: { "User-Agent": "aistudio-build" },
+        retryOptions: { attempts: 1 },
+      },
     });
 
     if (params.model.useInteractionsApi) {
@@ -624,6 +638,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       const res: any = await deadline.race(
         ai.interactions.create(req, {
           signal: deadline.signal,
+          maxRetries: 0,
           headers: { "User-Agent": "aistudio-build" },
         } as any)
       );

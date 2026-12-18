@@ -13,10 +13,12 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   createPhase3cDiagnosticHandler,
   isPhase3cDiagnosticEnabled,
 } from "./server/routes/phase3cDiagnostic.routes.ts";
+import { isPermanentQuotaOrBillingError } from "./server/aiEngine/adapters.ts";
 import {
   MODEL_CATALOG,
   getTaskPolicy,
@@ -24,7 +26,7 @@ import {
   isGeminiNeonQuotaConfirmed,
   validateModelForTaskPolicy,
 } from "./server/aiEngine/policies.ts";
-import { tokenRateFor } from "./server/services/aiPrices.ts";
+import { calculateProviderTokenCostInr, tokenRateFor } from "./server/services/aiPrices.ts";
 import { runIsolatedClinicalAiBenchmark } from "./clinical_ai_benchmark_runner.ts";
 import type { ClinicalAiTaskId } from "./server/aiEngine/types.ts";
 
@@ -362,10 +364,116 @@ async function main() {
     // Retry-inclusive budget scenarios
     const b = report.budgetScenarios;
     assert.equal(b.maxRetriesPerCall, 1);
+    assert.equal(b.sdkAutomaticRetriesDisabled, true);
+    assert.equal(b.permanentErrorsNonRetryable, true);
+    assert.equal(b.proposedBudgetCapInr, 325);
+    assert.equal(b.isSpendingAuthorized, false);
     assert.ok(Math.abs(b.singleRunNoRetriesInr - report.totals.maxEstimatedExpenditureInr) < 0.01);
     assert.ok(Math.abs(b.singleRunWithRetriesInr - b.singleRunNoRetriesInr * 2) < 0.01);
     assert.ok(Math.abs(b.threeRunRepeatabilityNoRetriesInr - b.singleRunNoRetriesInr * 3) < 0.01);
     assert.ok(Math.abs(b.threeRunRepeatabilityWithRetriesInr - b.singleRunNoRetriesInr * 6) < 0.01);
+    assert.ok(b.singleRunWithRetriesAndProbesInr <= b.proposedBudgetCapInr, "Single run + 1 retry + probes must fit proposed ₹325 cap");
+    assert.ok(b.proposedCapHeadroomInr >= 0);
+  });
+
+  // ── 6. Final Preflight Checks (pricing tiers, error redaction, retries, honest labels) ──
+  await test("Gemini 3.1 Pro and Haiku 5.5 context-length pricing tiers match official docs", () => {
+    assert.deepEqual(tokenRateFor("google", "gemini-3.1-pro-preview", 50_000), {
+      rate: { inUsdPerM: 2.0, outUsdPerM: 12 },
+      known: true,
+    });
+    assert.deepEqual(tokenRateFor("google", "gemini-3.1-pro-preview", 200_000), {
+      rate: { inUsdPerM: 2.0, outUsdPerM: 12 },
+      known: true,
+    });
+    assert.deepEqual(tokenRateFor("google", "gemini-3.1-pro-preview", 200_001), {
+      rate: { inUsdPerM: 4.0, outUsdPerM: 18 },
+      known: true,
+    });
+    assert.deepEqual(tokenRateFor("anthropic", "claude-haiku-5-5", 100_000), {
+      rate: { inUsdPerM: 0.1, outUsdPerM: 0.5 },
+      known: true,
+    });
+    assert.deepEqual(tokenRateFor("anthropic", "claude-haiku-5-5", 100_001), {
+      rate: { inUsdPerM: 0.5, outUsdPerM: 2.5 },
+      known: true,
+    });
+    // Verify calculateProviderTokenCostInr applies long-context tier
+    const shortRes = calculateProviderTokenCostInr({
+      provider: "google",
+      model: "gemini-3.1-pro-preview",
+      inputTokens: 1000,
+      outputTokens: 0,
+    });
+    const longRes = calculateProviderTokenCostInr({
+      provider: "google",
+      model: "gemini-3.1-pro-preview",
+      inputTokens: 250_000,
+      outputTokens: 0,
+    });
+    assert.ok(longRes.costInr > shortRes.costInr * 250, "Long-context tier must increase per-token input rate");
+    // Exact check: 250K * $4/M + 10K * $18/M = $1.18 -> ₹103.84 at USD_INR_RATE=88
+    const longWithOut = calculateProviderTokenCostInr({
+      provider: "google",
+      model: "gemini-3.1-pro-preview",
+      inputTokens: 250_000,
+      outputTokens: 10_000,
+    });
+    assert.equal(longWithOut.costInr, 103.84);
+  });
+
+  await test("Diagnostic endpoint never leaks raw provider error messages", async () => {
+    const leakyFragment = "SENSITIVE_ORG_ID_9876_KEY_FRAG_ABCD";
+    const handler = createPhase3cDiagnosticHandler({
+      env: {
+        NODE_ENV: "development",
+        ENABLE_PHASE3C_DIAGNOSTIC: "true",
+        OPENAI_API_KEY: "dummy-oai",
+        ANTHROPIC_API_KEY: "dummy-ant",
+        GEMINI_API_KEY: "dummy-gem",
+      },
+      fetchFn: makeMockFetch(() => ({
+        status: 401,
+        body: { error: { message: `Invalid key ${leakyFragment} for account admin@example.org` } },
+      })),
+    });
+    const mock = makeMockRes();
+    await handler(
+      { user: { uid: "admin1", email: "varahgrp@gmail.com", email_verified: true } } as any,
+      mock.res
+    );
+    const raw = JSON.stringify(mock.getBody());
+    assert.equal(raw.includes(leakyFragment), false);
+    assert.equal(raw.includes("admin@example.org"), false);
+    assert.equal(mock.getBody().providers.openai.errorSummary, "HTTP 401: Authentication failed.");
+    assert.equal(mock.getBody().providers.anthropic.errorSummary, "HTTP 401: Authentication failed.");
+    assert.equal(mock.getBody().providers.google.errorSummary, "HTTP 401: Authentication failed.");
+  });
+
+  await test("Permanent quota/billing/zero-quota errors are non-retryable, Google SDK retries disabled, and no model claims confirmed_live from catalog", () => {
+    assert.equal(isPermanentQuotaOrBillingError(402, "Payment required"), true);
+    assert.equal(isPermanentQuotaOrBillingError(429, "Quota exceeded for metric, limit: 0"), true);
+    assert.equal(isPermanentQuotaOrBillingError(429, "Free tier limit reached"), true);
+    assert.equal(isPermanentQuotaOrBillingError(429, "Your credit balance is too low"), true);
+    assert.equal(isPermanentQuotaOrBillingError(429, "Billing disabled on project"), true);
+    // Transient rate limit stays retryable
+    assert.equal(isPermanentQuotaOrBillingError(429, "Rate limit reached: requests per minute"), false);
+
+    // No model in MODEL_CATALOG claims confirmed_live purely from catalog listing
+    for (const [id, spec] of Object.entries(MODEL_CATALOG)) {
+      assert.notEqual(
+        spec.apiStatus,
+        "confirmed_live",
+        `Model ${id} must not claim confirmed_live without verified live inference`
+      );
+    }
+
+    // Verify all 3 provider adapters disable automatic SDK retries
+    const adapterSrc = readFileSync("./server/aiEngine/adapters.ts", "utf8");
+    assert.ok(adapterSrc.includes("new OpenAI({ apiKey, maxRetries: 0 })"));
+    assert.ok(adapterSrc.includes("new Anthropic({ apiKey, maxRetries: 0 })"));
+    assert.ok(adapterSrc.includes("retryOptions: { attempts: 1 }"));
+    assert.ok(adapterSrc.includes("maxRetries: 0,"));
   });
 
   console.log(`\nPhase 3C.1 Verification Summary: ${passed} passed, ${failed} failed`);

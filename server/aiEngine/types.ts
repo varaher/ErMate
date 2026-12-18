@@ -26,6 +26,8 @@ export type PolicyMode = "production_baseline" | "candidate_modernized";
 
 export type ApiCapabilityStatus =
   | "confirmed_live"
+  | "catalog_listed_inference_unverified"
+  | "catalog_listed_paid_tier_only"
   | "documented_key_unset"
   | "documented_paid_tier_only";
 

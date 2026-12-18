@@ -47,12 +47,21 @@ const TOKEN_RATES: Record<string, TokenRate> = {
   "gemini-4-neon":      { inUsdPerM: 3.0,  outUsdPerM: 15 },
   "gemini-4-hydrogen":  { inUsdPerM: 1.5,  outUsdPerM: 7.5 },
   "gemini-4-helium":    { inUsdPerM: 1.5,  outUsdPerM: 7.5 },
-  "gemini-3.1-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
+  "gemini-3.1-pro":     { inUsdPerM: 2.0,  outUsdPerM: 12 },
   "gemini-2.5-pro":     { inUsdPerM: 1.25, outUsdPerM: 10 },
   "gemini-2.5-flash":   { inUsdPerM: 0.3,  outUsdPerM: 2.5 },
   "gemini-2.0-flash":   { inUsdPerM: 0.1,  outUsdPerM: 0.4 },
   "gemini-1.5-flash":   { inUsdPerM: 0.075, outUsdPerM: 0.3 },
 };
+
+/**
+ * Context-length pricing tiers verified against official provider documentation.
+ * Applied dynamically to new calls only; past logged events keep their recorded rupee cost.
+ */
+const LONG_CONTEXT_TIERS: Array<{ prefix: string; thresholdInputTokens: number; rate: TokenRate }> = [
+  { prefix: "gemini-3.1-pro", thresholdInputTokens: 200_000, rate: { inUsdPerM: 4.0, outUsdPerM: 18 } },
+  { prefix: "claude-haiku-5-5", thresholdInputTokens: 100_000, rate: { inUsdPerM: 0.5, outUsdPerM: 2.5 } },
+];
 
 const PROVIDER_FALLBACK: Record<string, TokenRate> = {
   anthropic: TOKEN_RATES["claude-opus-4"],
@@ -62,8 +71,13 @@ const PROVIDER_FALLBACK: Record<string, TokenRate> = {
 
 const SORTED_KEYS = Object.keys(TOKEN_RATES).sort((a, b) => b.length - a.length);
 
-export function tokenRateFor(provider: string, model: string): { rate: TokenRate; known: boolean } {
+export function tokenRateFor(provider: string, model: string, inputTokens: number = 0): { rate: TokenRate; known: boolean } {
   const m = String(model || "").toLowerCase().replace(/^models\//, "");
+  const inTok = Math.max(0, Number(inputTokens) || 0);
+  if (inTok > 0) {
+    const tier = LONG_CONTEXT_TIERS.find((t) => m.startsWith(t.prefix) && inTok > t.thresholdInputTokens);
+    if (tier) return { rate: tier.rate, known: true };
+  }
   const key = SORTED_KEYS.find(k => m.startsWith(k));
   if (key) return { rate: TOKEN_RATES[key], known: true };
   return { rate: PROVIDER_FALLBACK[provider] || PROVIDER_FALLBACK.anthropic, known: false };
@@ -132,8 +146,8 @@ export function cacheRateMultipliers(provider: string): { read: number; write: n
 }
 
 export function calculateProviderTokenCostInr(usage: ProviderTokenUsageInput): ProviderTokenCostResult {
-  const { rate, known } = tokenRateFor(usage.provider, usage.model);
   const totalInput = Math.max(0, Number(usage.inputTokens) || 0);
+  const { rate, known } = tokenRateFor(usage.provider, usage.model, totalInput);
   const cacheRead = Math.max(
     0,
     Math.min(totalInput, Number(usage.cacheReadInputTokens ?? usage.cachedInputTokens ?? 0) || 0)
@@ -165,7 +179,7 @@ export function calculateProviderTokenCostInr(usage: ProviderTokenUsageInput): P
 }
 
 export function tokenCostInr(provider: string, model: string, inputTokens: number, outputTokens: number): { costInr: number; known: boolean } {
-  const { rate, known } = tokenRateFor(provider, model);
+  const { rate, known } = tokenRateFor(provider, model, inputTokens);
   const usd = (inputTokens / 1e6) * rate.inUsdPerM + (outputTokens / 1e6) * rate.outUsdPerM;
   return { costInr: round4(usd * usdToInrRate()), known };
 }

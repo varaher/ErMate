@@ -229,10 +229,17 @@ export interface BenchmarkBudgetScenarios {
   includesSchemaOverhead: true;
   includesEnforcedOutputLimits: true;
   includesReasoningTokenBudget: true;
+  sdkAutomaticRetriesDisabled: true;
+  permanentErrorsNonRetryable: true;
+  proposedBudgetCapInr: number;
+  isSpendingAuthorized: false;
+  estimatedConnectivityProbeCostInr: number;
   singleRunNoRetriesInr: number;
   singleRunNoRetriesUsd: number;
   singleRunWithRetriesInr: number;
   singleRunWithRetriesUsd: number;
+  singleRunWithRetriesAndProbesInr: number;
+  proposedCapHeadroomInr: number;
   threeRunRepeatabilityNoRetriesInr: number;
   threeRunRepeatabilityNoRetriesUsd: number;
   threeRunRepeatabilityWithRetriesInr: number;
@@ -249,6 +256,12 @@ export interface BenchmarkReport {
     astraEnvFlagMutated: false;
     geminiNeonEnvFlagMutated: false;
     realPatientDataUsed: false;
+  };
+  providerRuntimeAccess: {
+    openaiKeyPresent: boolean;
+    anthropicKeyPresent: boolean;
+    geminiKeyPresent: boolean;
+    note: string;
   };
   config: {
     dryRun: boolean;
@@ -657,12 +670,19 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push(`| Actual Expenditure | ₹${report.totals.actualExpenditureInr.toFixed(4)} ($${report.totals.actualExpenditureUsd.toFixed(4)}) |`);
   lines.push(`| Local Telemetry Events Captured | ${report.totals.localTelemetryEventsCaptured} |`);
   lines.push("");
-  lines.push("## Maximum Benchmark Budget Scenarios (incl. Retries, Reasoning Tokens & Enforced Output Limits)");
+  lines.push("## Maximum Benchmark Budget Scenarios (incl. Retries, Reasoning Tokens, Probes & Enforced Output Limits)");
+  lines.push("");
+  lines.push(`- **Proposed Cumulative Cap (NOT authorized yet):** ₹${report.budgetScenarios.proposedBudgetCapInr.toFixed(2)} — \`isSpendingAuthorized: ${report.budgetScenarios.isSpendingAuthorized}\``);
+  lines.push(`- **Runner Runtime Provider Key Access:** OpenAI=\`${report.providerRuntimeAccess.openaiKeyPresent}\`, Anthropic=\`${report.providerRuntimeAccess.anthropicKeyPresent}\`, Gemini=\`${report.providerRuntimeAccess.geminiKeyPresent}\``);
+  lines.push(`- **Retry Policy:** SDK automatic retries **disabled** (\`maxRetries: 0\` / \`retryOptions.attempts: 1\`); permanent auth, permission (401/403), 402, billing, and zero-quota (\`limit: 0\`) errors are **never retried**.`);
   lines.push("");
   lines.push("| Scenario | Max INR | Max USD |");
   lines.push("|---|---|---|");
   lines.push(`| Single Run (no retries) | ₹${report.budgetScenarios.singleRunNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunNoRetriesUsd.toFixed(4)} |`);
   lines.push(`| Single Run (with ${report.budgetScenarios.maxRetriesPerCall} worst-case retry/call) | ₹${report.budgetScenarios.singleRunWithRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunWithRetriesUsd.toFixed(4)} |`);
+  lines.push(`| Connectivity Inference Probes (1 tiny probe/model, 32 in / 16 out + Gemini thought reserve) | ₹${report.budgetScenarios.estimatedConnectivityProbeCostInr.toFixed(4)} | $${(report.budgetScenarios.estimatedConnectivityProbeCostInr / report.config.usdToInr).toFixed(4)} |`);
+  lines.push(`| **Single Run + 1 Retry/Call + Probes** | **₹${report.budgetScenarios.singleRunWithRetriesAndProbesInr.toFixed(2)}** | **$${(report.budgetScenarios.singleRunWithRetriesAndProbesInr / report.config.usdToInr).toFixed(4)}** |`);
+  lines.push(`| Remaining Headroom vs Proposed ₹${report.budgetScenarios.proposedBudgetCapInr.toFixed(2)} Cap | ₹${report.budgetScenarios.proposedCapHeadroomInr.toFixed(2)} | $${(report.budgetScenarios.proposedCapHeadroomInr / report.config.usdToInr).toFixed(4)} |`);
   lines.push(`| 3-Run Repeatability (no retries) | ₹${report.budgetScenarios.threeRunRepeatabilityNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.threeRunRepeatabilityNoRetriesUsd.toFixed(4)} |`);
   lines.push(`| 3-Run Repeatability (with ${report.budgetScenarios.maxRetriesPerCall} worst-case retry/call) | ₹${report.budgetScenarios.threeRunRepeatabilityWithRetriesInr.toFixed(2)} | $${report.budgetScenarios.threeRunRepeatabilityWithRetriesUsd.toFixed(4)} |`);
   lines.push("");
@@ -1217,9 +1237,29 @@ export async function runIsolatedClinicalAiBenchmark(
   );
   const maxEstimatedExpenditureUsd = round4(maxEstimatedExpenditureInr / rate);
 
+  const uniqueModelIds = Array.from(new Set(plannedMatrix.map((r) => r.modelId)));
+  const estimatedConnectivityProbeCostInr = round4(
+    uniqueModelIds.reduce((sum, modelId) => {
+      const spec = MODEL_CATALOG[modelId];
+      const provider: ClinicalAiProvider = spec?.provider || "openai";
+      const probePriced = calculateProviderTokenCostInr({
+        provider,
+        model: modelId,
+        inputTokens: 32,
+        outputTokens: 16,
+        thoughtTokens: provider === "google" ? 16 : 0,
+      });
+      return sum + probePriced.costInr;
+    }, 0)
+  );
+  const proposedBudgetCapInr = 325;
   const retryMultiplier = 1 + maxRetriesPerCall;
   const singleRunNoRetriesInr = round4(maxEstimatedExpenditureInr / runsPerPair);
   const singleRunWithRetriesInr = round4(singleRunNoRetriesInr * retryMultiplier);
+  const singleRunWithRetriesAndProbesInr = round4(
+    singleRunWithRetriesInr + estimatedConnectivityProbeCostInr
+  );
+  const proposedCapHeadroomInr = round4(proposedBudgetCapInr - singleRunWithRetriesAndProbesInr);
   const threeRunRepeatabilityNoRetriesInr = round4(singleRunNoRetriesInr * 3);
   const threeRunRepeatabilityWithRetriesInr = round4(singleRunNoRetriesInr * 3 * retryMultiplier);
 
@@ -1228,10 +1268,17 @@ export async function runIsolatedClinicalAiBenchmark(
     includesSchemaOverhead: true,
     includesEnforcedOutputLimits: true,
     includesReasoningTokenBudget: true,
+    sdkAutomaticRetriesDisabled: true,
+    permanentErrorsNonRetryable: true,
+    proposedBudgetCapInr,
+    isSpendingAuthorized: false,
+    estimatedConnectivityProbeCostInr,
     singleRunNoRetriesInr,
     singleRunNoRetriesUsd: round4(singleRunNoRetriesInr / rate),
     singleRunWithRetriesInr,
     singleRunWithRetriesUsd: round4(singleRunWithRetriesInr / rate),
+    singleRunWithRetriesAndProbesInr,
+    proposedCapHeadroomInr,
     threeRunRepeatabilityNoRetriesInr,
     threeRunRepeatabilityNoRetriesUsd: round4(threeRunRepeatabilityNoRetriesInr / rate),
     threeRunRepeatabilityWithRetriesInr,
@@ -1295,7 +1342,6 @@ export async function runIsolatedClinicalAiBenchmark(
     };
   });
 
-  const uniqueModelIds = Array.from(new Set(plannedMatrix.map((r) => r.modelId)));
   const modelAvailabilityNotes = uniqueModelIds.map((modelId) => {
     const spec = MODEL_CATALOG[modelId];
     const provider: ClinicalAiProvider = spec?.provider || "openai";
@@ -1304,12 +1350,14 @@ export async function runIsolatedClinicalAiBenchmark(
       (spec?.requiresBenchmarkGate && !isAstraBenchmarkApproved()) ||
         (spec?.requiresQuotaConfirmation && !isGeminiNeonQuotaConfirmed())
     );
-    let benchmarkNote = keyConfigured ? "Key configured; ready when authorized." : "API key unset — cannot run live until configured.";
+    let benchmarkNote = keyConfigured
+      ? "Key present in runner runtime; live inference unverified until approved run."
+      : "API key unset in runner runtime — cannot execute live from this environment.";
     if (spec?.requiresBenchmarkGate && !isAstraBenchmarkApproved()) {
       benchmarkNote += " Prod gate active; evaluated via isolatedBenchmarkEvaluation only.";
     }
     if (spec?.requiresQuotaConfirmation && !isGeminiNeonQuotaConfirmed()) {
-      benchmarkNote += " Paid-tier quota unconfirmed; HTTP 429 limit:0 classified as quota_limited.";
+      benchmarkNote += " Paid-tier only; HTTP 429 limit:0 classified as non-retryable quota_limited.";
     }
     return {
       modelId,
@@ -1320,6 +1368,14 @@ export async function runIsolatedClinicalAiBenchmark(
       benchmarkNote,
     };
   });
+
+  const providerRuntimeAccess = {
+    openaiKeyPresent: keyCheck("openai"),
+    anthropicKeyPresent: keyCheck("anthropic"),
+    geminiKeyPresent: keyCheck("google"),
+    note:
+      "Boolean key presence detected inside the benchmark runner's execution runtime only; does not confirm preview-server Secrets or live inference access.",
+  };
 
   const report: BenchmarkReport = {
     generatedAt: new Date().toISOString(),
@@ -1332,6 +1388,7 @@ export async function runIsolatedClinicalAiBenchmark(
       geminiNeonEnvFlagMutated: false,
       realPatientDataUsed: false,
     },
+    providerRuntimeAccess,
     config: {
       dryRun,
       mode,

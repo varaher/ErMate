@@ -45,6 +45,26 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-18] — ErMate: Clinical AI Engine Phase 3C Final Preflight
+- **Pricing Table Corrected (`server/services/aiPrices.ts`)**:
+  - Updated `gemini-3.1-pro` base rate from `$1.25/$10.00` to verified official **`$2.00/$12.00`** per 1M tokens (≤200K input).
+  - Added context-length tiering inside `tokenRateFor(provider, model, inputTokens)`: `gemini-3.1-pro` >200K → **`$4.00/$18.00`**, `claude-haiku-5-5` >100K → **`$0.50/$2.50`**. Historical logged costs, subscription pricing, and user credit deductions remain untouched.
+- **SDK Auto-Retries Disabled & Permanent Errors Non-Retryable (`server/aiEngine/adapters.ts`)**:
+  - Added `retryOptions: { attempts: 1 }` on `GoogleGenAI` and `maxRetries: 0` on `ai.interactions.create` (matching `maxRetries: 0` on OpenAI & Anthropic).
+  - Exported `isPermanentQuotaOrBillingError` — HTTP `402`, zero-quota (`limit: 0`), free-tier limit, billing disabled, credit-balance exhaustion, `AUTH_FAILED`, `MODEL_UNAVAILABLE`, `CANCELLED`, and `KEY_UNSET` are all `retryable: false` (transient `429` RPM/TPM rate limits remain `retryable: true`).
+- **Diagnostic Error Redaction (`server/routes/phase3cDiagnostic.routes.ts`)**:
+  - Replaced raw provider `error.message` forwarding with fixed sanitized status summaries (`safeHttpErrorSummary`) so key fragments, org IDs, or account info can never leak.
+- **Honest Availability Labels (`server/aiEngine/types.ts`, `server/aiEngine/policies.ts`, `clinical_ai_benchmark_runner.ts`)**:
+  - Added `catalog_listed_inference_unverified` and `catalog_listed_paid_tier_only`; removed `confirmed_live` from `MODEL_CATALOG` so catalog visibility is never reported as confirmed live inference.
+- **Regenerated Dry-Run Benchmark Report & Proposed ₹325 Cap (`benchmark-results/latest-benchmark-report.{json,md}`, zero paid calls)**:
+  - **47 planned calls** (`isSpendingAuthorized: false`, proposed cumulative cap ₹325.00):
+    - Single run no retries: **₹162.15 ($1.8426)** (`₹52.49` baseline + `₹109.66` candidate)
+    - Single run w/ 1 retry/call: **₹324.30 ($3.6852)**
+    - Tiny connectivity inference probes (13 models, 32 in / 16 out + Gemini thought reserve): **₹0.3228 ($0.0037)**
+    - **Single run + 1 retry/call + probes: ₹324.62 ($3.6889)** (**₹0.38 headroom** under proposed ₹325.00 cap)
+  - Runner runtime key access (`providerRuntimeAccess`): OpenAI=`false`, Anthropic=`false`, Gemini=`true`. Preview-server authenticated OpenAI/Anthropic model-list checks remain pending operator run (`ENABLE_PHASE3C_DIAGNOSTIC` remains unset/disabled).
+- **Verification**: `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_server_import_safety.ts` (**13/13**), all 8 other clinical AI suites (**PASS**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0), `compile_applet` & `lint_applet` (**PASS**). All 4 `AI_ENGINE_*_ENABLED` flags, Astra/Neon gates, routing ladders, and Firebase records remain untouched (**HOLD** awaiting explicit budget approval).
+
 ### [2026-12-18] — ErMate: Clinical AI Engine Phase 3C.2 — Final Read-Only Provider Verification
 - **Diagnostic Endpoint & Access Control Verification**:
   - Live `GET http://localhost:3000/api/internal/phase3c/provider-check` (unauthenticated) on restarted preview server (`buildTime: 2026-12-18T19:28:36.528Z`) returned **`404 Not Found`** because `ENABLE_PHASE3C_DIAGNOSTIC` is unset (disabled by default).

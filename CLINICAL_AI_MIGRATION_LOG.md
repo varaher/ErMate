@@ -418,4 +418,22 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
   - **Authoritative-adjusted ceilings (`USD_INR_RATE=88`, 47 planned calls)**: single run no retries **₹162.15 ($1.8426)**; single run w/ 1 retry/call **₹324.30 ($3.6852)**; 3-run no retries **₹486.45 ($5.5278)**; 3-run w/ 1 retry/call **₹972.89 ($11.0556)**.
 - **Confirmed unchanged**: `ENABLE_PHASE3C_DIAGNOSTIC=false` (unset), `defaultPolicyMode=production_baseline`, all 4 `AI_ENGINE_*_ENABLED=false`, `AI_ASTRA_BENCHMARK_APPROVED=false`, `GEMINI_NEON_QUOTA_CONFIRMED=false`, and all 12 baseline/candidate `modelLadder` routes intact.
 
+---
+
+## 15. Phase 3C Final Preflight (18 Dec 2026)
+
+**Release Status**: **HOLD (awaiting explicit budget approval)** — zero paid inference calls, zero Firebase/credential mutations, no deploy, `ENABLE_PHASE3C_DIAGNOSTIC=false` (unset).
+
+- **Pricing corrected (`server/services/aiPrices.ts`)**: `gemini-3.1-pro` updated to `$2.00/$12.00` (≤200K) and `$4.00/$18.00` (>200K); `claude-haiku-5-5` tiered at `$0.10/$0.50` (≤100K) and `$0.50/$2.50` (>100K). Historical logged costs, subscriptions, and credit deductions unchanged.
+- **Retry & error hardening (`server/aiEngine/adapters.ts`, `server/routes/phase3cDiagnostic.routes.ts`)**: Disabled GoogleGenAI automatic retries (`retryOptions: { attempts: 1 }` and `maxRetries: 0`), exported `isPermanentQuotaOrBillingError` (402, `limit: 0`, free-tier limit, billing disabled, credit balance, auth, unavailable, `KEY_UNSET` non-retryable), and replaced raw provider error messages in diagnostic route with fixed `safeHttpErrorSummary` strings.
+- **Honest catalog labels (`server/aiEngine/types.ts`, `server/aiEngine/policies.ts`, `clinical_ai_benchmark_runner.ts`)**: Removed `confirmed_live` from `MODEL_CATALOG`; Gemini models now report `catalog_listed_inference_unverified` or `catalog_listed_paid_tier_only`.
+- **Dry-run report regenerated (`benchmark-results/latest-benchmark-report.{json,md}`, 47 calls, `isSpendingAuthorized: false`)**:
+  - Single run no retries: **₹162.15 ($1.8426)** (`₹52.49` baseline + `₹109.66` candidate)
+  - Single run + 1 retry/call: **₹324.30 ($3.6852)**
+  - Connectivity probes (13 models, 32 in / 16 out + Gemini thought reserve): **₹0.3228 ($0.0037)**
+  - **Total incl. 1 retry/call + probes: ₹324.62 ($3.6889)** (**₹0.38 headroom** vs proposed ₹325.00 cap)
+  - Runner runtime key access: OpenAI=`false`, Anthropic=`false`, Gemini=`true` (preview-server authenticated OpenAI/Anthropic model-list checks remain pending operator run).
+- **Verification**: `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_server_import_safety.ts` (**13/13**), all 8 clinical AI regression suites (**PASS**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
+
+
 

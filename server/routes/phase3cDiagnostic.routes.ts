@@ -138,6 +138,16 @@ function classifyHttpAuth(status: number): {
   };
 }
 
+/** Never echo raw provider error bodies — they may include key fragments, org IDs, or account info. */
+function safeHttpErrorSummary(status: number): string {
+  if (status === 401) return "HTTP 401: Authentication failed.";
+  if (status === 403) return "HTTP 403: Permission denied for model-list request.";
+  if (status === 404) return "HTTP 404: Provider model-list endpoint unavailable.";
+  if (status === 429) return "HTTP 429: Rate limit or quota exceeded.";
+  if (status >= 500 && status < 600) return `HTTP ${status}: Provider service error.`;
+  return `HTTP ${status}: Provider rejected read-only model-list request.`;
+}
+
 async function fetchJsonWithTimeout(
   fetchFn: typeof fetch,
   url: string,
@@ -231,7 +241,7 @@ async function checkOpenAi(
       httpStatus: status,
       totalModelsListed: ok ? ids.length : null,
       discoveredMatchingIds: matching,
-      errorSummary: ok ? null : String(json?.error?.message || `HTTP ${status}`).slice(0, 200),
+      errorSummary: ok ? null : safeHttpErrorSummary(status),
       models: targets.map((t) => {
         const listed = ok ? ids.includes(t.modelId) : null;
         return {
@@ -318,7 +328,7 @@ async function checkAnthropic(
       });
       lastStatus = status;
       if (status < 200 || status >= 300) {
-        lastErr = String(json?.error?.message || `HTTP ${status}`).slice(0, 200);
+        lastErr = safeHttpErrorSummary(status);
         break;
       }
       if (Array.isArray(json?.data)) {
@@ -437,7 +447,7 @@ async function checkGoogle(
       });
       lastStatus = status;
       if (status < 200 || status >= 300) {
-        lastErr = String(json?.error?.message || `HTTP ${status}`).slice(0, 200);
+        lastErr = safeHttpErrorSummary(status);
         break;
       }
       if (Array.isArray(json?.models)) {
