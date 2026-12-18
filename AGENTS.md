@@ -45,6 +45,21 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-18] — ErMate: Clinical AI Engine Phase 3C Isolated Execution Closure
+- **Isolated Child-Process Launcher (`server/aiEngine/isolatedBenchmarkLauncher.ts`, `server.ts`, `server/routes/phase3cDiagnostic.routes.ts`)**:
+  - Blocked in-process execution of `runIsolatedClinicalAiBenchmark()` when `globalThis.__ERMATE_EXPRESS_SERVER_ACTIVE__ === true` (set in `server.ts` immediately prior to `app.listen`).
+  - Added `buildIsolatedWorkerEnv()` (minimal allowlist: OS basics + `USD_INR_RATE` + `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY` only; drops Firebase, Stripe, Razorpay, Sarvam, session, and admin secrets), `buildWorkerArgs("dry_run")` (zero secret CLI args), atomic lockfile (`acquireBenchmarkLock`, `BenchmarkAlreadyRunningError`), and `launchIsolatedBenchmarkWorker()` (`spawn` with `shell: false`, timeout SIGKILL, sanitized summary extraction).
+  - Mounted `POST /api/internal/phase3c/isolated-worker-check` behind the exact same disabled-by-default (`ENABLE_PHASE3C_DIAGNOSTIC !== "true"` → `404` before `requireAuth`), non-production, verified-platform-admin-only gates; forces `dry_run` only (ignores client body) and returns `409 BENCHMARK_ALREADY_RUNNING` on concurrent execution.
+- **Runner Hardening & Reconciled Budget Ledger (`clinical_ai_benchmark_runner.ts`, `server/services/aiUsage.ts`)**:
+  - Added `getAiUsageSinkForTests()` so `runIsolatedClinicalAiBenchmark()` restores prior `AI_BENCHMARK_ISOLATED` env and `aiUsage` test sink cleanly in `finally`.
+  - Reconciled default budget cap from ₹500 to **`DEFAULT_PROPOSED_BUDGET_CAP_INR = 325`**; live mode requires an explicit positive cap verbatim.
+  - Fixed `preCallReservationInr` to be **retry-inclusive** (`basePreCallInr * (1 + maxRetriesPerCall)`), sharing **one unified cumulative `budgetLedger`** with upfront connectivity probe reservations (`₹0.3228`), all 4 clinical sections, and billable failed/incomplete calls.
+  - Added `spendAccounting` separating `estimated_price_table` spend from `reconciledProviderChargesInr: null`, plus `enforceableLimits` listing all 5 SDK output/reasoning limit shapes.
+  - Added CLI `--stdout-summary`, `--no-write-reports`, `--lock-managed-by-parent`, `--max-retries=<0..5>`, and CLI lock acquisition.
+- **Verification (zero paid inference calls; `ENABLE_PHASE3C_DIAGNOSTIC` unset; all 4 `AI_ENGINE_*_ENABLED` flags false; `production_baseline` intact)**:
+  - `verify_clinical_ai_phase3c_closure.ts`: **10/10**; `verify_clinical_ai_phase3c1.ts`: **10/10**; `verify_server_import_safety.ts`: **13/13**; `verify_clinical_ai_phase3a_closure.ts`: **7/7**; `verify_clinical_ai_phase3a.ts`: **11/11**; `verify_clinical_ai_phase2_residuals.ts`: **11/11**; `verify_clinical_ai_phase2_integration.ts`: **14/14**; `verify_clinical_ai_phase1c_residuals.ts`: **23/23**; `verify_clinical_ai_phase1c.ts`: **55/55**; `verify_clinical_ai_benchmark.ts`: **39/39**; `verify_clinical_ai_adversarial.ts`: **62/62**; `node guardAgainstGemini.js` (0 violations); `npx tsc --noEmit -p .` (exit 0); `npm run build` (exit 0).
+  - Regenerated dry-run report (`benchmark-results/latest-benchmark-report.{json,md}`): 47 planned calls, single run no retries **₹162.15**, w/ 1 retry **₹324.30**, probes **₹0.3228**, total w/ retry + probes **₹324.62** (**₹0.38 headroom** vs ₹325.00 cap).
+
 ### [2026-12-18] — ErMate: Clinical AI Engine Phase 3C Final Preflight
 - **Pricing Table Corrected (`server/services/aiPrices.ts`)**:
   - Updated `gemini-3.1-pro` base rate from `$1.25/$10.00` to verified official **`$2.00/$12.00`** per 1M tokens (≤200K input).

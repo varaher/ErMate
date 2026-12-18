@@ -28,6 +28,12 @@ import {
   isAstraBenchmarkApproved,
   isGeminiNeonQuotaConfirmed,
 } from "../aiEngine/policies.ts";
+import {
+  BenchmarkAlreadyRunningError,
+  launchIsolatedBenchmarkWorker,
+  type WorkerLaunchOptions,
+  type WorkerLaunchResult,
+} from "../aiEngine/isolatedBenchmarkLauncher.ts";
 
 const router = Router();
 const PROVIDER_TIMEOUT_MS = 8_000;
@@ -587,6 +593,66 @@ export function createPhase3cDiagnosticHandler(deps: Phase3cDiagnosticDeps = {})
   };
 }
 
+export interface IsolatedWorkerCheckDeps {
+  env?: NodeJS.ProcessEnv;
+  launchFn?: (opts: WorkerLaunchOptions) => Promise<WorkerLaunchResult>;
+  lockPath?: string;
+}
+
+export function createIsolatedWorkerCheckHandler(deps: IsolatedWorkerCheckDeps = {}) {
+  const env = deps.env || process.env;
+  const launchFn = deps.launchFn || launchIsolatedBenchmarkWorker;
+
+  return async (req: AuthRequest, res: Response) => {
+    // 1. Hard gate: disabled by default and never available in production
+    if (!isPhase3cDiagnosticEnabled(env)) {
+      return res.status(404).json({ error: "Not found" });
+    }
+
+    // 2. Platform-admin-only verification
+    if (!req.user || !isVerifiedPlatformAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: "Verified platform admin access required.",
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    // ALWAYS dry_run — ignores any client request body fields to prevent unauthorized live calls
+    try {
+      const result = await launchFn({
+        mode: "dry_run",
+        parentEnv: env,
+        ...(deps.lockPath ? { lockPath: deps.lockPath } : {}),
+      });
+      return res.status(result.ok ? 200 : 500).json({
+        success: result.ok,
+        checkedAt: new Date().toISOString(),
+        readOnly: true,
+        paidInferenceCallsMade: 0,
+        firestoreWritesMade: 0,
+        creditsCharged: 0,
+        worker: result,
+        note:
+          "Executed clinical_ai_benchmark_runner.ts inside a separate isolated child process in dry_run mode only. Parent Express environment and global telemetry sink were untouched.",
+      });
+    } catch (err: any) {
+      if (err instanceof BenchmarkAlreadyRunningError || err?.code === "BENCHMARK_ALREADY_RUNNING") {
+        return res.status(409).json({
+          success: false,
+          code: "BENCHMARK_ALREADY_RUNNING",
+          error: "Another benchmark execution is already running.",
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: "Failed to launch isolated benchmark worker.",
+      });
+    }
+  };
+}
+
 // Disabled-by-default gate runs BEFORE requireAuth so disabled/prod environments reveal zero auth surface
 router.get(
   "/provider-check",
@@ -598,6 +664,18 @@ router.get(
   },
   requireAuth,
   createPhase3cDiagnosticHandler()
+);
+
+router.post(
+  "/isolated-worker-check",
+  (req, res, next) => {
+    if (!isPhase3cDiagnosticEnabled()) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    return next();
+  },
+  requireAuth,
+  createIsolatedWorkerCheckHandler()
 );
 
 export default router;

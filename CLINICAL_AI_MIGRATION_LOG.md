@@ -435,5 +435,23 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
   - Runner runtime key access: OpenAI=`false`, Anthropic=`false`, Gemini=`true` (preview-server authenticated OpenAI/Anthropic model-list checks remain pending operator run).
 - **Verification**: `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_server_import_safety.ts` (**13/13**), all 8 clinical AI regression suites (**PASS**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
 
+---
 
+## 16. Phase 3C Isolated Execution Closure (18 Dec 2026)
 
+**Release Status**: **HOLD (isolated runtime ready; awaiting manual preview-server diagnostic check and explicit budget approval)** — zero paid inference calls, zero Firebase/credential mutations, no deploy, `ENABLE_PHASE3C_DIAGNOSTIC` unset/disabled.
+
+- **Isolated Child-Process Execution (`server/aiEngine/isolatedBenchmarkLauncher.ts`, `server.ts`, `server/routes/phase3cDiagnostic.routes.ts`)**:
+  - `server.ts` marks `globalThis.__ERMATE_EXPRESS_SERVER_ACTIVE__ = true` before `app.listen`; `runIsolatedClinicalAiBenchmark()` refuses direct in-process execution when active.
+  - `buildIsolatedWorkerEnv()` passes only safe OS basics (`PATH`, `HOME`, `TMPDIR`, `TEMP`, `TMP`, `LANG`, `LC_ALL`, `NODE_ENV`, `TZ`, `USD_INR_RATE`) plus `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`; drops Firebase, Stripe, Razorpay, Sarvam, session, and admin secrets.
+  - `buildWorkerArgs("dry_run")` passes zero secrets (`--stdout-summary --no-write-reports --lock-managed-by-parent --mode=single_model`); `launchIsolatedBenchmarkWorker()` uses `spawn` with `shell: false`, atomic lockfile (`acquireBenchmarkLock` / `BenchmarkAlreadyRunningError`), and timeout SIGKILL.
+  - `POST /api/internal/phase3c/isolated-worker-check` shares the disabled-by-default (`404` before `requireAuth`), non-production, verified-platform-admin-only gates; always runs `dry_run` and returns `409 BENCHMARK_ALREADY_RUNNING` if busy.
+- **Runner Isolation, Reconciled ₹325 Cap & Unified Budget Ledger (`clinical_ai_benchmark_runner.ts`, `server/services/aiUsage.ts`)**:
+  - Restores previous `AI_BENCHMARK_ISOLATED` env and `aiUsage` test sink (`getAiUsageSinkForTests()`) in `finally`.
+  - Reconciled default budget cap from ₹500 → **`DEFAULT_PROPOSED_BUDGET_CAP_INR = 325`**; live mode requires an explicit positive cap verbatim.
+  - `preCallReservationInr` is **retry-inclusive** (`basePreCallInr * (1 + maxRetriesPerCall)`); upfront connectivity probe reserve (`₹0.3228`), all 4 clinical sections, and billable failed/incomplete calls share one unified `budgetLedger`.
+  - Added `spendAccounting` separating `estimated_price_table` spend from `reconciledProviderChargesInr: null`, plus `enforceableLimits` covering all 5 SDK limit shapes.
+- **Dry-Run Report Regenerated (`benchmark-results/latest-benchmark-report.{json,md}`, 47 planned calls)**:
+  - Single run no retries: **₹162.15 ($1.8426)** | w/ 1 retry/call: **₹324.30 ($3.6852)** | Connectivity probes: **₹0.3228** | Total w/ 1 retry + probes: **₹324.62 ($3.6889)** (**₹0.38 headroom** vs ₹325.00 cap).
+- **Verification**: `verify_clinical_ai_phase3c_closure.ts` (**10/10**), `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_server_import_safety.ts` (**13/13**), `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `npm run build` (exit 0).
+- **Remaining Manual Step (requires `varahgrp@gmail.com` Firebase ID token in dev preview)**: Temporarily set `ENABLE_PHASE3C_DIAGNOSTIC=true` → call `GET /api/internal/phase3c/provider-check` and `POST /api/internal/phase3c/isolated-worker-check` → unset `ENABLE_PHASE3C_DIAGNOSTIC`.

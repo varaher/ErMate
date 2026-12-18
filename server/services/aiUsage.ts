@@ -140,6 +140,8 @@ let testSink: ((row: any, daily: any) => Promise<any>) | null = null;
 let warnedIsolatedDrop = false;
 /** Tests only: capture rows instead of writing to Firestore. */
 export function setAiUsageSinkForTests(fn: ((row: any, daily: any) => Promise<any>) | null) { testSink = fn; }
+/** Tests only: read current test sink so isolated runners can restore it cleanly. */
+export function getAiUsageSinkForTests(): ((row: any, daily: any) => Promise<any>) | null { return testSink; }
 
 /** True when running inside an isolated benchmark process where production Firestore telemetry is forbidden. */
 export function isBenchmarkTelemetryIsolated(): boolean {

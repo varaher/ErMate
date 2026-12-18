@@ -4247,6 +4247,7 @@ async function startServer() {
   });
 
 
+(globalThis as any).__ERMATE_EXPRESS_SERVER_ACTIVE__ = true;
 const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`[ErMate Server] Running on http://0.0.0.0:${PORT}`);
   });

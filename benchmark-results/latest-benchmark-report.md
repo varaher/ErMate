@@ -1,12 +1,12 @@
 # ErMate Phase 3C.1 — Isolated Clinical AI Benchmark Report
 
-- **Generated:** 2026-12-18T19:39:21.597Z
+- **Generated:** 2026-12-18T19:55:48.328Z
 - **Dry Run:** YES (zero paid API calls)
 - **Evaluation Mode:** `single_model`
 - **Policy Mode:** `candidate_modernized`
 - **Live Authorization:** `dry_run_default`
 - **Include Baseline Comparison:** YES
-- **Max Budget Cap:** ₹500.00 (USD/INR: 88)
+- **Max Budget Cap:** ₹325.00 (USD/INR: 88)
 - **Worst-Case Retry Allowance:** 1 retry per call (multiplier: 2x)
 - **Isolation:** `AI_BENCHMARK_ISOLATED=true`, Firestore writes=0, credits charged=0, prod aiUsage rows=0, real patient data=false
 
@@ -42,6 +42,25 @@
 | 3-Run Repeatability (with 1 worst-case retry/call) | ₹972.90 | $11.0557 |
 
 > **Reasoning & limit accounting:** OpenAI `output_tokens` already includes reasoning tokens within `enforcedMaxOutputTokens` (never double-counted). Google Gemini bills `thoughtTokens` separately, so an additional +50% thinking headroom (`reservedThoughtTokens`) is reserved on top of `enforcedMaxOutputTokens`. Input estimates include system prompt, synthetic source, and serialized provider-projected JSON schema.
+
+## Unified Cumulative Budget Ledger & Spend Reconciliation
+
+- **Authorized Cap:** ₹325.00 (retry multiplier: 2x)
+- **Connectivity Probe Reserve (Upfront):** ₹0.3228
+- **Clinical Call Reservations (Retry-Inclusive):** ₹0.0000
+- **Total Projected Committed:** ₹0.3228
+- **Remaining Headroom:** ₹324.6772
+- **Estimated Spend (`server/services/aiPrices.ts`):** ₹0.0000
+- **Reconciled Provider Charges:** `null (pending provider invoice export)`
+- **Note:** Estimated from server/services/aiPrices.ts price table; actual vendor invoice charges remain unreconciled until billing export.
+
+## Enforceable Provider Output & Reasoning Limits
+
+- `openai_responses`: max_output_tokens + reasoning: { effort } (maxRetries: 0)
+- `openai_chat_completions`: max_completion_tokens (maxRetries: 0)
+- `anthropic_messages`: max_tokens + output_config.effort (maxRetries: 0)
+- `google_interactions`: generation_config.max_output_tokens + generation_config.thinking_level (retryOptions.attempts: 1)
+- `google_generate_content`: maxOutputTokens + 50% reserved thoughtTokens headroom (retryOptions.attempts: 1)
 
 ## Evaluation Summary by Clinical Section
 

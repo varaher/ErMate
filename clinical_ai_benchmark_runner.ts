@@ -53,8 +53,22 @@ import type {
   ClinicalAiTaskId,
   PolicyMode,
 } from "./server/aiEngine/types.ts";
+import {
+  acquireBenchmarkLock,
+  BENCHMARK_SUMMARY_MARKERS,
+} from "./server/aiEngine/isolatedBenchmarkLauncher.ts";
 import { calculateProviderTokenCostInr, round4, usdToInrRate } from "./server/services/aiPrices.ts";
-import { setAiUsageSinkForTests } from "./server/services/aiUsage.ts";
+import { getAiUsageSinkForTests, setAiUsageSinkForTests } from "./server/services/aiUsage.ts";
+
+export const DEFAULT_PROPOSED_BUDGET_CAP_INR = 325;
+
+export const ENFORCEABLE_PROVIDER_LIMITS: Record<string, string> = {
+  openai_responses: "max_output_tokens + reasoning: { effort } (maxRetries: 0)",
+  openai_chat_completions: "max_completion_tokens (maxRetries: 0)",
+  anthropic_messages: "max_tokens + output_config.effort (maxRetries: 0)",
+  google_interactions: "generation_config.max_output_tokens + generation_config.thinking_level (retryOptions.attempts: 1)",
+  google_generate_content: "maxOutputTokens + 50% reserved thoughtTokens headroom (retryOptions.attempts: 1)",
+};
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -246,6 +260,39 @@ export interface BenchmarkBudgetScenarios {
   threeRunRepeatabilityWithRetriesUsd: number;
 }
 
+export interface BudgetLedgerEntry {
+  kind: "connectivity_probe_reserve" | "clinical_call";
+  section?: ClinicalSectionId;
+  taskId?: ClinicalAiTaskId;
+  fixtureId?: string;
+  modelId: string;
+  provider: ClinicalAiProvider;
+  runIndex?: number;
+  reservedInr: number;
+  actualEstimatedInr: number;
+  billableAttempts: number;
+  outcome: "reserved" | "completed" | "failed_or_incomplete" | "aborted_budget_exceeded";
+}
+
+export interface CumulativeBudgetLedger {
+  authorizedCapInr: number;
+  retryMultiplier: number;
+  reservedConnectivityProbesInr: number;
+  reservedCallsInr: number;
+  actualSpentInr: number;
+  totalProjectedInr: number;
+  remainingHeadroomInr: number;
+  costStatus: "estimated_price_table_not_reconciled";
+  entries: BudgetLedgerEntry[];
+}
+
+export interface SpendAccounting {
+  spendBasis: "estimated_price_table";
+  estimatedSpendInr: number;
+  reconciledProviderChargesInr: number | null;
+  reconciliationNote: string;
+}
+
 export interface BenchmarkReport {
   generatedAt: string;
   isolationMode: {
@@ -289,6 +336,9 @@ export interface BenchmarkReport {
     localTelemetryEventsCaptured: number;
   };
   budgetScenarios: BenchmarkBudgetScenarios;
+  budgetLedger: CumulativeBudgetLedger;
+  spendAccounting: SpendAccounting;
+  enforceableLimits: Record<string, string>;
   sectionSummary: BenchmarkSectionSummary[];
   plannedMatrix: PlannedCallSummaryRow[];
   records: BenchmarkAttemptRecord[];
@@ -688,6 +738,23 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push("");
   lines.push("> **Reasoning & limit accounting:** OpenAI `output_tokens` already includes reasoning tokens within `enforcedMaxOutputTokens` (never double-counted). Google Gemini bills `thoughtTokens` separately, so an additional +50% thinking headroom (`reservedThoughtTokens`) is reserved on top of `enforcedMaxOutputTokens`. Input estimates include system prompt, synthetic source, and serialized provider-projected JSON schema.");
   lines.push("");
+  lines.push("## Unified Cumulative Budget Ledger & Spend Reconciliation");
+  lines.push("");
+  lines.push(`- **Authorized Cap:** ₹${report.budgetLedger.authorizedCapInr.toFixed(2)} (retry multiplier: ${report.budgetLedger.retryMultiplier}x)`);
+  lines.push(`- **Connectivity Probe Reserve (Upfront):** ₹${report.budgetLedger.reservedConnectivityProbesInr.toFixed(4)}`);
+  lines.push(`- **Clinical Call Reservations (Retry-Inclusive):** ₹${report.budgetLedger.reservedCallsInr.toFixed(4)}`);
+  lines.push(`- **Total Projected Committed:** ₹${report.budgetLedger.totalProjectedInr.toFixed(4)}`);
+  lines.push(`- **Remaining Headroom:** ₹${report.budgetLedger.remainingHeadroomInr.toFixed(4)}`);
+  lines.push(`- **Estimated Spend (\`server/services/aiPrices.ts\`):** ₹${report.spendAccounting.estimatedSpendInr.toFixed(4)}`);
+  lines.push(`- **Reconciled Provider Charges:** \`${report.spendAccounting.reconciledProviderChargesInr === null ? "null (pending provider invoice export)" : `₹${report.spendAccounting.reconciledProviderChargesInr.toFixed(4)}`}\``);
+  lines.push(`- **Note:** ${report.spendAccounting.reconciliationNote}`);
+  lines.push("");
+  lines.push("## Enforceable Provider Output & Reasoning Limits");
+  lines.push("");
+  for (const [surface, spec] of Object.entries(report.enforceableLimits)) {
+    lines.push(`- \`${surface}\`: ${spec}`);
+  }
+  lines.push("");
   lines.push("## Evaluation Summary by Clinical Section");
   lines.push("");
   lines.push("| Section | Fixtures | Tasks | Planned Calls | Baseline Max (INR) | Candidate Max (INR) | Total Max No Retries (INR) | Total Max w/ Retries (INR) | Total Max w/ Retries (USD) |");
@@ -732,24 +799,34 @@ function buildMarkdownReport(report: BenchmarkReport): string {
 export async function runIsolatedClinicalAiBenchmark(
   options: BenchmarkRunnerOptions = {}
 ): Promise<BenchmarkReport> {
-  // Hard environment isolation before any execution
+  // Block accidental in-process execution inside the live Express application server
+  if ((globalThis as any).__ERMATE_EXPRESS_SERVER_ACTIVE__ === true) {
+    throw new Error(
+      "REFUSED: runIsolatedClinicalAiBenchmark cannot execute inside the Express server process. Use server/aiEngine/isolatedBenchmarkLauncher.ts to spawn an isolated child process."
+    );
+  }
+
+  // Save prior environment & telemetry sink and restore cleanly in finally
+  const prevIsolatedEnv = process.env.AI_BENCHMARK_ISOLATED;
+  const prevSink = getAiUsageSinkForTests();
   process.env.AI_BENCHMARK_ISOLATED = "true";
   const localTelemetryEvents: Array<{ row: any; daily: any }> = [];
   setAiUsageSinkForTests(async (row, daily) => {
     localTelemetryEvents.push({ row, daily });
   });
 
+  try {
   const requestedDryRun = options.dryRun !== false;
-  const maxBudgetInr =
+  const explicitPositiveBudget =
     typeof options.maxBudgetInr === "number" && Number.isFinite(options.maxBudgetInr) && options.maxBudgetInr > 0
       ? options.maxBudgetInr
-      : 500;
+      : null;
+  const maxBudgetInr = explicitPositiveBudget ?? DEFAULT_PROPOSED_BUDGET_CAP_INR;
   const liveAuthValid =
     !requestedDryRun &&
     options.liveAuthorized === true &&
     options.authorizationToken === "DR_NEERAJ_AUTHORIZED" &&
-    typeof options.maxBudgetInr === "number" &&
-    options.maxBudgetInr > 0;
+    explicitPositiveBudget !== null;
   const dryRun = requestedDryRun || !liveAuthValid;
   const liveAuthorizationStatus: BenchmarkReport["config"]["liveAuthorizationStatus"] = requestedDryRun
     ? "dry_run_default"
@@ -762,6 +839,7 @@ export async function runIsolatedClinicalAiBenchmark(
   const includeBaselineComparison = options.includeBaselineComparison !== false;
   const runsPerPair = Math.max(1, Math.min(10, Math.floor(options.runsPerPair ?? 1)));
   const maxRetriesPerCall = Math.max(0, Math.min(5, Math.floor(options.maxRetriesPerCall ?? 1)));
+  const retryMultiplier = 1 + maxRetriesPerCall;
   const keyCheck = options.providerKeyAvailable || defaultProviderKeyAvailable;
   const rate = usdToInrRate();
 
@@ -772,9 +850,66 @@ export async function runIsolatedClinicalAiBenchmark(
     return true;
   });
 
+  // Pre-compute unique planned models across all selected fixtures so tiny connectivity probes
+  // are reserved upfront in the SINGLE unified cumulative budget ledger.
+  const prePlannedUniqueModels = new Set<string>();
+  for (const fixture of fixtures) {
+    if (mode === "fallback_reliability") {
+      const groupPolicy = getTaskPolicy(fixture.taskId, policyMode);
+      for (const m of groupPolicy.modelLadder) prePlannedUniqueModels.add(m);
+    } else {
+      const candidateModels = fixture.candidateModels.filter((m) =>
+        options.modelFilter && options.modelFilter.length > 0 ? options.modelFilter.includes(m) : true
+      );
+      for (const m of candidateModels) prePlannedUniqueModels.add(m);
+      if (includeBaselineComparison && policyMode !== "production_baseline") {
+        const baselineModels = fixture.baselineModels.filter((m) =>
+          options.modelFilter && options.modelFilter.length > 0 ? options.modelFilter.includes(m) : true
+        );
+        for (const m of baselineModels) prePlannedUniqueModels.add(m);
+      }
+    }
+  }
+
+  const probeLedgerEntries: BudgetLedgerEntry[] = [];
+  let reservedConnectivityProbesInr = 0;
+  for (const modelId of prePlannedUniqueModels) {
+    const spec = MODEL_CATALOG[modelId];
+    const provider: ClinicalAiProvider = spec?.provider || "openai";
+    const probePriced = calculateProviderTokenCostInr({
+      provider,
+      model: modelId,
+      inputTokens: 32,
+      outputTokens: 16,
+      thoughtTokens: provider === "google" ? 16 : 0,
+    });
+    reservedConnectivityProbesInr = round4(reservedConnectivityProbesInr + probePriced.costInr);
+    probeLedgerEntries.push({
+      kind: "connectivity_probe_reserve",
+      modelId,
+      provider,
+      reservedInr: probePriced.costInr,
+      actualEstimatedInr: 0,
+      billableAttempts: 0,
+      outcome: "reserved",
+    });
+  }
+
+  const budgetLedger: CumulativeBudgetLedger = {
+    authorizedCapInr: maxBudgetInr,
+    retryMultiplier,
+    reservedConnectivityProbesInr,
+    reservedCallsInr: 0,
+    actualSpentInr: 0,
+    totalProjectedInr: reservedConnectivityProbesInr,
+    remainingHeadroomInr: round4(maxBudgetInr - reservedConnectivityProbesInr),
+    costStatus: "estimated_price_table_not_reconciled",
+    entries: [...probeLedgerEntries],
+  };
+
   const records: BenchmarkAttemptRecord[] = [];
   const plannedMap = new Map<string, PlannedCallSummaryRow>();
-  let cumulativeProjectedSpendInr = 0;
+  let cumulativeProjectedSpendInr = reservedConnectivityProbesInr;
   let actualSpendInr = 0;
   let totalPlannedCalls = 0;
   let totalExecutedCalls = 0;
@@ -916,10 +1051,13 @@ export async function runIsolatedClinicalAiBenchmark(
         continue;
       }
 
-      const preCallReservationInr =
+      // Retry-inclusive pre-call reservation (reserves worst-case initial + retries expenditure).
+      // In fallback_reliability mode, basePreCallInr already sums the entire fallback ladder.
+      const basePreCallInr =
         mode === "fallback_reliability" && typeof target.ladderReservationInr === "number"
           ? target.ladderReservationInr
           : estMaxCostInrPerCall;
+      const preCallReservationInr = round4(basePreCallInr * retryMultiplier);
 
       for (let runIndex = 1; runIndex <= runsPerPair; runIndex++) {
         totalPlannedCalls += 1;
@@ -1046,9 +1184,23 @@ export async function runIsolatedClinicalAiBenchmark(
           continue;
         }
 
-        // Hard pre-request spending cap check (reserves full ladder cost in fallback_reliability mode)
-        if (cumulativeProjectedSpendInr + preCallReservationInr > maxBudgetInr) {
+        // Hard pre-request spending cap check against unified cumulative budget ledger
+        // (includes upfront connectivity probe reserve + retry-inclusive reservations)
+        if (round4(cumulativeProjectedSpendInr + preCallReservationInr) > maxBudgetInr) {
           totalBudgetExceeded += 1;
+          budgetLedger.entries.push({
+            kind: "clinical_call",
+            section: taskIdToClinicalSection(fixture.taskId),
+            taskId: fixture.taskId,
+            fixtureId: fixture.id,
+            modelId,
+            provider,
+            runIndex,
+            reservedInr: preCallReservationInr,
+            actualEstimatedInr: 0,
+            billableAttempts: 0,
+            outcome: "aborted_budget_exceeded",
+          });
           records.push({
             ...baseRecord,
             status: "budget_exceeded",
@@ -1084,6 +1236,23 @@ export async function runIsolatedClinicalAiBenchmark(
         }
 
         cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr + preCallReservationInr);
+        budgetLedger.reservedCallsInr = round4(budgetLedger.reservedCallsInr + preCallReservationInr);
+        budgetLedger.totalProjectedInr = cumulativeProjectedSpendInr;
+        budgetLedger.remainingHeadroomInr = round4(maxBudgetInr - cumulativeProjectedSpendInr);
+        const callLedgerEntry: BudgetLedgerEntry = {
+          kind: "clinical_call",
+          section: taskIdToClinicalSection(fixture.taskId),
+          taskId: fixture.taskId,
+          fixtureId: fixture.id,
+          modelId,
+          provider,
+          runIndex,
+          reservedInr: preCallReservationInr,
+          actualEstimatedInr: 0,
+          billableAttempts: 0,
+          outcome: "reserved",
+        };
+        budgetLedger.entries.push(callLedgerEntry);
         totalExecutedCalls += 1;
 
         const startedAt = Date.now();
@@ -1122,6 +1291,10 @@ export async function runIsolatedClinicalAiBenchmark(
           aiRes.attempts.reduce((s, a) => s + (a.estimatedCostInr || 0), 0)
         );
         actualSpendInr = round4(actualSpendInr + callActualCost);
+        budgetLedger.actualSpentInr = actualSpendInr;
+        callLedgerEntry.actualEstimatedInr = callActualCost;
+        callLedgerEntry.billableAttempts = aiRes.attempts.filter((a) => (a.estimatedCostInr || 0) > 0 || (a.inputTokens || 0) > 0 || (a.outputTokens || 0) > 0).length;
+        callLedgerEntry.outcome = aiRes.ok && aiRes.data ? "completed" : "failed_or_incomplete";
 
         if (!aiRes.ok || !aiRes.data) {
           const status = classifyErrorStatus(
@@ -1237,23 +1410,8 @@ export async function runIsolatedClinicalAiBenchmark(
   );
   const maxEstimatedExpenditureUsd = round4(maxEstimatedExpenditureInr / rate);
 
-  const uniqueModelIds = Array.from(new Set(plannedMatrix.map((r) => r.modelId)));
-  const estimatedConnectivityProbeCostInr = round4(
-    uniqueModelIds.reduce((sum, modelId) => {
-      const spec = MODEL_CATALOG[modelId];
-      const provider: ClinicalAiProvider = spec?.provider || "openai";
-      const probePriced = calculateProviderTokenCostInr({
-        provider,
-        model: modelId,
-        inputTokens: 32,
-        outputTokens: 16,
-        thoughtTokens: provider === "google" ? 16 : 0,
-      });
-      return sum + probePriced.costInr;
-    }, 0)
-  );
-  const proposedBudgetCapInr = 325;
-  const retryMultiplier = 1 + maxRetriesPerCall;
+  const estimatedConnectivityProbeCostInr = reservedConnectivityProbesInr;
+  const proposedBudgetCapInr = DEFAULT_PROPOSED_BUDGET_CAP_INR;
   const singleRunNoRetriesInr = round4(maxEstimatedExpenditureInr / runsPerPair);
   const singleRunWithRetriesInr = round4(singleRunNoRetriesInr * retryMultiplier);
   const singleRunWithRetriesAndProbesInr = round4(
@@ -1342,6 +1500,7 @@ export async function runIsolatedClinicalAiBenchmark(
     };
   });
 
+  const uniqueModelIds = Array.from(new Set(plannedMatrix.map((r) => r.modelId)));
   const modelAvailabilityNotes = uniqueModelIds.map((modelId) => {
     const spec = MODEL_CATALOG[modelId];
     const provider: ClinicalAiProvider = spec?.provider || "openai";
@@ -1415,6 +1574,15 @@ export async function runIsolatedClinicalAiBenchmark(
       localTelemetryEventsCaptured: localTelemetryEvents.length,
     },
     budgetScenarios,
+    budgetLedger,
+    spendAccounting: {
+      spendBasis: "estimated_price_table",
+      estimatedSpendInr: round4(actualSpendInr),
+      reconciledProviderChargesInr: null,
+      reconciliationNote:
+        "Estimated from server/services/aiPrices.ts price table; actual vendor invoice charges remain unreconciled until billing export.",
+    },
+    enforceableLimits: { ...ENFORCEABLE_PROVIDER_LIMITS },
     sectionSummary,
     plannedMatrix,
     records,
@@ -1433,12 +1601,28 @@ export async function runIsolatedClinicalAiBenchmark(
   }
 
   return report;
+  } finally {
+    if (prevIsolatedEnv === undefined) {
+      delete process.env.AI_BENCHMARK_ISOLATED;
+    } else {
+      process.env.AI_BENCHMARK_ISOLATED = prevIsolatedEnv;
+    }
+    setAiUsageSinkForTests(prevSink);
+  }
 }
 
 // ── CLI Entrypoint (dry-run by default!) ──────────────────────────────────────
 
-function parseCliArgs(argv: string[]): BenchmarkRunnerOptions {
+interface ParsedCliArgs {
+  opts: BenchmarkRunnerOptions;
+  stdoutSummary: boolean;
+  lockManagedByParent: boolean;
+}
+
+function parseCliArgs(argv: string[]): ParsedCliArgs {
   const opts: BenchmarkRunnerOptions = { dryRun: true };
+  let stdoutSummary = false;
+  let lockManagedByParent = false;
   for (const arg of argv) {
     if (arg === "--live") opts.dryRun = false;
     else if (arg === "--confirm-live=DR_NEERAJ_AUTHORIZED") {
@@ -1447,6 +1631,9 @@ function parseCliArgs(argv: string[]): BenchmarkRunnerOptions {
     } else if (arg.startsWith("--authorize-budget-inr=")) {
       const val = Number(arg.split("=")[1]);
       if (Number.isFinite(val) && val > 0) opts.maxBudgetInr = val;
+    } else if (arg.startsWith("--max-retries=")) {
+      const r = Number(arg.split("=")[1]);
+      if (Number.isFinite(r) && r >= 0 && r <= 5) opts.maxRetriesPerCall = Math.floor(r);
     } else if (arg === "--mode=fallback_reliability") opts.mode = "fallback_reliability";
     else if (arg === "--mode=single_model") opts.mode = "single_model";
     else if (arg.startsWith("--runs=")) {
@@ -1454,25 +1641,71 @@ function parseCliArgs(argv: string[]): BenchmarkRunnerOptions {
       if (Number.isFinite(n) && n >= 1) opts.runsPerPair = n;
     } else if (arg.startsWith("--output-dir=")) {
       opts.outputDir = arg.split("=")[1];
+    } else if (arg === "--stdout-summary") {
+      stdoutSummary = true;
+    } else if (arg === "--no-write-reports") {
+      opts.writeReports = false;
+    } else if (arg === "--lock-managed-by-parent") {
+      lockManagedByParent = true;
     }
   }
-  return opts;
+  return { opts, stdoutSummary, lockManagedByParent };
 }
 
 const isDirectEntry =
   typeof process.argv[1] === "string" && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
 
 if (isDirectEntry) {
-  const opts = parseCliArgs(process.argv.slice(2));
+  const { opts, stdoutSummary, lockManagedByParent } = parseCliArgs(process.argv.slice(2));
+  const lock = lockManagedByParent ? null : acquireBenchmarkLock(opts.dryRun === false ? "cli_live" : "cli_dry_run");
   runIsolatedClinicalAiBenchmark(opts)
     .then((report) => {
-      console.log(buildMarkdownReport(report));
-      console.log(
-        `[benchmark-runner] Saved JSON & Markdown reports to ${resolve(opts.outputDir || "benchmark-results")}`
-      );
+      if (stdoutSummary) {
+        const sanitized = {
+          dryRun: report.config.dryRun,
+          liveAuthorizationStatus: report.config.liveAuthorizationStatus,
+          providerRuntimeAccess: {
+            openaiKeyPresent: report.providerRuntimeAccess.openaiKeyPresent,
+            anthropicKeyPresent: report.providerRuntimeAccess.anthropicKeyPresent,
+            geminiKeyPresent: report.providerRuntimeAccess.geminiKeyPresent,
+          },
+          totals: {
+            totalPlannedCalls: report.totals.totalPlannedCalls,
+            totalExecutedCalls: report.totals.totalExecutedCalls,
+            actualExpenditureInr: report.totals.actualExpenditureInr,
+          },
+          budgetLedger: {
+            authorizedCapInr: report.budgetLedger.authorizedCapInr,
+            reservedConnectivityProbesInr: report.budgetLedger.reservedConnectivityProbesInr,
+            reservedCallsInr: report.budgetLedger.reservedCallsInr,
+            totalProjectedInr: report.budgetLedger.totalProjectedInr,
+            remainingHeadroomInr: report.budgetLedger.remainingHeadroomInr,
+            costStatus: report.budgetLedger.costStatus,
+          },
+          spendAccounting: {
+            spendBasis: report.spendAccounting.spendBasis,
+            estimatedSpendInr: report.spendAccounting.estimatedSpendInr,
+            reconciledProviderChargesInr: report.spendAccounting.reconciledProviderChargesInr,
+          },
+          enforceableLimits: report.enforceableLimits,
+        };
+        console.log(BENCHMARK_SUMMARY_MARKERS.start);
+        console.log(JSON.stringify(sanitized));
+        console.log(BENCHMARK_SUMMARY_MARKERS.end);
+      } else {
+        console.log(buildMarkdownReport(report));
+        if (opts.writeReports !== false) {
+          console.log(
+            `[benchmark-runner] Saved JSON & Markdown reports to ${resolve(opts.outputDir || "benchmark-results")}`
+          );
+        }
+      }
     })
     .catch((err) => {
-      console.error("[benchmark-runner] Failed:", err);
-      process.exit(1);
+      console.error("[benchmark-runner] Failed:", err?.message || "Unknown error");
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      lock?.release();
     });
 }
