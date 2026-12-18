@@ -11,6 +11,7 @@
  */
 import { auth } from "../firebase";
 import type { ClinicalCase } from "../types";
+import { clearClientOperationId, createIdempotentHeaders } from "./operationId";
 
 const text = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
@@ -60,16 +61,24 @@ export async function withCaseSummaryHpi<T extends ClinicalCase>(
   const token = await getToken().catch(() => null);
   if (!token) return { case: c, changed: false, reason: "not signed in" };
 
+  const payload = hpiInputFromCase(c);
+  const opScope = `hpi_from_case_${c.id || "draft"}`;
+  const { headers: idemHeaders, operationId } = createIdempotentHeaders(opScope, payload, {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${token}`,
+  });
+
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8000);
   try {
     const res = await (opts.fetchImpl || fetch)("/api/case-sheet/hpi-from-case", {
       method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(hpiInputFromCase(c)),
+      headers: idemHeaders,
+      body: JSON.stringify({ ...payload, requestId: operationId }),
       signal: ctrl.signal,
     });
     const data: any = await res.json().catch(() => ({}));
+    if (res.ok) clearClientOperationId(opScope);
     const hpi = text(data?.hpi);
     if (!res.ok || !hpi) return { case: c, changed: false, reason: data?.reason || data?.error || "no HPI returned" };
     if (hpi === text(c.sampleHistory?.hpi)) return { case: c, changed: false, reason: "unchanged" };

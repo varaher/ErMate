@@ -5,7 +5,7 @@
  * "start a case in bed 11", or simply begin dictating about "patient number 11".
  * An occupied bed is never re-used here; callers still check occupancy first.
  */
-import type { MatePatientReference } from "./mateInterpretationTypes";
+import type { MatePatientReference } from "./mateInterpretationTypes.ts";
 
 const NEW_CASE_PATTERN =
   /\b(?:(?:new|fresh)\s+(?:patient|pt|case|intake|arrival|admission)|(?:start|create|begin|register)\s+(?:a\s+|an\s+)?(?:new\s+)?(?:patient|pt|case)|patient\s+just\s+arrived|admit(?:ted)?\s+a?\s*new\s+(?:patient|pt))\b/i;

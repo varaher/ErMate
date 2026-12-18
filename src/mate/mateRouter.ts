@@ -1,6 +1,6 @@
-import type { ClinicalCase } from "../types";
-import type { MateIntent, MatePreviewResult } from "./mateContracts";
-import { matePediatricRoute } from "./mateContracts";
+import type { ClinicalCase } from "../types.ts";
+import type { MateIntent, MatePreviewResult } from "./mateContracts.ts";
+import { matePediatricRoute } from "./mateContracts.ts";
 
 export interface MateRouterInput {
   text: string;

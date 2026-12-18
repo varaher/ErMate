@@ -16,10 +16,10 @@
  * 3. Never writes to Firestore or mutates ClinicalCase.
  */
 
-import type { ClinicalCase } from "../types";
-import type { MatePatientReference } from "./mateInterpretationTypes";
-import { resolveMateCaseReference } from "./mateCaseResolver";
-import { resolveMateCaseByDisplayId } from "./mateCaseDisplayResolver";
+import type { ClinicalCase } from "../types.ts";
+import type { MatePatientReference } from "./mateInterpretationTypes.ts";
+import { resolveMateCaseReference } from "./mateCaseResolver.ts";
+import { resolveMateCaseByDisplayId } from "./mateCaseDisplayResolver.ts";
 
 export interface ResolvedPatientResult {
   status: "RESOLVED" | "AMBIGUOUS" | "NOT_FOUND" | "NO_REFERENCE";

@@ -1,8 +1,8 @@
-import type { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 import {
   normalizeMateBedId,
   isValidMateBedLocation,
-} from "./mateBedModel";
+} from "./mateBedModel.ts";
 
 /**
  * MATE Case Reference Resolver

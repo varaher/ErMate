@@ -6,8 +6,8 @@
 // PDF, booklet, plain text, clipboard, and WhatsApp output derives from
 // the canonical HandoverTableRow shape produced here.
 
-import type { ClinicalCase, InvestigationItem, PatientDemographics, QuickPastePatient } from "../types";
-import { computeCriticalAlerts } from "./criticalAlerts";
+import type { ClinicalCase, InvestigationItem, PatientDemographics, QuickPastePatient } from "../types.ts";
+import { computeCriticalAlerts } from "./criticalAlerts.ts";
 import {
   abcdeFrom,
   allergyFrom,
@@ -31,7 +31,7 @@ import {
   splitFragments,
   splitLegacyAssessment,
   withImplausibleVitals,
-} from "./handoverAssessment";
+} from "./handoverAssessment.ts";
 import {
   buildCanonicalInvestigations,
   buildQuickPasteDone,
@@ -43,7 +43,7 @@ import {
   mergeFindingLines,
   readCasePlan,
   readInitialAssessment,
-} from "./handoverModel";
+} from "./handoverModel.ts";
 
 export interface HandoverTableRow {
   id: string;

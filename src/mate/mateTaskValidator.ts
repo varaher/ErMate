@@ -17,9 +17,9 @@
  * 3. Never allows untrusted internal UUID override.
  */
 
-import type { MatePlannedTask, MatePlannedTaskType, MateTaskAccessMode } from "./mateInterpretationTypes";
-import type { MateTask, MateActionCapability } from "./mateContracts";
-import { createMateTask } from "./mateContracts";
+import type { MatePlannedTask, MatePlannedTaskType, MateTaskAccessMode } from "./mateInterpretationTypes.ts";
+import type { MateTask, MateActionCapability } from "./mateContracts.ts";
+import { createMateTask } from "./mateContracts.ts";
 
 export const ALLOWED_TASK_TYPES = new Set<MatePlannedTaskType>([
   "ER_OVERVIEW",

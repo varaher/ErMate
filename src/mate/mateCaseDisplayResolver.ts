@@ -11,7 +11,7 @@
  * 3. Never chooses between multiple matches silently (fails closed with AMBIGUOUS).
  */
 
-import { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 export interface MateDisplayIdResolution {
   status: "RESOLVED" | "NOT_FOUND" | "AMBIGUOUS";

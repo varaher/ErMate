@@ -8,6 +8,7 @@ import { generateInternalCaseId } from "../utils/caseIdentity";
 import { authenticatedFetch } from "../services/authenticatedFetch";
 import { setCriticalFlag } from "../utils/criticalOps";
 import { buildQuickCaseFieldsFromSheet } from "../mate/quicksheetcase";
+import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
 
 /** Longest outside record accepted in one import (about 10,000 words). */
 export const MAX_IMPORT_CHARS = 60000;
@@ -187,11 +188,19 @@ export default function QuickDischargeIntake({
     setStatus("processing");
     setError(null);
 
+    const opScope = "quick_discharge_scribe_extract";
+    const { headers: idemHeaders, operationId } = createIdempotentHeaders(
+      opScope,
+      { rawText, keepSource },
+      { "Content-Type": "application/json" }
+    );
+
     try {
       const response = await authenticatedFetch("/api/scribe-extract", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: idemHeaders,
         body: JSON.stringify({
+          requestId: operationId,
           dictation: rawText,
           transcript: rawText,
           userEmail: currentUserEmail,
@@ -199,7 +208,10 @@ export default function QuickDischargeIntake({
         }),
       });
 
-          if (!response.ok) {
+      if (!response.ok) {
+        if (response.status >= 400 && response.status < 500 && response.status !== 409 && response.status !== 429) {
+          clearClientOperationId(opScope);
+        }
         throw new Error(
           `Clinical extraction failed (HTTP ${response.status}).`
         );
@@ -210,6 +222,8 @@ export default function QuickDischargeIntake({
       if (!resData.success && !resData.data && !resData.extracted) {
         throw new Error(resData.error || "Extraction failed.");
       }
+
+      clearClientOperationId(opScope);
 
       // The privacy step swaps dates for "[Day N]" before the AI sees the text: put the real dates back.
       const ext = restoreDayMarkersDeep(resData.data || resData.extracted || {}, rawText);

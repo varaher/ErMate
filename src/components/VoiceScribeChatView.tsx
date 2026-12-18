@@ -71,6 +71,7 @@ import { hasExplicitPatientReference, isFocusAuthorized, isImplicitPatientRefere
 import { detectPatientAnnouncement, detectExplicitNewCaseIntent, bedFromUnmatchedReference, shouldStartCaseForVacantBed, groundPatientReference, isLongClinicalPaste, looksLikeFullCaseSheet, shouldHoldPastedSheet, classifyPendingSheetReply } from "../mate/mateNewCaseIntent";
 import { computeCensusOrientation, formatErOverviewMessage } from "../mate/mateOrientation";
 import { authenticatedFetch } from "../services/authenticatedFetch";
+import { createIdempotentHeaders, clearClientOperationId } from "../utils/operationId";
 import { splitEdits, applyEdits, editableFields, diffEdits, collectEditedPaths, isChildCapture, getRows, diffRowEdits, ROW_LISTS, EDITS_KEY, type EditRow } from "../lib/extractionedits";
 
 type ChatMode = "dictation" | "discuss";
@@ -2058,21 +2059,29 @@ export default function VoiceScribeChatView({
           const standaloneTimeout = setTimeout(() => standaloneController.abort(), 30000);
           try {
             // Fresh extraction of the pasted text only: no case, no chat history, so nothing from an open patient can mix in.
+            const standaloneBody = {
+              userInput: dischargeRoute.clinicalText,
+              caseId: null,
+              caseData: {},
+              patientAgeYears: null,
+              caseContext: {},
+              messages: [],
+            };
+            const standaloneIdemp = createIdempotentHeaders("scribe_chat_standalone", standaloneBody);
             const res = await authenticatedFetch("/api/scribe-chat", {
               method: "POST",
-              headers: { "Content-Type": "application/json" },
+              headers: { "Content-Type": "application/json", ...standaloneIdemp.headers },
               signal: standaloneController.signal,
-              body: JSON.stringify({
-                userInput: dischargeRoute.clinicalText,
-                caseId: null,
-                caseData: {},
-                patientAgeYears: null,
-                caseContext: {},
-                messages: [],
-              }),
+              body: JSON.stringify({ ...standaloneBody, requestId: standaloneIdemp.operationId }),
             });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data?.error || "Request failed");
+            if (!res.ok) {
+              if (res.status !== 500 && res.status !== 502 && res.status !== 503 && res.status !== 504) {
+                clearClientOperationId("scribe_chat_standalone");
+              }
+              throw new Error(data?.error || "Request failed");
+            }
+            clearClientOperationId("scribe_chat_standalone");
             if (sessionContextGenerationRef.current !== dischargeGen) return;
             const rawFields = data.unappliedExtraction || data.updatedCaseSheetFields || data.extractedFields || {};
             const draftFields: any = restoreDayMarkersDeep(applyPastedSheetSections(mergePastedSheetIntoExtraction({ ...rawFields }, dischargeRoute.clinicalText), dischargeRoute.clinicalText), dischargeRoute.clinicalText);
@@ -2594,10 +2603,24 @@ export default function VoiceScribeChatView({
       // A pasted case sheet / long note is clinical content, not a command: skip the interpreter
       // (two slow model calls that can only misroute it) and go straight to extraction.
       const skipInterpreter = isLongClinicalPaste(trimmed, planMateConversation(trimmed).mayContainClinicalUpdate);
-      const serverInterp = skipInterpreter
+      const serverInterp: import("../mate/mateInterpreterClient").InterpretWithServerResult = skipInterpreter
         ? { success: false, data: { conversationalReply: "", tasks: [], needsClarification: false, confidence: "LOW" as const } }
         : await interpretWithServer({
         utterance: trimmed,
+        inUseCaseId: inUseCaseId || null,
+        focusCaseId: focusCaseIdRef.current || null,
+        caseWorkspaceId: typeof (activeCase as any)?.hospitalId === "string" ? (activeCase as any).hospitalId : null,
+        expectedCaseRevision: (activeCase as any)?.revision ?? null,
+        expectedUpdatedAt: typeof (activeCase as any)?.updatedAt === "string" ? (activeCase as any).updatedAt : null,
+        isNewDraft: Boolean(!inUseCaseId || /^draft-/i.test(String(inUseCaseId))),
+        contextGeneration: sessionContextGenerationRef.current,
+        conversationId: activeSessionId || "mate-conv",
+        censusCases: activeCensusCases.map((c) => ({
+          id: c.id,
+          bedNo: c.bedNo || null,
+          displayId: c.displayId || null,
+          patient: c.patient ? { bedNumber: (c.patient as any).bedNumber || c.bedNo || null } : undefined,
+        })),
         conversationContext: {
           lastReferencedBed: lastReferencedBedRef.current,
           lastReferencedDisplayId: lastReferencedDisplayIdRef.current,
@@ -2649,8 +2672,44 @@ export default function VoiceScribeChatView({
         return;
       }
 
+      if (serverInterp.isPolicyBlocked || serverInterp.isStaleContext) {
+        setInputText("");
+        if (serverInterp.mateContract?.heldUpdate?.text) {
+          pendingUnreferencedUpdateRef.current = appendHeldUpdate(
+            pendingUnreferencedUpdateRef.current,
+            serverInterp.mateContract.heldUpdate.text,
+            sessionContextGenerationRef.current
+          );
+        }
+        const blockedReply =
+          serverInterp.data?.conversationalReply ||
+          serverInterp.errorMessage ||
+          (serverInterp.isStaleContext
+            ? "This patient chart changed on another screen. Please refresh before applying changes."
+            : "This action is not permitted in your active workspace.");
+        postPair(trimmed, blockedReply);
+        return;
+      }
+
       if (serverInterp.success && serverInterp.data) {
         const interp = serverInterp.data;
+        const mateContract = serverInterp.mateContract || null;
+
+        // Server-authoritative MATE contract enforcement (Stage 0 hold, disambiguation, confirmation)
+        if (mateContract && mateContract.writeAuthorization?.authorized === false) {
+          if (mateContract.heldUpdate?.text) {
+            holdForPatient(mateContract.heldUpdate.text);
+          } else {
+            setInputText("");
+            postPair(
+              trimmed,
+              mateContract.writeAuthorization.clarificationQuestion ||
+                interp.clarificationQuestion ||
+                WHICH_PATIENT_QUESTION
+            );
+          }
+          return;
+        }
 
         // A. Explicit Clarification needed
         // Never hold clinical dictation hostage to a "which bed?" question: identity ambiguity
@@ -2817,6 +2876,10 @@ export default function VoiceScribeChatView({
         // Stage 0 safety net: the interpreter decided this is a clinical write but the doctor named no patient.
         if (hasClinicalDoc && !focusAuthorized && isImplicitPatientReference(groundedRef)) {
           holdForPatient(trimmed);
+          return;
+        }
+        if (hasClinicalDoc && mateContract && mateContract.writeAuthorization?.authorized === false) {
+          holdForPatient(mateContract.heldUpdate?.text || trimmed);
           return;
         }
         const navTask = validatedTasks.find(t => t.mateTask?.capability === "case.navigate" && t.sanitizedPlannedTask?.section);
@@ -3140,22 +3203,27 @@ export default function VoiceScribeChatView({
       } else {
         // ── DICTATION MODE — GPT-4o-mini extraction (parallel) + Claude
         // Sonnet reasoning, via /api/scribe-chat. Bounded 30s timeout.
+        const dictationBody = {
+          userInput: trimmed,
+          caseId: activeCaseId,
+          caseData: caseData || {},
+          patientAgeYears: caseData?.patient?.age ?? null,
+          caseContext: caseData || {},
+          messages: messages,
+        };
+        const dictationIdemp = createIdempotentHeaders("scribe_chat", {
+          userInput: trimmed,
+          caseId: activeCaseId,
+        });
         const dictationController = new AbortController();
         const dictationTimeoutId = setTimeout(() => dictationController.abort(), 30000);
         let res: Response;
         try {
           res = await authenticatedFetch("/api/scribe-chat", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...dictationIdemp.headers },
             signal: dictationController.signal,
-            body: JSON.stringify({
-              userInput: trimmed,
-              caseId: activeCaseId,
-              caseData: caseData || {},
-              patientAgeYears: caseData?.patient?.age ?? null,
-              caseContext: caseData || {},
-              messages: messages,
-            }),
+            body: JSON.stringify({ ...dictationBody, requestId: dictationIdemp.operationId }),
           });
         } finally {
           clearTimeout(dictationTimeoutId);
@@ -3166,7 +3234,13 @@ export default function VoiceScribeChatView({
           console.warn("[VoiceScribeChatView] Stale scribe extraction response dropped due to generation mismatch.");
           return;
         }
-        if (!res.ok) throw new Error(data.error || "Request failed");
+        if (!res.ok) {
+          if (res.status !== 500 && res.status !== 502 && res.status !== 503 && res.status !== 504) {
+            clearClientOperationId("scribe_chat");
+          }
+          throw new Error(data.error || "Request failed");
+        }
+        clearClientOperationId("scribe_chat");
 
         const replyText = data.reply || data.aiReply || data.summary || "Processed case details.";
         const rawFieldsToExtract = data.unappliedExtraction || data.updatedCaseSheetFields || data.extractedFields;

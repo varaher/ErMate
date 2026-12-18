@@ -12,8 +12,8 @@
  *  - nothing is open and nothing was mentioned recently, so the dictation can only be a new patient.
  * Dictation that names a bed or case never comes here.
  */
-import { detectExplicitNewCaseIntent, detectPatientAnnouncement, classifyPendingSheetReply, type PendingSheetReply } from "./mateNewCaseIntent";
-import { hasExplicitPatientReference } from "./mateWriteTargetGate";
+import { detectExplicitNewCaseIntent, detectPatientAnnouncement, classifyPendingSheetReply, type PendingSheetReply } from "./mateNewCaseIntent.ts";
+import { hasExplicitPatientReference } from "./mateWriteTargetGate.ts";
 
 export const WHICH_BED_QUESTION =
   'Which bed is this new patient in? Say "Bed 9" or "9A", or say "any bed" and I will pick the next free one. Nothing has been saved.';

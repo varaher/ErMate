@@ -10,7 +10,7 @@
  * 3. Read vs Operational vs Write modes are strictly categorized.
  */
 
-import { MateAccessMode } from "./mateContracts";
+import { MateAccessMode } from "./mateContracts.ts";
 
 export type MateCapabilityCategory = "navigation" | "case" | "section";
 

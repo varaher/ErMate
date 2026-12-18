@@ -7,7 +7,7 @@
  */
 
 import { useSyncExternalStore } from "react";
-import type { MateEvent } from "../utils/mateEventEngine";
+import type { MateEvent } from "../utils/mateEventEngine.ts";
 
 export interface MateEventActions {
   seen: (eventId: string) => Promise<boolean>;

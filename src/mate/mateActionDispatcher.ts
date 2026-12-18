@@ -10,7 +10,7 @@
  * the existing ErMate workflows.
  */
 
-import type { MateActionCapability } from "./mateContracts";
+import type { MateActionCapability } from "./mateContracts.ts";
 export type { MateActionCapability };
 
 export interface MateActionRequest {

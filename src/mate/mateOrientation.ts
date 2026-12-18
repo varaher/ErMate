@@ -14,8 +14,8 @@
  * 3. Never invents data or guesses.
  */
 
-import { ClinicalCase } from "../types";
-import { getCasePendingStatus } from "../utils/caseHelper";
+import type { ClinicalCase } from "../types.ts";
+import { getCasePendingStatus } from "../utils/caseHelper.ts";
 
 export interface MateCensusOrientation {
   activePatientCount: number;

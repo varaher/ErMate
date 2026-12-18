@@ -32,7 +32,9 @@ import {
   stripClientGateOverrides,
 } from "../aiEngine/featureGates.ts";
 import { mapMateOutputToContract } from "../aiEngine/mappers.ts";
-import { appendHeldUpdate } from "../../src/mate/mateWriteTargetGate.ts";
+import { resolveServerWorkspaceId } from "../aiEngine/routeBilling.ts";
+import { db as defaultDb } from "../../src/lib/firebase-admin.ts";
+import { appendHeldUpdate, isFocusAuthorized } from "../../src/mate/mateWriteTargetGate.ts";
 
 const router = Router();
 
@@ -297,7 +299,86 @@ export async function interpretWithModel(
 }
 
 export interface MateRouteDeps {
+  db?: any;
   engineOptions?: EngineOptions;
+}
+
+function isLocalDraftCaseId(caseId: string | null | undefined, explicitNewDraft: boolean): boolean {
+  if (explicitNewDraft) return true;
+  return Boolean(caseId && /^draft-/i.test(String(caseId).trim()));
+}
+
+function canActorAccessCaseDoc(
+  caseDoc: Record<string, any>,
+  actorUid: string,
+  actorWorkspace: string | null,
+  isPlatformAdmin: boolean
+): boolean {
+  if (isPlatformAdmin) return true;
+  const wsType = String(caseDoc?.workspaceType || "").trim().toLowerCase();
+  const docHospitalId =
+    typeof caseDoc?.hospitalId === "string" && caseDoc.hospitalId.trim()
+      ? caseDoc.hospitalId.trim()
+      : null;
+  const docOwnerUid =
+    typeof caseDoc?.ownerUid === "string" && caseDoc.ownerUid.trim()
+      ? caseDoc.ownerUid.trim()
+      : typeof caseDoc?.createdByUid === "string" && caseDoc.createdByUid.trim()
+      ? caseDoc.createdByUid.trim()
+      : null;
+
+  if (wsType === "hospital" || (docHospitalId && wsType !== "individual")) {
+    return Boolean(actorWorkspace && docHospitalId && actorWorkspace === docHospitalId);
+  }
+  if (wsType === "individual") {
+    return Boolean(docOwnerUid && docOwnerUid === actorUid);
+  }
+  return Boolean(docOwnerUid && docOwnerUid === actorUid);
+}
+
+function buildPolicyBlockedResponse(
+  message: string = "Cross-workspace or unauthorized patient target rejected."
+) {
+  return {
+    success: false,
+    code: "POLICY_BLOCKED",
+    error: message,
+    isPolicyBlocked: true,
+    data: {
+      conversationalReply: "That patient cannot be accessed from your active workspace.",
+      tasks: [],
+      needsClarification: false,
+      confidence: "LOW" as const,
+    },
+  };
+}
+
+function buildStaleContextResponse(utterance: string, contextGeneration: number) {
+  return {
+    success: false,
+    code: "STALE_CONTEXT",
+    error: "Patient chart context is out of date. Please refresh before continuing.",
+    data: {
+      conversationalReply: "This patient chart changed since your view loaded. Refreshing before applying changes.",
+      tasks: [],
+      needsClarification: true,
+      clarificationQuestion: "Please refresh this patient chart and try again.",
+      confidence: "LOW" as const,
+    },
+    mateContract: {
+      writeAuthorization: {
+        authorized: false,
+        focusAuthorized: false,
+        requiresClarification: true,
+        clarificationQuestion: "Please refresh this patient chart and try again.",
+        reason: "Stale case revision detected.",
+      },
+      heldUpdate: utterance.trim() ? appendHeldUpdate(null, utterance, contextGeneration) : null,
+      requiresConfirmation: true,
+      disambiguation: null,
+      validatedTasks: [],
+    },
+  };
 }
 
 export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
@@ -309,29 +390,97 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
         return res.status(400).json({ error: "Utterance is required" });
       }
 
-      const actorUid = String(req.user?.uid || "anonymous");
-      const actorWorkspace =
-        typeof req.user?.hospitalId === "string" && req.user.hospitalId.trim()
-          ? req.user.hospitalId.trim()
-          : null;
-      const caseWorkspaceId =
+      const activeDb =
+        deps.db !== undefined
+          ? deps.db
+          : deps.engineOptions
+          ? null
+          : defaultDb;
+
+      const actorUid = String(req.user?.uid || "anonymous").trim();
+      const actorWorkspace = await resolveServerWorkspaceId(activeDb, req);
+      const actorEmail = String(req.user?.email || "").trim().toLowerCase();
+      const isPlatformAdmin = actorEmail === "varahgrp@gmail.com" && req.user?.email_verified === true;
+
+      const clientCaseWorkspaceHint =
         typeof safeBody.caseWorkspaceId === "string" && safeBody.caseWorkspaceId.trim()
           ? safeBody.caseWorkspaceId.trim()
           : null;
+      const inUseCaseId =
+        typeof safeBody.inUseCaseId === "string" && safeBody.inUseCaseId.trim()
+          ? safeBody.inUseCaseId.trim()
+          : null;
+      const focusCaseId =
+        typeof safeBody.focusCaseId === "string" && safeBody.focusCaseId.trim()
+          ? safeBody.focusCaseId.trim()
+          : null;
+      const explicitNewDraft = safeBody.isNewDraft === true;
+      const contextGeneration =
+        typeof safeBody.contextGeneration === "number" && Number.isFinite(safeBody.contextGeneration)
+          ? safeBody.contextGeneration
+          : 1;
 
-      if (isMateEngineEnabled() && actorWorkspace && caseWorkspaceId && actorWorkspace !== caseWorkspaceId) {
-        return res.status(403).json({
-          success: false,
-          code: "POLICY_BLOCKED",
-          error: "Cross-workspace target rejected.",
-          data: {
-            conversationalReply: "That patient belongs to a different workspace.",
-            tasks: [],
-            needsClarification: false,
-            confidence: "LOW",
-          },
-        });
+      if (actorWorkspace && clientCaseWorkspaceHint && actorWorkspace !== clientCaseWorkspaceHint) {
+        return res.status(403).json(buildPolicyBlockedResponse("Cross-workspace target rejected."));
       }
+
+      // Authoritative DB verification of target case(s), ownership, workspace, and revision freshness
+      const verifiedCaseDocs = new Map<string, Record<string, any>>();
+      let authoritativeCaseWorkspace: string | null = clientCaseWorkspaceHint;
+
+      if (activeDb) {
+        const targetIds = Array.from(new Set([inUseCaseId, focusCaseId].filter(Boolean) as string[]));
+        for (const targetId of targetIds) {
+          const snap = await activeDb.collection("cases").doc(targetId).get();
+          if (!snap?.exists) {
+            if (!isLocalDraftCaseId(targetId, explicitNewDraft)) {
+              return res.status(403).json(buildPolicyBlockedResponse("Target patient record not found or inaccessible."));
+            }
+            continue;
+          }
+          const docData = snap.data() || {};
+          const docHospitalId =
+            typeof docData.hospitalId === "string" && docData.hospitalId.trim()
+              ? docData.hospitalId.trim()
+              : null;
+          if (clientCaseWorkspaceHint && docHospitalId && clientCaseWorkspaceHint !== docHospitalId) {
+            return res.status(403).json(buildPolicyBlockedResponse("Client workspace hint conflicts with case record."));
+          }
+          if (!canActorAccessCaseDoc(docData, actorUid, actorWorkspace, isPlatformAdmin)) {
+            return res.status(403).json(buildPolicyBlockedResponse("Unauthorized patient or workspace target."));
+          }
+          verifiedCaseDocs.set(targetId, { id: targetId, ...docData });
+          if (targetId === inUseCaseId || !authoritativeCaseWorkspace) {
+            authoritativeCaseWorkspace = docHospitalId;
+          }
+        }
+
+        const primaryId = inUseCaseId || focusCaseId;
+        const primaryDoc = primaryId ? verifiedCaseDocs.get(primaryId) : null;
+        if (primaryDoc) {
+          if (
+            safeBody.expectedCaseRevision !== undefined &&
+            safeBody.expectedCaseRevision !== null &&
+            primaryDoc.revision !== undefined &&
+            primaryDoc.revision !== null &&
+            String(safeBody.expectedCaseRevision).trim() !== String(primaryDoc.revision).trim()
+          ) {
+            return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
+          }
+          if (
+            typeof safeBody.expectedUpdatedAt === "string" &&
+            safeBody.expectedUpdatedAt.trim() &&
+            typeof primaryDoc.updatedAt === "string" &&
+            primaryDoc.updatedAt.trim() &&
+            safeBody.expectedUpdatedAt.trim() !== primaryDoc.updatedAt.trim()
+          ) {
+            return res.status(409).json(buildStaleContextResponse(utterance, contextGeneration));
+          }
+        }
+      }
+
+      // NEVER trust client-asserted focusAuthorized — always compute authoritatively on server
+      const serverFocusAuthorized = isFocusAuthorized(focusCaseId, inUseCaseId);
 
       const interpretation = await interpretWithModel(
         {
@@ -344,10 +493,10 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
           engineOptions: deps.engineOptions,
           uid: actorUid,
           workspaceId: actorWorkspace,
-          caseWorkspaceId,
-          focusCaseId: typeof safeBody.focusCaseId === "string" ? safeBody.focusCaseId : null,
-          inUseCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
-          focusAuthorized: typeof safeBody.focusAuthorized === "boolean" ? safeBody.focusAuthorized : undefined,
+          caseWorkspaceId: authoritativeCaseWorkspace,
+          focusCaseId,
+          inUseCaseId,
+          focusAuthorized: serverFocusAuthorized,
           censusCases: Array.isArray(safeBody.censusCases) ? safeBody.censusCases : undefined,
         }
       );
@@ -358,54 +507,81 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
 
       const cp = conversationContext?.currentPatient;
       const censusList = Array.isArray(safeBody.censusCases) ? safeBody.censusCases : undefined;
+      const primaryVerifiedDoc = (inUseCaseId && verifiedCaseDocs.get(inUseCaseId)) || null;
+      const censusActiveCase =
+        censusList && inUseCaseId ? censusList.find((c: any) => c?.id === inUseCaseId) || null : null;
+      const activeCase = primaryVerifiedDoc
+        ? { ...(censusActiveCase || {}), ...primaryVerifiedDoc }
+        : censusActiveCase;
+
       const contract = mapMateOutputToContract(interpretation, {
         actorUid,
         hospitalId: actorWorkspace,
         conversationId: typeof safeBody.conversationId === "string" ? safeBody.conversationId : "mate-conv",
-        deterministicCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
-        deterministicBedNo: typeof cp?.bed === "string" ? cp.bed : null,
+        deterministicCaseId: inUseCaseId,
+        deterministicBedNo:
+          typeof cp?.bed === "string"
+            ? cp.bed
+            : typeof primaryVerifiedDoc?.patient?.bedNumber === "string"
+            ? primaryVerifiedDoc.patient.bedNumber
+            : null,
         scribeSessionId: null,
-        contextGeneration: typeof safeBody.contextGeneration === "number" ? safeBody.contextGeneration : 1,
+        contextGeneration,
         sourceUtterance: utterance,
         censusCases: censusList,
-        activeCase: censusList && safeBody.inUseCaseId ? censusList.find((c: any) => c?.id === safeBody.inUseCaseId) || null : null,
-        focusCaseId: typeof safeBody.focusCaseId === "string" ? safeBody.focusCaseId : null,
-        inUseCaseId: typeof safeBody.inUseCaseId === "string" ? safeBody.inUseCaseId : null,
+        activeCase,
+        focusCaseId,
+        inUseCaseId,
+        explicitNewCase: explicitNewDraft,
       });
+
+      // Verify any disambiguated target case against DB as well (prevents census spoofing)
+      if (activeDb && contract.disambiguation?.caseId && !verifiedCaseDocs.has(contract.disambiguation.caseId)) {
+        const disId = contract.disambiguation.caseId;
+        const disSnap = await activeDb.collection("cases").doc(disId).get();
+        if (!disSnap?.exists) {
+          if (!isLocalDraftCaseId(disId, explicitNewDraft)) {
+            return res.status(403).json(buildPolicyBlockedResponse("Resolved target patient is inaccessible."));
+          }
+        } else if (!canActorAccessCaseDoc(disSnap.data() || {}, actorUid, actorWorkspace, isPlatformAdmin)) {
+          return res.status(403).json(buildPolicyBlockedResponse("Resolved target patient belongs to another workspace."));
+        }
+      }
+
+      const clarificationBlockedWrite =
+        (contract.interpretation.needsClarification === true &&
+          contract.interpretation.tasks.length === 0 &&
+          contract.writeAuthorization.authorized === true) ||
+        !contract.writeAuthorization.authorized;
+
+      const writeAuthorization =
+        !contract.writeAuthorization.authorized || !clarificationBlockedWrite
+          ? contract.writeAuthorization
+          : {
+              ...contract.writeAuthorization,
+              authorized: false,
+              requiresClarification: true,
+              clarificationQuestion:
+                contract.interpretation.clarificationQuestion || contract.writeAuthorization.clarificationQuestion,
+              reason:
+                contract.writeAuthorization.reason ||
+                "Target patient clarification required before clinical write.",
+            };
 
       const finalInterp: MateInterpretation = {
         ...contract.interpretation,
-        ...(contract.writeAuthorization.requiresClarification
+        ...(writeAuthorization.requiresClarification
           ? {
               needsClarification: true,
-              clarificationQuestion: contract.writeAuthorization.clarificationQuestion,
-              tasks: contract.writeAuthorization.authorized ? contract.interpretation.tasks : [],
+              clarificationQuestion: writeAuthorization.clarificationQuestion,
             }
           : {}),
+        tasks: writeAuthorization.authorized ? contract.interpretation.tasks : [],
       };
-
-      const contextGeneration = typeof safeBody.contextGeneration === "number" ? safeBody.contextGeneration : 1;
-      const clarificationBlockedWrite =
-        finalInterp.needsClarification === true &&
-        finalInterp.tasks.length === 0 &&
-        contract.writeAuthorization.authorized === true;
-
-      const writeAuthorization = clarificationBlockedWrite
-        ? {
-            ...contract.writeAuthorization,
-            authorized: false,
-            requiresClarification: true,
-            clarificationQuestion:
-              finalInterp.clarificationQuestion || contract.writeAuthorization.clarificationQuestion,
-            reason:
-              contract.writeAuthorization.reason ||
-              "Target patient clarification required before clinical write.",
-          }
-        : contract.writeAuthorization;
 
       const heldUpdate =
         contract.heldUpdate ||
-        (clarificationBlockedWrite
+        (!writeAuthorization.authorized
           ? appendHeldUpdate(null, utterance, contextGeneration)
           : null);
 
@@ -415,7 +591,7 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
         mateContract: {
           writeAuthorization,
           heldUpdate,
-          requiresConfirmation: contract.requiresConfirmation || clarificationBlockedWrite,
+          requiresConfirmation: contract.requiresConfirmation || !writeAuthorization.authorized,
           disambiguation: contract.disambiguation
             ? {
                 status: contract.disambiguation.status,
@@ -443,6 +619,6 @@ export function createMateInterpretHandler(deps: MateRouteDeps = {}) {
 }
 
 // Route handler (intentionally NOT credit-metered — downstream Scribe/clinical routes are metered)
-router.post("/interpret", requireAuth, createMateInterpretHandler());
+router.post("/interpret", requireAuth, createMateInterpretHandler({ db: defaultDb }));
 
 export default router;

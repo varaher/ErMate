@@ -12,7 +12,7 @@
  * "No alert" means "nothing critical recorded" — it is NOT a statement that the patient is safe.
  */
 
-import type { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 export interface CriticalLimit {
   low?: number;

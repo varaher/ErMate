@@ -7,7 +7,7 @@
  *  - The pick is the lowest bed number whose A and B slots are both empty, as "<n>A". A shared slot is never auto-picked.
  *  - A move never overwrites another patient (the bed allocator refuses an occupied slot).
  */
-import { normalizeMateBedId } from "./mateBedModel";
+import { normalizeMateBedId } from "./mateBedModel.ts";
 
 interface BedCase { bedNo?: string | null; status?: string; archivedAt?: unknown }
 

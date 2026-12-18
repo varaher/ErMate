@@ -31,6 +31,7 @@ import {
   mergeDischargeMedications
 } from "../utils/dischargeSyncEngine";
 import { authenticatedFetch } from "../services/authenticatedFetch";
+import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
 import DischargeOutcomeFields, { OutcomeChecklistNote } from "./DischargeOutcomeFields";
 import { copyTextToClipboard } from "../utils/copyToClipboard";
 import { withVitalUnit, type VitalKind } from "../utils/vitalUnits";
@@ -538,11 +539,22 @@ export default function DischargeSummaryView({
   const handleAiDraft = async (keepExisting: boolean = false) => {
     setAiLoading(true);
     setAiError(null);
+    const opScope = `discharge_ai_draft_${currentCase.id || "standalone"}`;
+    const payloadSummary = {
+      caseId: currentCase.id,
+      updatedAt: (currentCase as any).updatedAt || null,
+      dispositionStatus,
+      keepExisting,
+    };
+    const { headers: idemHeaders, operationId } = createIdempotentHeaders(opScope, payloadSummary, {
+      "Content-Type": "application/json",
+    });
     try {
       const response = await authenticatedFetch("/api/ai-discharge", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: idemHeaders,
         body: JSON.stringify({
+          requestId: operationId,
           profileState: profile?.state,
           hospitalName: resolvedHospitalName || undefined,
           caseData: {
@@ -557,7 +569,8 @@ export default function DischargeSummaryView({
         })
       });
       const resData = await response.json();
-      if (resData.success && resData.data) {
+      if (response.ok && resData.success && resData.data) {
+        clearClientOperationId(opScope);
         // Automatic first draft: fill only fields that are blank in the EDITOR at the moment this
         // response arrives (functional updates read live state), so delayed AI output can never
         // overwrite anything the clinician typed or pasted. The one exception is a primary

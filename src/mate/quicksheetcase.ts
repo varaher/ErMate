@@ -1,4 +1,4 @@
-import { parsePastedSheetSections } from "./pastedsheetsections";
+import { parsePastedSheetSections } from "./pastedsheetsections.ts";
 
 export function buildQuickCaseFieldsFromSheet(text: string) {
   const p = parsePastedSheetSections(text);

@@ -1,4 +1,4 @@
-import type { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 /**
  * MATE V1 contracts.

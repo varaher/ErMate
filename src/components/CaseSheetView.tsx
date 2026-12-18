@@ -1,5 +1,6 @@
 import { isLmpApplicable } from "../utils/historyFields";
 import { withCaseSummaryHpi } from "../utils/caseSummaryHpi";
+import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
 import React, { useState, useEffect, useRef, useMemo } from "react";
 import VoiceRecorder from "./shared/VoiceRecorder";
 import { 
@@ -1344,14 +1345,25 @@ export default function CaseSheetView({
     }
 
     setDischargeSyncStatus("syncing");
+    const opScope = `casesheet_ai_discharge_${caseToSync.id || "draft"}`;
+    const { headers: idemHeaders, operationId } = createIdempotentHeaders(
+      opScope,
+      {
+        caseId: caseToSync.id,
+        updatedAt: (caseToSync as any).updatedAt || null,
+        disposition: caseToSync.dispositionDetails?.dispositionType || caseToSync.dischargeInfo?.dispositionStatus || null,
+      },
+      { "Content-Type": "application/json" }
+    );
     try {
       const response = await authenticatedFetch("/api/ai-discharge", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ caseData: caseToSync })
+        headers: idemHeaders,
+        body: JSON.stringify({ requestId: operationId, caseData: caseToSync })
       });
       const resData = await response.json();
-      if (resData.success && resData.data) {
+      if (response.ok && resData.success && resData.data) {
+        clearClientOperationId(opScope);
         const existingDischarge: DischargeInfo = caseToSync.dischargeInfo || {
           primaryDiagnosis: "",
           secondaryDiagnosis: "",

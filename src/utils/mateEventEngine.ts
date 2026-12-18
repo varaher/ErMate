@@ -17,9 +17,9 @@
  *  D3  Bed label only — never patient name or diagnosis.
  */
 
-import type { ClinicalCase } from "../types";
-import { computeCriticalAlerts } from "./criticalAlerts";
-import { computeAbnormalFlags, observationKey } from "./abnormalVitals";
+import type { ClinicalCase } from "../types.ts";
+import { computeCriticalAlerts } from "./criticalAlerts.ts";
+import { computeAbnormalFlags, observationKey } from "./abnormalVitals.ts";
 
 export type MateEventType = "critical" | "abnormal" | "reminder";
 export type AlertState = "pending" | "due" | "seen" | "reviewed" | "closed" | "cancelled";

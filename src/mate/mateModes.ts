@@ -1,6 +1,6 @@
 // MATE modes. A window always opens in Dictate. The doctor switches by tap or by voice.
 // Only Dictate can write to a case sheet (through the preview). Every other mode is read-only.
-import { normalizeMateBedId } from "./mateBedModel";
+import { normalizeMateBedId } from "./mateBedModel.ts";
 
 export type MateMode = "dictate" | "case" | "ward" | "chat" | "rounds";
 

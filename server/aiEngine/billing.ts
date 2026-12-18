@@ -25,6 +25,7 @@ export interface IdempotentChargeParams {
   requestId: string;
   action: string;
   cost: number;
+  payloadHash?: string;
   receipt: BillingReceipt;
   now?: Date;
 }
@@ -34,7 +35,26 @@ export interface IdempotentChargeResult {
   duplicate: boolean;
   idempotencyKey: string;
   balanceAfter?: number;
-  skippedReason?: "not_chargeable" | "invalid_params" | "unknown_balance" | "scope_mismatch";
+  skippedReason?: "not_chargeable" | "invalid_params" | "unknown_balance" | "scope_mismatch" | "payload_mismatch";
+}
+
+function canonicalizeValue(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeValue(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Computes a one-way SHA-256 hex digest of canonical request parameters so
+ * idempotency records can detect payload reuse conflicts without persisting PHI.
+ */
+export function computeBillingPayloadHash(input: unknown): string {
+  return createHash("sha256").update(canonicalizeValue(input), "utf8").digest("hex");
 }
 
 /**
@@ -61,6 +81,129 @@ export function buildBillingIdempotencyKey(params: {
 function normalizeScopeWorkspace(ws: string | null | undefined): string {
   const s = String(ws || "").trim();
   return s || "individual";
+}
+
+export type ExecutionIdempotencyClaimResult =
+  | { status: "claimed"; idempotencyKey: string; payloadHash: string }
+  | { status: "completed"; idempotencyKey: string; payloadHash: string; balanceAfter?: number }
+  | { status: "conflict"; idempotencyKey: string; reason: "payload_mismatch" | "in_progress" };
+
+const STALE_LOCK_MS = 90_000;
+
+export async function claimExecutionIdempotency(
+  db: any,
+  params: {
+    uid: string;
+    workspaceId?: string | null;
+    taskId: ClinicalAiTaskId;
+    requestId: string;
+    action?: string;
+    payloadHash: string;
+    now?: Date;
+  }
+): Promise<ExecutionIdempotencyClaimResult> {
+  const uid = String(params.uid || "").trim();
+  const requestId = String(params.requestId || "").trim();
+  const idempotencyKey = buildBillingIdempotencyKey({
+    uid,
+    workspaceId: params.workspaceId,
+    taskId: params.taskId,
+    requestId,
+  });
+
+  if (!db || !uid || !requestId) {
+    return { status: "claimed", idempotencyKey, payloadHash: params.payloadHash };
+  }
+
+  const now = params.now || new Date();
+  const idempRef = db.collection("creditChargeIdempotency").doc(idempotencyKey);
+
+  return db.runTransaction(async (tx: any): Promise<ExecutionIdempotencyClaimResult> => {
+    const snap = await tx.get(idempRef);
+    if (snap?.exists) {
+      const existing = snap.data() || {};
+      if (existing.payloadHash && existing.payloadHash !== params.payloadHash) {
+        return { status: "conflict", idempotencyKey, reason: "payload_mismatch" };
+      }
+      if (
+        existing.status === "completed" ||
+        (!existing.status && typeof existing.cost === "number")
+      ) {
+        return {
+          status: "completed",
+          idempotencyKey,
+          payloadHash: params.payloadHash,
+          balanceAfter: typeof existing.balanceAfter === "number" ? existing.balanceAfter : undefined,
+        };
+      }
+      if (existing.status === "in_progress") {
+        const lockMs = typeof existing.lockAt === "string" ? Date.parse(existing.lockAt) : NaN;
+        if (Number.isFinite(lockMs) && now.getTime() - lockMs < STALE_LOCK_MS) {
+          return { status: "conflict", idempotencyKey, reason: "in_progress" };
+        }
+      }
+    }
+
+    tx.set(idempRef, {
+      status: "in_progress",
+      idempotencyKey,
+      payloadHash: params.payloadHash,
+      uid,
+      workspaceId: params.workspaceId || null,
+      taskId: params.taskId,
+      requestId,
+      action: params.action || null,
+      lockAt: now.toISOString(),
+    });
+    return { status: "claimed", idempotencyKey, payloadHash: params.payloadHash };
+  });
+}
+
+export async function finalizeExecutionIdempotency(
+  db: any,
+  params: {
+    uid: string;
+    workspaceId?: string | null;
+    taskId: ClinicalAiTaskId;
+    requestId: string;
+    action?: string;
+    payloadHash: string;
+    status: "completed" | "failed_released";
+    cost?: number;
+    now?: Date;
+  }
+): Promise<void> {
+  const uid = String(params.uid || "").trim();
+  const requestId = String(params.requestId || "").trim();
+  if (!db || !uid || !requestId) return;
+
+  const idempotencyKey = buildBillingIdempotencyKey({
+    uid,
+    workspaceId: params.workspaceId,
+    taskId: params.taskId,
+    requestId,
+  });
+  const now = params.now || new Date();
+  const idempRef = db.collection("creditChargeIdempotency").doc(idempotencyKey);
+
+  await db.runTransaction(async (tx: any) => {
+    const snap = await tx.get(idempRef);
+    const existing = snap?.exists ? snap.data() || {} : null;
+    if (existing?.status === "completed") return;
+    if (existing?.payloadHash && existing.payloadHash !== params.payloadHash) return;
+    tx.set(idempRef, {
+      status: params.status,
+      idempotencyKey,
+      payloadHash: params.payloadHash,
+      uid,
+      workspaceId: params.workspaceId || null,
+      taskId: params.taskId,
+      requestId,
+      action: params.action || null,
+      cost: params.cost ?? 0,
+      at: now.toISOString(),
+    });
+  });
 }
 
 /**
@@ -144,12 +287,25 @@ export async function chargeCreditsIdempotently(
 
     if (idempSnap.exists) {
       const existing = idempSnap.data() || {};
-      return {
-        charged: 0,
-        duplicate: true,
-        idempotencyKey,
-        balanceAfter: typeof existing.balanceAfter === "number" ? existing.balanceAfter : undefined,
-      };
+      if (params.payloadHash && existing.payloadHash && existing.payloadHash !== params.payloadHash) {
+        return {
+          charged: 0,
+          duplicate: false,
+          idempotencyKey,
+          skippedReason: "payload_mismatch",
+        };
+      }
+      if (
+        existing.status === "completed" ||
+        (!existing.status && typeof existing.cost === "number")
+      ) {
+        return {
+          charged: 0,
+          duplicate: true,
+          idempotencyKey,
+          balanceAfter: typeof existing.balanceAfter === "number" ? existing.balanceAfter : undefined,
+        };
+      }
     }
 
     if (!userSnap.exists) {
@@ -176,7 +332,9 @@ export async function chargeCreditsIdempotently(
     const at = now.toISOString();
 
     const record = {
+      status: "completed",
       idempotencyKey,
+      ...(params.payloadHash ? { payloadHash: params.payloadHash } : {}),
       uid,
       workspaceId: params.workspaceId || null,
       taskId: params.taskId,

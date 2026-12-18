@@ -10,8 +10,8 @@
  *    and the doctor does not name another patient or ask about the whole ER.
  */
 
-import type { ClinicalCase } from "../types";
-import { getCasePendingStatus } from "../utils/caseHelper";
+import type { ClinicalCase } from "../types.ts";
+import { getCasePendingStatus } from "../utils/caseHelper.ts";
 
 export function mateBedLabel(c: Pick<ClinicalCase, "bedNo" | "displayId"> | null | undefined): string {
   if (!c) return "this patient";

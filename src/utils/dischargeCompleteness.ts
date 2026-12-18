@@ -7,7 +7,7 @@
  * 3. Identifies missing required discharge fields and pending diagnostic lab/imaging reports.
  */
 
-import { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 
 export interface DischargeCompletenessReport {
   complete: boolean;

@@ -6,6 +6,8 @@ import { computeCriticalAlerts } from "../utils/criticalAlerts";
 import type { RefinementSuggestion } from "../utils/handoverAssessment";
 import { investigationLine, readInvStatus, mergeFindingLines, readCasePlan, readInitialAssessment, isBedOnlyName, paginateRows, buildEvidenceText, buildQuickPasteDone, classifyMedications, formatStructuredInvestigationResult, extractOxygenDeliveryFromCase, extractLatestVitalsFromCase, formatHandoverPlainText } from "../utils/handoverModel";
 import { buildCanonicalRegistryRow, buildCanonicalQuickPasteRow, sortRowsByBedNumber as canonicalSortRowsByBedNumber, type HandoverTableRow as CanonicalHandoverTableRow } from "../utils/handoverCanonical";
+import { buildMultiPatientHandoverStateUpdates } from "../utils/handoverMultiPatientIntake";
+import { clearClientOperationId, createIdempotentHeaders } from "../utils/operationId";
 import {
   type HandoverSnapshotState,
   type HandoverSourceType,
@@ -666,19 +668,28 @@ function HandoverViewInner({
     setIsGeneratingDischarge(true);
     setDischargeError("");
 
+    const opScope = "handover_direct_discharge";
+    const { headers: idemHeaders, operationId } = createIdempotentHeaders(opScope, { rawText: raw }, {
+      "Content-Type": "application/json",
+    });
+
     try {
       const res = await authenticatedFetch("/api/discharge-summary/generate", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ rawText: raw }),
+        headers: idemHeaders,
+        body: JSON.stringify({ rawText: raw, requestId: operationId }),
       });
 
       const data = await res.json();
 
       if (!res.ok || !data.success || !data.summary) {
+        if (res.status >= 400 && res.status < 500 && res.status !== 409 && res.status !== 429) {
+          clearClientOperationId(opScope);
+        }
         throw new Error(data.error || "Failed to generate discharge summary.");
       }
 
+      clearClientOperationId(opScope);
       const summary = data.summary;
       const patientNameMatch = raw.match(/(?:PATIENT\s*NAME|PATIENT|NAME)\s*[:=-]?\s*([^\n,]+)/i) ||
                                raw.match(/(?:mr\.|mrs\.|ms\.|pt\.?|baby|master)\s+([A-Za-z\s]+)/i);
@@ -1863,13 +1874,20 @@ function extractLatestVitalsWithTime(
     const capturedRevisions = { ...targetSnap.sourceCaseRevisions };
 
     setIsAiCompilingSheet(true);
+    const compileScope = `handover_compile_${capturedSnapshotId || activeSheetSource}`;
+    const { headers: compileHeaders, operationId: compileOpId } = createIdempotentHeaders(
+      compileScope,
+      { snapshotId: capturedSnapshotId, snapshotVersion: capturedVersion, itemIds: items.map((i) => i?.id || "") },
+      { "Content-Type": "application/json" }
+    );
     try {
       const res = await authenticatedFetch("/api/handover/compile-sheet", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ patients: items }),
+        headers: compileHeaders,
+        body: JSON.stringify({ patients: items, requestId: compileOpId }),
       });
       const json = await res.json();
+      if (res.ok) clearClientOperationId(compileScope);
       // Discard out-of-order or stale responses from an earlier request or replaced snapshot
       if (reqSeq !== refineReqSeqRef.current) return;
       const latestSnap = snapshotsRef.current[capturedSourceType];
@@ -2130,13 +2148,26 @@ function extractLatestVitalsWithTime(
     setAiParseSuccessMsg(null);
     setImageRejectionBanner(null);
 
+    const parseScope = "handover_parse_structured";
+    const { headers: parseHeaders, operationId: parseOpId } = createIdempotentHeaders(
+      parseScope,
+      {
+        rawText: userText,
+        hasImage: Boolean(imageBase64),
+        imageSha256: explicitApproval?.imageDeidentificationReview?.imageSha256 || null,
+        textOnlyContinuationAfterImageFailure: continuationOpts?.textOnlyContinuationAfterImageFailure === true,
+      },
+      { "Content-Type": "application/json" }
+    );
+
     try {
       const extractedMeta = extractPatientNameAndTimestamp(userText);
 
       const response = await authenticatedFetch("/api/handover/parse-structured", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: parseHeaders,
         body: JSON.stringify({
+          requestId: parseOpId,
           image: imageBase64,
           mimeType: imageBase64 ? (handoverImgMimeType || "image/jpeg") : undefined,
           rawText: userText,
@@ -2184,6 +2215,7 @@ function extractLatestVitalsWithTime(
           resData?.code === "PHI_BLOCKED" ||
           resData?.requiresImageReview)
       ) {
+        clearClientOperationId(parseScope);
         setLastImageFailureState(null);
         setImageRejectionBanner(
           resData?.error ||
@@ -2192,7 +2224,32 @@ function extractLatestVitalsWithTime(
         return;
       }
 
-      // Submission accepted — record user message and clear composer only after non-blocked response
+      const senderName = profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident";
+      const intake = buildMultiPatientHandoverStateUpdates({
+        responseOk: response.ok,
+        resData,
+        userText,
+        senderName,
+        senderEmail: profile?.email || "",
+        hospital: profile?.hospital || "",
+        extractedMeta,
+      });
+
+      // Explicit rejection or unverified incomplete response: preserve composer input and NEVER fabricate fallback cards
+      if (!intake.ok) {
+        if (!response.ok || resData?.isHeuristicFallback === false || resData?.requiresClinicianReview || resData?.code) {
+          if (response.status >= 400 && response.status < 500 && response.status !== 409 && response.status !== 429) {
+            clearClientOperationId(parseScope);
+          }
+          setAiParseError(intake.errorMessage || "Failed to parse handover details. Your input has been preserved.");
+          return;
+        }
+        throw new Error(intake.errorMessage || "Failed to parse handover details.");
+      }
+
+      clearClientOperationId(parseScope);
+
+      // Submission accepted & validated — record user message and clear composer ONLY after validated response
       setLastImageFailureState(null);
       const userMsg: ScribeChatMessage = {
         id: `user-${Date.now()}`,
@@ -2213,129 +2270,70 @@ function extractLatestVitalsWithTime(
       if (resData.phiProtected && resData.phiProtected.count > 0) {
         setPhiShieldInfo(resData.phiProtected);
       }
-      if (resData.success && (resData.data || resData.extracted)) {
-        const parsed = resData.data || resData.extracted;
 
-        const resolvedName = (parsed.patientLabel?.name && parsed.patientLabel.name !== "Bed Patient") ? parsed.patientLabel.name : (parsed.name && parsed.name !== "Bed Patient" ? parsed.name : extractedMeta.name);
-        const resolvedAgeSex = (parsed.patientLabel?.ageSex && parsed.patientLabel.ageSex !== "Unknown") ? parsed.patientLabel.ageSex : (parsed.ageGender || extractedMeta.ageGender || "Unknown");
-        const resolvedTime = parsed.patientLabel?.inERSince || extractedMeta.time;
-        const resolvedBed = parsed.patientLabel?.bed || extractedMeta.bed || null;
+      setQuickPasteList(prev => [...prev, ...intake.patients]);
+      setSelectedQuickPasteIds(prev => Array.from(new Set([...prev, ...intake.patients.map(p => p.id)])));
 
-                const handoverCardData: HandoverPatient = {
-          patientLabel: {
-            name: resolvedName,
-            ageSex: resolvedAgeSex,
-            bed: resolvedBed,
-            erNumber: parsed.patientLabel?.erNumber || null,
-            admittingConsultant: parsed.patientLabel?.admittingConsultant || null,
-            inERSince: resolvedTime,
-            status: parsed.patientLabel?.status || ((parsed.triage && String(parsed.triage || "").includes("P1")) ? 'critical' : 'unstable')
-          },
-          // Rule 8: nothing invented — an empty field stays empty / "Not documented".
-          presentingComplaint: parsed.presentingComplaint || "Not documented",
-          story: parsed.story || parsed.structuredSBAR?.situation || "",
-          pmh: parsed.pmh || parsed.structuredSBAR?.background || null,
-          diagnosis: parsed.diagnosis || parsed.structuredSBAR?.situation || "",
-          done: Array.isArray(parsed.done) ? parsed.done : [],
-          toBeDone: Array.isArray(parsed.toBeDone) ? parsed.toBeDone : (parsed.structuredSBAR?.recommendation ? [parsed.structuredSBAR.recommendation] : []),
-          vitalsNow: parsed.vitalsNow || parsed.vitals || null,
-          criticalAlerts: Array.isArray(parsed.criticalAlerts) ? parsed.criticalAlerts : [],
-          alertBanner: parsed.alertBanner || undefined,
-          bystander: parsed.bystander || null,
-          alertRow: parsed.alertRow || (parsed.vitals ? `⚠ ${parsed.vitals}` : "⚠ Active ER evaluation"),
-          // Kept so the card knows it is an unverified draft (AI failed) and can use the note-only fallbacks.
-          ...({ extractionStatus: resData.extractionStatus || parsed.extractionStatus || "complete", isHeuristicFallback: !!(resData.isHeuristicFallback || parsed.isHeuristicFallback),
-                differentials: parsed.differentials || [], outsideHospitalTreatment: parsed.outsideHospitalTreatment || [],
-                clarifications: parsed.clarifications || [], investigationsAwaited: parsed.investigationsAwaited || [], timeline: parsed.timeline || [] } as any)
-        };
-
-        // 2. Automatically save the parsed patient to quickPasteList
-        const newPatient: QuickPastePatient = {
-          id: `qp-pat-${Date.now()}`,
-          bed: resolvedBed || undefined,
-          name: resolvedName,
-          ageGender: resolvedAgeSex,
-          triage: parsed.triage || (handoverCardData.patientLabel.status === 'critical' ? "P1 (Immediate)" : "P2 (Urgent)"),
-          vitals: handoverCardData.vitalsNow || parsed.vitals || "Not documented",
-          presentingComplaint: handoverCardData.presentingComplaint || (userText ? userText.substring(0, 150) : "Not documented"),
-          rawNotes: parsed.rawNotes || userText || "Pasted clinical notes",
-          structuredSBAR: parsed.structuredSBAR || {
-            situation: handoverCardData.story || "",
-            background: handoverCardData.pmh || "",
-            assessment: handoverCardData.vitalsNow || "",
-            recommendation: doneToDoText(handoverCardData.done, handoverCardData.toBeDone)
-          },
-          handoverCardData
-        };
-
-        setQuickPasteList(prev => [...prev, newPatient]);
-        setSelectedQuickPasteIds(prev => Array.from(new Set([...prev, newPatient.id])));
-
-        const newTableRow: HandoverTableRow = buildCanonicalQuickPasteRow(newPatient);
-        commitSnapshotUpdate("quickpaste", (prevSnap) => {
-          const exists = prevSnap.rows.some((r) => r.id === newTableRow.id);
-          const nextRows = exists
-            ? prevSnap.rows.map((r) => (r.id === newTableRow.id ? { ...r, ...newTableRow } : r))
-            : [newTableRow, ...prevSnap.rows];
-          return {
-            ...prevSnap,
-            initialized: true,
-            version: prevSnap.version + 1,
-            rows: nextRows,
-            rowOrder: nextRows.map((r) => r.id),
-            sourceCaseRevisions: {
-              ...prevSnap.sourceCaseRevisions,
-              ...(newTableRow.sourceRevision ? { [newTableRow.id]: newTableRow.sourceRevision } : {}),
-            },
-            updatedAt: new Date().toISOString(),
-          };
-        });
-
-        if (setHandovers) {
-          const newHandoverRecord: HandoverRecord = {
-            id: newHandoverLogId(),
-            senderName: profile?.name ? (profile.name.startsWith("Dr") ? profile.name : `Dr. ${profile.name}`) : "EM Resident",
-            senderEmail: profile?.email || "",
-            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + " | Today",
-            caseCount: 1,
-            patientsText: `${newPatient.name} (${newPatient.triage ? String(newPatient.triage || "P2").split(" ")[0] : "P2"} - ${newPatient.presentingComplaint || newPatient.vitals})`,
-            hospital: profile?.hospital || ""
-          };
-          setHandovers(prev => [newHandoverRecord, ...prev]);
-        }
-
-        // 3. Create Bot Response Message with parsedPatient reference
-        const skippedNoticePrefix =
-          typeof resData.imageSkippedNotice === "string" && resData.imageSkippedNotice.trim()
-            ? `⚠ ${resData.imageSkippedNotice.trim()}\n\n`
-            : "";
-        const botMsg: ScribeChatMessage = {
-          id: `bot-${Date.now()}`,
-          sender: "ermate",
-          text: `${skippedNoticePrefix}I've analyzed the clinical details using the complete handover pipeline (preprocessed noise stripping, chronological reversal, model routing, and alert row synthesis). **${newPatient.name}** (${newPatient.ageGender} · In ER: ${resolvedTime}) has been added to your handover records!`,
-          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          parsedPatient: {
-            patientId: newPatient.id,
-            name: newPatient.name,
-            ageGender: newPatient.ageGender,
-            triage: newPatient.triage,
-            vitals: newPatient.vitals,
-            rawNotes: newPatient.rawNotes,
-            structuredSBAR: newPatient.structuredSBAR!,
-            handoverCardData
-          },
-          isSaved: true
-        };
-
-        setChatMessages(prev => [...prev, botMsg]);
-        setAiParseSuccessMsg(
-          skippedNoticePrefix
-            ? `Patient ${newPatient.name} compiled from clinical text only (image was not processed).`
-            : `Patient ${newPatient.name} successfully compiled!`
+      commitSnapshotUpdate("quickpaste", (prevSnap) => {
+        const incomingById = new Map(intake.tableRows.map((r) => [r.id, r]));
+        const updatedExisting = prevSnap.rows.map((r) =>
+          incomingById.has(r.id) ? { ...r, ...incomingById.get(r.id)! } : r
         );
-      } else {
-        throw new Error(resData.error || "Failed to parse handover details.");
+        const existingIds = new Set(prevSnap.rows.map((r) => r.id));
+        const brandNew = intake.tableRows.filter((r) => !existingIds.has(r.id));
+        const nextRows = [...brandNew, ...updatedExisting];
+        const nextRevs = { ...prevSnap.sourceCaseRevisions };
+        for (const r of intake.tableRows) {
+          if (r.sourceRevision) nextRevs[r.id] = r.sourceRevision;
+        }
+        return {
+          ...prevSnap,
+          initialized: true,
+          version: prevSnap.version + 1,
+          rows: nextRows,
+          rowOrder: nextRows.map((r) => r.id),
+          sourceCaseRevisions: nextRevs,
+          updatedAt: new Date().toISOString(),
+        };
+      });
+
+      if (setHandovers && intake.handoverRecord) {
+        setHandovers(prev => [intake.handoverRecord!, ...prev]);
       }
+
+      const imageSkippedNotice =
+        typeof resData?.imageSkippedNotice === "string" && resData.imageSkippedNotice.trim()
+          ? resData.imageSkippedNotice.trim()
+          : "";
+      const firstPatient = intake.patients[0];
+      const botMsg: ScribeChatMessage = {
+        id: `bot-${Date.now()}`,
+        sender: "ermate",
+        text: imageSkippedNotice
+          ? `${intake.botSummaryText || "Handover compiled."} (${imageSkippedNotice})`
+          : intake.botSummaryText || "Handover compiled.",
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        parsedPatient: firstPatient
+          ? {
+              patientId: firstPatient.id,
+              name: firstPatient.name,
+              ageGender: firstPatient.ageGender,
+              triage: firstPatient.triage,
+              vitals: firstPatient.vitals,
+              rawNotes: firstPatient.rawNotes,
+              structuredSBAR: firstPatient.structuredSBAR!,
+              handoverCardData: firstPatient.handoverCardData,
+            }
+          : undefined,
+        isSaved: true
+      };
+
+      setChatMessages(prev => [...prev, botMsg]);
+      setAiParseSuccessMsg(
+        imageSkippedNotice
+          ? `${intake.successBannerText || "Handover compiled (text-only)"} — ${imageSkippedNotice}`
+          : intake.successBannerText || "Handover successfully compiled!"
+      );
     } catch (err: any) {
       console.error("Scribe chat error:", err);
 

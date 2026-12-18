@@ -9,7 +9,7 @@
  * 3. Ephemeral: discarded on page reload or user logout.
  */
 
-import { isCapabilityAllowedForRole, MATE_APP_CAPABILITIES } from "./mateAppMap";
+import { isCapabilityAllowedForRole, MATE_APP_CAPABILITIES } from "./mateAppMap.ts";
 
 export interface MateRuntimeContext {
   activeTopLevelTab: string;

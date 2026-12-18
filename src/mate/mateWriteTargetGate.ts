@@ -7,7 +7,7 @@
  * The only implicit write target is an explicit Patient Focus: a case the clinician deliberately
  * opened (or that MATE just started for them), and only while that same case is the one in use.
  */
-import type { MatePatientReference } from "./mateInterpretationTypes";
+import type { MatePatientReference } from "./mateInterpretationTypes.ts";
 
 export const WHICH_PATIENT_QUESTION = "Which patient is this update for, doctor?";
 export const HELD_UPDATE_TTL_MS = 15 * 60 * 1000;

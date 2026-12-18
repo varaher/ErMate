@@ -22,15 +22,15 @@
  * 2. Unambiguous: if there is any doubt or compound instruction with clinical data, returns null.
  */
 
-import type { ClinicalCase } from "../types";
-import { computeCensusOrientation, formatErOverviewMessage } from "./mateOrientation";
-import { planMateConversation } from "./mateConversationPlanner";
-import { extractMateBedReference, resolveMateCaseReference } from "./mateCaseResolver";
-import { extractMateDisplayIdReference, resolveMateCaseByDisplayId } from "./mateCaseDisplayResolver";
-import { getCasePendingStatus } from "../utils/caseHelper";
-import { checkDischargeCompleteness } from "../utils/dischargeCompleteness";
-import { speakCriticalOverview } from "../utils/criticalSpeech";
-import { formatCaseCompletenessReply, greetingForNow, isCurrentPatientPendingFollowUp } from "./mateReplies";
+import type { ClinicalCase } from "../types.ts";
+import { computeCensusOrientation, formatErOverviewMessage } from "./mateOrientation.ts";
+import { planMateConversation } from "./mateConversationPlanner.ts";
+import { extractMateBedReference, resolveMateCaseReference } from "./mateCaseResolver.ts";
+import { extractMateDisplayIdReference, resolveMateCaseByDisplayId } from "./mateCaseDisplayResolver.ts";
+import { getCasePendingStatus } from "../utils/caseHelper.ts";
+import { checkDischargeCompleteness } from "../utils/dischargeCompleteness.ts";
+import { speakCriticalOverview } from "../utils/criticalSpeech.ts";
+import { formatCaseCompletenessReply, greetingForNow, isCurrentPatientPendingFollowUp } from "./mateReplies.ts";
 
 export interface FastPathResult {
   handled: boolean;

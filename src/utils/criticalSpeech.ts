@@ -7,8 +7,8 @@
  * "Nobody critical" means "nothing critical recorded on saved case sheets" — never "everyone is safe".
  */
 
-import type { ClinicalCase } from "../types";
-import { computeCriticalAlerts, type CriticalAlert } from "./criticalAlerts";
+import type { ClinicalCase } from "../types.ts";
+import { computeCriticalAlerts, type CriticalAlert } from "./criticalAlerts.ts";
 
 export interface CriticalCaseSummary {
   caseId: string;

@@ -605,6 +605,8 @@ export function createHandoverParseStructuredHandler(deps: HandoverParseStructur
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        ? 409
         : aiRes.clarificationRequired ||
           aiRes.verificationStatus === 'incomplete_clinician_review' ||
           aiRes.verificationStatus === 'policy_blocked'
@@ -755,6 +757,8 @@ export function createDischargeSummaryHandler(deps: ExtractionRouteDeps = {}) {
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        ? 409
         : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
         ? 422
         : 503;
@@ -851,6 +855,8 @@ export function createDischargeSummaryGenerateHandler(deps: ExtractionRouteDeps 
     if (!aiRes.ok || !aiRes.data) {
       const status = workspaceConflict
         ? 403
+        : aiRes.safeError?.code === 'IDEMPOTENCY_CONFLICT' || aiRes.safeError?.code === 'REQUEST_IN_PROGRESS'
+        ? 409
         : aiRes.verificationStatus === 'incomplete_clinician_review' || aiRes.verificationStatus === 'policy_blocked'
         ? 422
         : 503;

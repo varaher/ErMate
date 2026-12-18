@@ -11,14 +11,14 @@
  * - "No flag" means "nothing abnormal recorded" — it is NOT a statement that the patient is safe.
  */
 
-import type { ClinicalCase } from "../types";
+import type { ClinicalCase } from "../types.ts";
 import {
   computeCriticalAlerts,
   formatTempBoth,
   latestReadings,
   tempToCelsius,
   type CriticalAlert,
-} from "./criticalAlerts";
+} from "./criticalAlerts.ts";
 
 export interface AbnormalLimit {
   low?: number;

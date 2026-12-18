@@ -108,11 +108,13 @@ export async function deductCredits(
     const snap = await tx.get(userRef);
     if (idempSnap?.exists) {
       const prev = idempSnap.data() || {};
-      return {
-        charged: 0,
-        balanceAfter: typeof prev.balanceAfter === "number" ? prev.balanceAfter : undefined,
-        duplicate: true,
-      };
+      if (prev.status === "completed" || (!prev.status && typeof prev.cost === "number")) {
+        return {
+          charged: 0,
+          balanceAfter: typeof prev.balanceAfter === "number" ? prev.balanceAfter : undefined,
+          duplicate: true,
+        };
+      }
     }
     if (!snap.exists) return { charged: 0 };
     const before = snap.data()?.aiCredits;
@@ -120,6 +122,7 @@ export async function deductCredits(
     const charged = Math.min(cost, Math.max(0, before));
     const after = before - charged;
     const entry = {
+      status: "completed",
       uid,
       action,
       cost: charged,

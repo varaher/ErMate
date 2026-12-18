@@ -7,7 +7,7 @@
  *  - EXISTING PATIENT: the request names (or Patient Focus is on) a verified case; its discharge
  *    preview opens. Asking for a draft is never authorization to discharge or to finalize.
  */
-import { looksLikeFullCaseSheet } from "./mateNewCaseIntent";
+import { looksLikeFullCaseSheet } from "./mateNewCaseIntent.ts";
 
 const VERBS = "prepare|prepping|make|write|create|generate|draft|give|provide|compile|convert|turn|need|want|do|get|build|start|finali[sz]e";
 const DOC = "discharge\\s+(?:summary|summaries|note|notes|sheet|papers?)|\\bds\\b";

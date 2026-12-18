@@ -1,0 +1,87 @@
+/**
+ * src/utils/operationId.ts
+ *
+ * Client-side idempotent operation tracking for AI clinical requests.
+ *
+ * Guarantees:
+ * - Same `(scopeKey, logicalPayload)` reuses the exact same UUID `operationId`
+ *   across transient retries until explicitly cleared.
+ * - Changing the logical payload automatically rotates to a fresh UUID so a
+ *   new clinical request never accidentally collides with a prior key.
+ * - Uses non-reversible deterministic FNV-1a fingerprinting (zero PHI persisted).
+ */
+
+interface ActiveOperationEntry {
+  fingerprint: string;
+  operationId: string;
+}
+
+const activeOperations = new Map<string, ActiveOperationEntry>();
+
+function canonicalStringify(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalStringify(item)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalStringify(obj[k])}`).join(",")}}`;
+}
+
+function fnv1a32(str: string, seed: number): string {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+export function computeOperationFingerprint(payload: unknown): string {
+  const canonical = canonicalStringify(payload);
+  const p1 = fnv1a32(canonical, 0x811c9dc5);
+  const p2 = fnv1a32(canonical.split("").reverse().join(""), 0x9e3779b9);
+  return `${p1}${p2}-${canonical.length}`;
+}
+
+function createOperationUuid(): string {
+  try {
+    if (typeof globalThis.crypto?.randomUUID === "function") {
+      return `op-${globalThis.crypto.randomUUID()}`;
+    }
+  } catch {
+    // ignore
+  }
+  return `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+export function getOrCreateClientOperationId(scopeKey: string, payload: unknown): string {
+  const fingerprint = computeOperationFingerprint(payload);
+  const existing = activeOperations.get(scopeKey);
+  if (existing && existing.fingerprint === fingerprint) {
+    return existing.operationId;
+  }
+  const operationId = createOperationUuid();
+  activeOperations.set(scopeKey, { fingerprint, operationId });
+  return operationId;
+}
+
+export function clearClientOperationId(scopeKey: string): void {
+  activeOperations.delete(scopeKey);
+}
+
+export function createIdempotentHeaders(
+  scopeKey: string,
+  payload: unknown,
+  extraHeaders: Record<string, string> = {}
+): { headers: Record<string, string>; operationId: string } {
+  const operationId = getOrCreateClientOperationId(scopeKey, payload);
+  return {
+    operationId,
+    headers: {
+      ...extraHeaders,
+      "X-Idempotency-Key": operationId,
+    },
+  };
+}

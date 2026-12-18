@@ -719,6 +719,7 @@ export interface DischargeDownstreamContract {
   disposition: string;
   followUpAdvice: string | null;
   returnPrecautions: string | null;
+  pediatricSafety?: PediatricRoutingSafety;
 }
 
 export function mapDischargeOutputToContract(
@@ -750,9 +751,27 @@ export function mapDischargeOutputToContract(
       ? sanitized.investigations.trim()
       : null;
 
+  const rawAge = typeof sanitized.age === "number" && Number.isFinite(sanitized.age) ? sanitized.age : null;
+  const rawAgeUnit =
+    typeof sanitized.ageUnit === "string" && sanitized.ageUnit.trim()
+      ? sanitized.ageUnit.trim()
+      : typeof context?.establishedDemographics?.ageUnit === "string" && context.establishedDemographics.ageUnit.trim()
+      ? context.establishedDemographics.ageUnit.trim()
+      : typeof context?.patientAgeUnit === "string" && context.patientAgeUnit.trim()
+      ? context.patientAgeUnit.trim()
+      : null;
+  const weightFromCtx =
+    typeof context?.establishedDemographics?.weightKg === "number" && Number.isFinite(context.establishedDemographics.weightKg)
+      ? context.establishedDemographics.weightKg
+      : null;
+  const pediatricSafety = resolveLockedPediatricRouting(
+    { age: rawAge, ageUnit: rawAgeUnit, weightKg: weightFromCtx },
+    context
+  );
+
   return {
-    age: typeof sanitized.age === "number" && Number.isFinite(sanitized.age) ? sanitized.age : null,
-    ageUnit: typeof sanitized.ageUnit === "string" && sanitized.ageUnit.trim() ? sanitized.ageUnit.trim() : null,
+    age: rawAge,
+    ageUnit: rawAgeUnit,
     gender: typeof sanitized.gender === "string" && sanitized.gender.trim() ? sanitized.gender.trim() : null,
     hpi: typeof sanitized.hpi === "string" && sanitized.hpi.trim() ? sanitized.hpi.trim() : null,
     presentingComplaints,
@@ -812,6 +831,7 @@ export function mapDischargeOutputToContract(
       typeof sanitized.returnPrecautions === "string" && sanitized.returnPrecautions.trim()
         ? sanitized.returnPrecautions.trim()
         : null,
+    pediatricSafety,
   };
 }
 

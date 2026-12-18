@@ -15,6 +15,7 @@ import fs from "node:fs";
 
 import { CREDIT_COSTS } from "./src/lib/pricing.ts";
 import { meterCredits } from "./server/services/creditMeter.ts";
+import { setAiUsageSinkForTests } from "./server/services/aiUsage.ts";
 import {
   isCaseSheetEngineEnabled,
   isDischargeEngineEnabled,
@@ -346,7 +347,12 @@ async function test(name: string, fn: () => Promise<void> | void) {
 }
 
 async function run() {
-  console.log("=== Phase 2 Clinical AI Engine Integration Verification ===\n");
+  const capturedUsageEvents: any[] = [];
+  setAiUsageSinkForTests(async (row) => {
+    capturedUsageEvents.push(row);
+  });
+  try {
+    console.log("=== Phase 2 Clinical AI Engine Integration Verification ===\n");
 
   await test("P2-01. All feature flags default to false and production_baseline stays active", () => {
     assert.equal(getDefaultPolicyMode(), "production_baseline");
@@ -1205,11 +1211,15 @@ async function run() {
     assert.ok(srvSrc.includes("DUPLICATE_ROUTE_SHADOWED"), "Shadowed duplicate parse-structured must be explicitly guarded");
   });
 
-  console.log(`\nPhase 2 Integration Summary: ${passed} passed, ${failed} failed`);
-  process.exit(failed > 0 ? 1 : 0);
+    console.log(`\nPhase 2 Integration Summary: ${passed} passed, ${failed} failed (aiUsageEvents intercepted: ${capturedUsageEvents.length})`);
+    process.exit(failed > 0 ? 1 : 0);
+  } finally {
+    setAiUsageSinkForTests(null);
+  }
 }
 
 run().catch((err) => {
+  setAiUsageSinkForTests(null);
   console.error("Fatal verification runner error:", err);
   process.exit(1);
 });

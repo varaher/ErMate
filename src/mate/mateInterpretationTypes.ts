@@ -64,6 +64,21 @@ export interface MateInterpretation {
 
 export interface MateInterpretationRequestBody {
   utterance: string;
+  requestId?: string;
+  inUseCaseId?: string | null;
+  focusCaseId?: string | null;
+  caseWorkspaceId?: string | null;
+  expectedCaseRevision?: number | string | null;
+  expectedUpdatedAt?: string | null;
+  isNewDraft?: boolean;
+  contextGeneration?: number;
+  conversationId?: string;
+  censusCases?: Array<{
+    id: string;
+    bedNo?: string | null;
+    displayId?: string | null;
+    patient?: { bedNumber?: string | null };
+  }>;
   conversationContext?: {
     lastReferencedBed?: string | null;
     lastReferencedDisplayId?: string | null;
@@ -88,3 +103,22 @@ export interface MateInterpretationRequestBody {
     unassignedCount?: number;
   };
 }
+
+export interface MateClientContract {
+  writeAuthorization: {
+    authorized: boolean;
+    focusAuthorized: boolean;
+    requiresClarification: boolean;
+    clarificationQuestion?: string;
+    reason?: string;
+  };
+  heldUpdate: { text: string; generation: number; createdAt: number } | null;
+  requiresConfirmation: boolean;
+  disambiguation: {
+    status: string;
+    caseId: string | null;
+    bedNo: string | null;
+  } | null;
+  validatedTasks?: any[];
+}
+

@@ -28,8 +28,14 @@ import {
   refineSymptomsText,
   reverseEMREntries,
 } from "../extraction.ts";
+import { isNormalOnlySectionValue } from "../clinicalLanguageNormalizer.ts";
 import { getOriginalHandoverIdentity, toSafeHandoverAiInput } from "../handoverAiInput.ts";
 import { processScribeChatTurn } from "../scribeChatTurn.ts";
+import {
+  classifyMedications,
+  extractLatestVitalsFromCase,
+  formatStructuredInvestigationResult,
+} from "../../src/utils/handoverModel.ts";
 import { chargeCreditsIdempotently } from "../aiEngine/billing.ts";
 import { executeClinicalAiTask, type EngineOptions } from "../aiEngine/engine.ts";
 import {
@@ -44,6 +50,7 @@ import {
   mapCaseSheetOutputToExtractionContract,
   mapDischargeOutputToContract,
   mapHandoverOutputToContract,
+  resolveLockedPediatricRouting,
   type CaseSheetDownstreamContract,
   type DischargeDownstreamContract,
 } from "../aiEngine/mappers.ts";
@@ -76,6 +83,12 @@ function billingSummary(res: ClinicalAiResponse<any>) {
 
 function failureHttpStatus(aiRes: ClinicalAiResponse<any>, workspaceConflict: boolean): number {
   if (workspaceConflict) return 403;
+  if (
+    aiRes.safeError?.code === "IDEMPOTENCY_CONFLICT" ||
+    aiRes.safeError?.code === "REQUEST_IN_PROGRESS"
+  ) {
+    return 409;
+  }
   if (aiRes.verificationStatus === "policy_blocked") {
     return aiRes.safeError?.code === "KEY_UNSET" ? 503 : 422;
   }
@@ -101,6 +114,98 @@ function buildCaseSheetSystemPrompt(pendingClarification?: string): string {
   ].join("\n");
 }
 
+export type PrimarySurveyDomain = "airway" | "breathing" | "circulation" | "disability" | "exposure";
+
+const PRIMARY_NEGATED_PHRASE_RE =
+  /\b(?:no|without|absent)\s+(?:significant\s+|obvious\s+|external\s+|focal\s+|added\s+|other\s+)?(?:stridor|obstruction|secretions?|wheez(?:e|ing)|crackles?|crepitations?|rhonchi|rales|murmurs?|gallops?|rubs?|edema|oedema|cyanosis|pallor|icterus|clubbing|bleeding|ha?emorrhage|injur(?:y|ies)|rash|deformit(?:y|ies)|burns?|fracture|laceration|wound|bruising|contusion|deficits?|neurological\s+deficit|distress|respiratory\s+distress|trauma|abnormalit(?:y|ies)|findings?)(?:\s*(?:,|or|and)\s*(?:stridor|obstruction|secretions?|wheez(?:e|ing)|crackles?|crepitations?|rhonchi|rash|deformit(?:y|ies)|injur(?:y|ies)|deficits?|cyanosis|bleeding|fracture|laceration|murmurs?|edema|oedema))*\b/gi;
+
+const PRIMARY_NOT_PHRASE_RE =
+  /\bnot\s+(?:obstructed|threatened|distressed|cyanosed|pale|febrile|tender|unequal|dilated|fixed|sluggish)\b/gi;
+
+const PRIMARY_DOMAIN_ABNORMAL_RE: Record<PrimarySurveyDomain, RegExp> = {
+  airway:
+    /\b(?:abnormal|compromised|unstable|impaired|stridor|obstruct(?:ed|ion)|threatened|secretions?|pooled|gurgling|hoarseness|trismus|vomitus|blood\s+in\s+airway|intubated|supraglottic|c-?spine\s+immobili[sz]ed|noisy\s+breathing|angioedema|airway\s+edema)\b/i,
+  breathing:
+    /\b(?:abnormal|compromised|unstable|impaired|wheez(?:e|ing)|rhonchi|crackles?|crepitations?|rales|stridor|decreased\s+air\s+entry|reduced\s+air\s+entry|absent\s+air\s+entry|diminished\s+breath\s+sounds|bronchial\s+breathing|tachypn(?:ea|oea)|bradypn(?:ea|oea)|dyspn(?:ea|oea)|respiratory\s+distress|accessory\s+muscles?|recessions?|retractions?|nasal\s+flaring|cyanosis|hypoxia|hypoxemia|desaturat(?:ion|ing)|pneumothorax|effusion|hyperresonanc(?:e|y)|dullness|flail\s+chest|asymmetric(?:al)?\s+chest)\b/i,
+  circulation:
+    /\b(?:abnormal|compromised|unstable|impaired|delayed\s+crt|prolonged\s+crt|sluggish\s+crt|cool\s+peripher(?:y|ies)|cold\s+peripher(?:y|ies)|clammy|mottled|mottling|feeble\s+pulse|weak\s+pulse|thready\s+pulse|absent\s+pulse|bradycard(?:ia|ic)|tachycard(?:ia|ic)|hypotens(?:ion|ive)|hypertens(?:ion|ive)|shock|pallor|cyanosis|bleeding|ha?emorrhage|irregular\s+(?:pulse|rhythm)|murmur|gallop|rub|raised\s+jvp|elevated\s+jvp|edema|oedema)\b/i,
+  disability:
+    /\b(?:abnormal|compromised|unstable|impaired|unconscious|unresponsive|comatose|drowsy|lethargic|obtunded|stupor(?:ous)?|confused|agitated|irritable|delirious|altered\s+(?:sensorium|mental\s+status)|ams|seizure|convulsion|post-?ictal|unequal\s+pupils?|anisocoria|dilated\s+pupil|fixed\s+pupil|pinpoint\s+pupil|sluggish\s+pupil|non-?reactive|focal\s+(?:deficit|weakness|neurological)|hemiparesis|hemiplegia|paraparesis|facial\s+droop|slurred\s+speech|dysarthria|aphasia|neck\s+stiffness|photophobia|kernig|brudzinski|hypoglycemia)\b/i,
+  exposure:
+    /\b(?:abnormal|compromised|unstable|impaired|fever|febrile|hyperthermia|pyrexia|hypothermia|rigors?|rash|urticaria|urticarial|petechia|purpura|ecchymos|bruis|laceration|wound|abrasion|contusion|swelling|deformit|fracture|dislocation|burn|erythema|cellulitis|abscess|tenderness|bleeding|ha?ematoma|bite|sting|eschar|jaundice|icterus)\b/i,
+};
+
+const PRIMARY_EXPLICIT_NORMAL_RE =
+  /\b(?:patent|clear|normal|unremarkable|nad|wnl|intact|stable|normothermic|afebrile|warm\s+peripher(?:y|ies)|equal\s+(?:bilateral\s+)?air\s+entry|equal\s+air\s+entry|bilateral\s+equal\s+air\s+entry|vesicular\s+breath\s+sounds|pulses?\s+(?:well\s+)?palpable|crt\s*<\s*2|gcs\s*15\s*(?:\/\s*15)?|pupils?\s+equal\s+and\s+reactive|berl|perrl|no\s+stridor|no\s+obstruction|no\s+added\s+sounds|no\s+focal\s+(?:neurological\s+)?deficit|no\s+(?:obvious\s+)?(?:external\s+)?injur(?:y|ies)|nothing\s+significant)\b/i;
+
+export function classifyPrimarySurveyDomainStatus(
+  domain: PrimarySurveyDomain,
+  findingText: string | null | undefined,
+  usedDefaultTemplate = false
+): "Normal" | "Abnormal" | "" {
+  if (!findingText || !String(findingText).trim()) return "";
+  if (usedDefaultTemplate) return "Normal";
+  const raw = String(findingText).trim();
+
+  // Quantitative abnormality checks before negation stripping
+  const gcsMatch = /\bgcs\s*[:=]?\s*(\d{1,2})\s*(?:\/\s*15)?\b/i.exec(raw);
+  if (gcsMatch && parseInt(gcsMatch[1], 10) < 15) return "Abnormal";
+  const evmMatch = /\be(\d)\s*v(\d)\s*m(\d)\b/i.exec(raw);
+  if (evmMatch && parseInt(evmMatch[1], 10) + parseInt(evmMatch[2], 10) + parseInt(evmMatch[3], 10) < 15) {
+    return "Abnormal";
+  }
+
+  const crtMatch = /\b(?:crt|capillary\s*refill(?:\s*time)?)\s*(?:is|of|:|=)?\s*(?:>|>=)?\s*(\d+(?:\.\d+)?)\s*(?:s|sec|secs|seconds?)?\b/i.exec(raw);
+  if (crtMatch) {
+    const crtSec = parseFloat(crtMatch[1]);
+    const isLt = /\bcrt\s*</i.test(raw);
+    if (!isLt && crtSec > 2) return "Abnormal";
+  }
+
+  const spo2Match = /\bspo2\s*[:=]?\s*(\d{2,3})\s*%?/i.exec(raw);
+  if (spo2Match && parseInt(spo2Match[1], 10) < 94) return "Abnormal";
+
+  const tempMatch = /\b(\d{2,3}(?:\.\d+)?)\s*°?\s*([fc])\b/i.exec(raw);
+  if (tempMatch) {
+    const val = parseFloat(tempMatch[1]);
+    const unit = tempMatch[2].toLowerCase();
+    if (unit === "f" && (val >= 100.0 || val <= 95.0)) return "Abnormal";
+    if (unit === "c" && (val >= 37.8 || val <= 35.0)) return "Abnormal";
+  }
+
+  const avpuMatch = /\bavpu\s*[:=]?\s*([avpu])\b/i.exec(raw);
+  if (avpuMatch && avpuMatch[1].toLowerCase() !== "a") return "Abnormal";
+
+  // Strip explicit negated phrases so negative findings do not trigger abnormal matches
+  const cleaned = raw
+    .replace(PRIMARY_NEGATED_PHRASE_RE, " ")
+    .replace(PRIMARY_NOT_PHRASE_RE, " ");
+
+  // Abnormal ALWAYS wins on mixed findings (e.g., "Equal air entry bilaterally with mild bibasal wheeze")
+  if (PRIMARY_DOMAIN_ABNORMAL_RE[domain].test(cleaned)) {
+    return "Abnormal";
+  }
+
+  // Explicit normal statement (with no co-occurring abnormality)
+  if (isNormalOnlySectionValue(raw) || PRIMARY_EXPLICIT_NORMAL_RE.test(raw)) {
+    return "Normal";
+  }
+
+  return "";
+}
+
+function normalizePrimarySurveyField(v: unknown): string | null {
+  if (typeof v === "string") {
+    const t = v.trim();
+    return t ? t : null;
+  }
+  if (v && typeof v === "object") {
+    const formatted = formatClinicalItemSafe(v).trim();
+    return formatted || null;
+  }
+  return null;
+}
+
 function formatContractToScribeExtractShape(
   contract: CaseSheetDownstreamContract,
   rawTranscript: string,
@@ -118,15 +223,27 @@ function formatContractToScribeExtractShape(
   const medPmh = processSampleMedicationsAndPmh(samplePmhStr, sampleMedStr, drugStrList, rawTranscript);
 
   const ps = contract.primarySurvey || {};
-  const airway = ps.airway || (abcdeNormal ? EXAM_DEFAULTS.airway : null);
-  const breathing = ps.breathing || (abcdeNormal ? EXAM_DEFAULTS.respiratoryExamination : null);
-  const circulation = ps.circulation || (abcdeNormal ? EXAM_DEFAULTS.cvsExamination : null);
+  const psAirway = normalizePrimarySurveyField(ps.airway);
+  const psBreathing = normalizePrimarySurveyField(ps.breathing);
+  const psCirculation = normalizePrimarySurveyField(ps.circulation);
+  const psDisability = normalizePrimarySurveyField(ps.disability);
+  const psExposure = normalizePrimarySurveyField(ps.exposure);
+
+  const airwayDefaultUsed = !psAirway && abcdeNormal;
+  const breathingDefaultUsed = !psBreathing && abcdeNormal;
+  const circulationDefaultUsed = !psCirculation && abcdeNormal;
+  const disabilityDefaultUsed = !psDisability && abcdeNormal;
+  const exposureDefaultUsed = !psExposure && abcdeNormal;
+
+  const airway = psAirway || (airwayDefaultUsed ? EXAM_DEFAULTS.airway : null);
+  const breathing = psBreathing || (breathingDefaultUsed ? EXAM_DEFAULTS.respiratoryExamination : null);
+  const circulation = psCirculation || (circulationDefaultUsed ? EXAM_DEFAULTS.cvsExamination : null);
   const disability =
-    ps.disability ||
-    (abcdeNormal ? `Pupils equal & reactive. ${EXAM_DEFAULTS.cnsExamination}` : null);
+    psDisability ||
+    (disabilityDefaultUsed ? `Pupils equal & reactive. ${EXAM_DEFAULTS.cnsExamination}` : null);
   const exposure =
-    ps.exposure ||
-    (abcdeNormal ? "No obvious external injuries, rash, or deformities. Normothermic." : null);
+    psExposure ||
+    (exposureDefaultUsed ? "No obvious external injuries, rash, or deformities. Normothermic." : null);
 
   const sec = contract.secondarySurvey || {};
   const secParts = (
@@ -206,15 +323,15 @@ function formatContractToScribeExtractShape(
     },
     primaryAssessment: {
       airway,
-      airwayStatus: airway ? "Normal" : "",
+      airwayStatus: classifyPrimarySurveyDomainStatus("airway", airway, airwayDefaultUsed),
       breathing,
-      breathingStatus: breathing ? "Normal" : "",
+      breathingStatus: classifyPrimarySurveyDomainStatus("breathing", breathing, breathingDefaultUsed),
       circulation,
-      circulationStatus: circulation ? "Normal" : "",
+      circulationStatus: classifyPrimarySurveyDomainStatus("circulation", circulation, circulationDefaultUsed),
       disability,
-      disabilityStatus: disability ? "Normal" : "",
+      disabilityStatus: classifyPrimarySurveyDomainStatus("disability", disability, disabilityDefaultUsed),
       exposure,
-      exposureStatus: exposure ? "Normal" : "",
+      exposureStatus: classifyPrimarySurveyDomainStatus("exposure", exposure, exposureDefaultUsed),
     },
     secondaryAssessment: secParts,
     progressNotes: drugStrList.join("\n"),
@@ -384,6 +501,8 @@ export function createVoiceDictationHandler(deps: Phase2HandlerDeps = {}) {
       sampleHistory: legacy.sampleHistory,
       vitals: legacy.vitals,
       vitalsHistory: contract.vitalsHistory,
+      primaryAssessment: legacy.primaryAssessment,
+      secondaryAssessment: legacy.secondaryAssessment,
       investigations: [...contract.labs, ...contract.imaging].map(formatClinicalItemSafe).filter(Boolean),
       treatments: contract.drugs.map((d) =>
         typeof d === "string" ? { drugName: d, dose: "", route: "" } : d
@@ -673,6 +792,69 @@ export function createScribeChatHandler(deps: Phase2HandlerDeps = {}) {
 
 // ── 4. Discharge Summary Shared Engine Execution ─────────────────────────────
 
+function formatVitalRecordParts(v: any): string {
+  if (!v || typeof v !== "object") return "";
+  const parts = [
+    v.bp ? `BP ${v.bp}` : "",
+    v.hr != null && v.hr !== "" ? `HR ${v.hr}` : "",
+    v.rr != null && v.rr !== "" ? `RR ${v.rr}` : "",
+    v.spo2 != null && v.spo2 !== "" ? `SpO2 ${v.spo2}%` : "",
+    v.o2Delivery ? `on ${v.o2Delivery}` : "",
+    v.temp != null && v.temp !== "" ? `Temp ${v.temp}` : "",
+    v.grbs != null && v.grbs !== "" ? `GRBS ${v.grbs}` : "",
+    v.gcs != null && v.gcs !== "" ? `GCS ${v.gcs}` : "",
+    v.painScore != null && v.painScore !== "" ? `Pain ${v.painScore}/10` : "",
+    v.timestamp ? `@ ${v.timestamp}` : "",
+  ].filter(Boolean);
+  return parts.join(", ");
+}
+
+function normalizeAgeUnitLabel(unit: unknown, ageNum?: number): "days" | "weeks" | "months" | "years" | null {
+  if (typeof unit !== "string") return null;
+  const u = unit.trim().toLowerCase();
+  if (/^(?:d|day|days)$/.test(u)) return "days";
+  if (/^(?:w|wk|wks|week|weeks)$/.test(u)) return "weeks";
+  if (/^(?:mo|mos|mth|mths|month|months)$/.test(u)) return "months";
+  if (/^(?:y|yr|yrs|year|years)$/.test(u)) return "years";
+  if (ageNum != null && u === "m") return "months";
+  return null;
+}
+
+function serializeInvestigationEntry(i: any): { kind: "resulted" | "pending"; line: string } {
+  const name = String(i?.testName || i?.name || "Investigation").trim();
+  const rawVal = i?.result ?? i?.value;
+  const valStr = rawVal != null ? String(rawVal).trim() : "";
+  const rawStatus = typeof i?.status === "string" ? i.status.trim() : "";
+  const statusLower = rawStatus.toLowerCase();
+  const ts = i?.resultTime || i?.timestamp || i?.time || i?.orderTime || "";
+
+  if (
+    valStr &&
+    !/^(?:pending|ordered|not done|not available|awaiting|in progress)$/i.test(valStr) &&
+    !/^(?:pending|ordered|cancelled|canceled)$/i.test(statusLower)
+  ) {
+    const formatted = formatStructuredInvestigationResult({
+      name,
+      value: valStr,
+      unit: i?.unit,
+      referenceRange: i?.referenceRange,
+      flag: i?.flag,
+      isAbnormal: i?.isAbnormal,
+      timestamp: ts || undefined,
+    });
+    if (formatted) {
+      return { kind: "resulted", line: `- ${formatted}` };
+    }
+  }
+
+  const effectiveStatus = rawStatus || (valStr && /^(?:pending|ordered|awaiting)$/i.test(valStr) ? valStr : "result not documented");
+  const timeTag = ts ? ` [${ts}]` : "";
+  return {
+    kind: "pending",
+    line: `- ${name}: ${effectiveStatus}${timeTag}`,
+  };
+}
+
 export function serializeCaseDataForDischarge(caseData: any): {
   sourceText: string;
   context: Omit<ClinicalAiContext, "uid" | "workspaceId" | "requestId">;
@@ -682,12 +864,62 @@ export function serializeCaseDataForDischarge(caseData: any): {
   const scrubbedObj = deidentifyCaseDataForPrompt(caseData || {});
   const lines: string[] = [];
 
-  const age = caseData?.patient?.age ?? caseData?.pediatricDetails?.age;
+  const rawAge = caseData?.patient?.age ?? caseData?.pediatricDetails?.age ?? caseData?.age;
+  const rawAgeUnit = caseData?.patient?.ageUnit ?? caseData?.pediatricDetails?.ageUnit ?? caseData?.ageUnit;
+  const rawAgeMonths = caseData?.patient?.ageMonths ?? caseData?.pediatricDetails?.ageMonths;
+  const rawAgeDays = caseData?.patient?.ageDays ?? caseData?.pediatricDetails?.ageDays;
+  const ageNum =
+    typeof rawAge === "number" && Number.isFinite(rawAge)
+      ? rawAge
+      : typeof rawAge === "string" && /^\d+(?:\.\d+)?$/.test(rawAge.trim())
+      ? parseFloat(rawAge.trim())
+      : undefined;
+  const ageUnitNorm = normalizeAgeUnitLabel(rawAgeUnit, ageNum);
+
+  const rawWt =
+    caseData?.pediatricDetails?.weight ??
+    caseData?.pediatricDetails?.patientWeight ??
+    caseData?.patient?.weight ??
+    caseData?.weightKg;
+  const wtNum =
+    typeof rawWt === "number" && Number.isFinite(rawWt) && rawWt > 0
+      ? rawWt
+      : typeof rawWt === "string" && parseFloat(rawWt) > 0
+      ? parseFloat(rawWt)
+      : undefined;
+
+  const establishedDemographics = {
+    ...(ageNum != null ? { age: ageNum } : {}),
+    ...(ageUnitNorm ? { ageUnit: ageUnitNorm } : {}),
+    ...(typeof rawAgeMonths === "number" && Number.isFinite(rawAgeMonths) ? { ageMonths: rawAgeMonths } : {}),
+    ...(typeof rawAgeDays === "number" && Number.isFinite(rawAgeDays) ? { ageDays: rawAgeDays } : {}),
+    ...(wtNum != null ? { weightKg: wtNum } : {}),
+  };
+
+  const pedRouting = resolveLockedPediatricRouting(
+    { age: ageNum ?? null, ageUnit: ageUnitNorm ?? null, weightKg: wtNum ?? null },
+    {
+      establishedDemographics,
+      patientAgeYears: ageNum != null && (!ageUnitNorm || ageUnitNorm === "years") ? ageNum : undefined,
+      patientAgeUnit: ageUnitNorm ?? undefined,
+      patientAgeMonths: typeof rawAgeMonths === "number" ? rawAgeMonths : undefined,
+      patientAgeDays: typeof rawAgeDays === "number" ? rawAgeDays : undefined,
+      isPediatric: typeof caseData?.isPediatric === "boolean" ? caseData.isPediatric : undefined,
+    }
+  );
+
   const gender = caseData?.patient?.gender;
-  if (age != null) lines.push(`Age: ${age} years${caseData?.isPediatric ? " (PEDIATRIC)" : ""}`);
+  if (ageNum != null) {
+    const unitDisplay = ageUnitNorm || "years";
+    const routeTag =
+      pedRouting.routing === "pediatric" ? " (PEDIATRIC)" : pedRouting.routing === "adult" ? " (ADULT)" : "";
+    lines.push(`Age: ${ageNum} ${unitDisplay}${routeTag}`);
+  } else if (typeof rawAgeMonths === "number" || typeof rawAgeDays === "number") {
+    const routeTag = pedRouting.routing === "pediatric" ? " (PEDIATRIC)" : "";
+    lines.push(`Age: ${pedRouting.ageLabel}${routeTag}`);
+  }
   if (gender) lines.push(`Gender: ${gender}`);
-  const wt = caseData?.pediatricDetails?.weight ?? caseData?.pediatricDetails?.patientWeight ?? caseData?.weightKg;
-  if (wt != null) lines.push(`Weight: ${wt} kg`);
+  if (wtNum != null) lines.push(`Weight: ${wtNum} kg`);
 
   if (scrubbedObj?.patient?.presentingComplaint) {
     lines.push(`Chief Complaint: ${scrubbedObj.patient.presentingComplaint}`);
@@ -701,50 +933,134 @@ export function serializeCaseDataForDischarge(caseData: any): {
     lines.push(`Events: ${scrubbedObj?.sampleHistory?.events || scrubbedObj?.events}`);
   }
 
-  if (scrubbedObj?.vitals && typeof scrubbedObj.vitals === "object") {
-    const v = scrubbedObj.vitals;
-    const vParts = [
-      v.bp ? `BP ${v.bp}` : "",
-      v.hr != null ? `HR ${v.hr}` : "",
-      v.rr != null ? `RR ${v.rr}` : "",
-      v.spo2 != null ? `SpO2 ${v.spo2}%` : "",
-      v.o2Delivery ? `on ${v.o2Delivery}` : "",
-      v.temp != null ? `Temp ${v.temp}` : "",
-      v.grbs != null ? `GRBS ${v.grbs}` : "",
-      v.gcs != null ? `GCS ${v.gcs}` : "",
-    ].filter(Boolean);
-    if (vParts.length > 0) lines.push(`Vitals on Arrival: ${vParts.join(", ")}`);
+  const arrivalText = formatVitalRecordParts(scrubbedObj?.vitals);
+  if (arrivalText) lines.push(`Vitals on Arrival: ${arrivalText}`);
+
+  const serialHist = Array.isArray(scrubbedObj?.vitalsHistory)
+    ? scrubbedObj.vitalsHistory
+    : Array.isArray(scrubbedObj?.vitalsTrend)
+    ? scrubbedObj.vitalsTrend
+    : [];
+  if (serialHist.length > 0) {
+    const serialLines = serialHist.map(formatVitalRecordParts).filter(Boolean);
+    if (serialLines.length > 0) {
+      lines.push("Serial Vitals:\n" + serialLines.map((l: string) => `- ${l}`).join("\n"));
+    }
+  } else {
+    const latestFromCase = extractLatestVitalsFromCase({
+      vitals: scrubbedObj?.vitals,
+      vitalsHistory: serialHist,
+      notes: Array.isArray(scrubbedObj?.notes) ? scrubbedObj.notes : undefined,
+      o2Delivery: scrubbedObj?.vitals?.o2Delivery,
+    });
+    const latestText = typeof latestFromCase?.latestText === "string" ? latestFromCase.latestText.trim() : "";
+    if (latestText) {
+      lines.push(`Latest Vitals: ${latestText}`);
+    }
   }
 
-  if (scrubbedObj?.dispositionDetails?.dischargeVitals) {
-    const dv = scrubbedObj.dispositionDetails.dischargeVitals;
-    const dvParts = [
-      dv.bp ? `BP ${dv.bp}` : "",
-      dv.hr != null ? `HR ${dv.hr}` : "",
-      dv.rr != null ? `RR ${dv.rr}` : "",
-      dv.spo2 != null ? `SpO2 ${dv.spo2}%` : "",
-      dv.temp != null ? `Temp ${dv.temp}` : "",
-      dv.gcs != null ? `GCS ${dv.gcs}` : "",
-    ].filter(Boolean);
-    if (dvParts.length > 0) lines.push(`Vitals at Discharge: ${dvParts.join(", ")}`);
+  const dischargeText = formatVitalRecordParts(scrubbedObj?.dispositionDetails?.dischargeVitals);
+  if (dischargeText) lines.push(`Vitals at Discharge: ${dischargeText}`);
+
+  const invRaw: any[] = [
+    ...(Array.isArray(scrubbedObj?.investigations) ? scrubbedObj.investigations : []),
+    ...(Array.isArray(scrubbedObj?.investigationResults) ? scrubbedObj.investigationResults : []),
+  ];
+  const invOrdered: any[] = [
+    ...(Array.isArray(scrubbedObj?.investigationsOrdered) ? scrubbedObj.investigationsOrdered : []),
+    ...(Array.isArray(scrubbedObj?.pendingInvestigations) ? scrubbedObj.pendingInvestigations : []),
+  ];
+  const invEntries = invRaw.map((item) =>
+    typeof item === "string"
+      ? { kind: "resulted" as const, line: `- ${item}` }
+      : serializeInvestigationEntry(item)
+  );
+  const resultedInv = invEntries.filter((x) => x.kind === "resulted").map((x) => x.line);
+  const pendingInv = [
+    ...invEntries.filter((x) => x.kind === "pending").map((x) => x.line),
+    ...invOrdered.map((item) =>
+      typeof item === "string"
+        ? `- ${item}: ordered (pending)`
+        : serializeInvestigationEntry({ ...item, status: item?.status || "ordered (pending)" }).line
+    ),
+  ];
+  if (resultedInv.length > 0) {
+    lines.push("Investigations:\n" + resultedInv.join("\n"));
+  }
+  if (pendingInv.length > 0) {
+    lines.push("Pending / Ordered Investigations:\n" + pendingInv.join("\n"));
   }
 
-  if (Array.isArray(scrubbedObj?.investigations) && scrubbedObj.investigations.length > 0) {
-    lines.push(
-      "Investigations:\n" +
-        scrubbedObj.investigations
-          .map((i: any) => `- ${i?.testName || i?.name || "Test"}: ${i?.result || i?.value || "Done"}`)
-          .join("\n")
-    );
-  }
   if (Array.isArray(scrubbedObj?.treatments) && scrubbedObj.treatments.length > 0) {
-    lines.push(
-      "ER Treatments Given:\n" +
-        scrubbedObj.treatments
-          .map((t: any) => `- ${t?.drugName || t?.name || "Medication"} ${t?.dose || ""} ${t?.route || ""} ${t?.timeGiven || ""}`.trim())
-          .join("\n")
+    const formatDischargeMedLine = (s: string) =>
+      s.replace(/\s+\(([A-Za-z0-9/]{1,10})\)(?=\s|$)/, " $1");
+    const meds = classifyMedications(
+      scrubbedObj.treatments,
+      Array.isArray(scrubbedObj.notes) ? scrubbedObj.notes : null
     );
+    if (meds.given.length > 0) {
+      lines.push("ER Treatments Given:\n" + meds.given.map((m) => `- ${formatDischargeMedLine(m)}`).join("\n"));
+    }
+    if (meds.held.length > 0) {
+      lines.push("ER Medications Held:\n" + meds.held.map((m) => `- ${formatDischargeMedLine(m)} (held)`).join("\n"));
+    }
+    if (meds.cancelled.length > 0) {
+      lines.push("ER Medications Cancelled:\n" + meds.cancelled.map((m) => `- ${formatDischargeMedLine(m)} (cancelled)`).join("\n"));
+    }
+    if (meds.notGiven.length > 0) {
+      lines.push("ER Medications Not Given:\n" + meds.notGiven.map((m) => `- ${formatDischargeMedLine(m)} (not given)`).join("\n"));
+    }
+    if (meds.ordered.length > 0) {
+      lines.push("ER Medications Ordered / Pending:\n" + meds.ordered.map((m) => `- ${formatDischargeMedLine(m)} (ordered)`).join("\n"));
+    }
+    if (meds.unknown.length > 0) {
+      lines.push("ER Medications Listed (administration not confirmed):\n" + meds.unknown.map((m) => `- ${formatDischargeMedLine(m)}`).join("\n"));
+    }
+    if (meds.contradictory.length > 0) {
+      lines.push("ER Medications (Conflicting documentation — verify):\n" + meds.contradictory.map((m) => `- ${formatDischargeMedLine(m)}`).join("\n"));
+    }
   }
+
+  const procList = [
+    ...(Array.isArray(scrubbedObj?.otherProcedures) ? scrubbedObj.otherProcedures : []),
+    ...(Array.isArray(scrubbedObj?.procedures) ? scrubbedObj.procedures : []),
+  ];
+  if (procList.length > 0) {
+    const procLines = procList
+      .map((p: any) => {
+        if (typeof p === "string") return `- ${p}`;
+        const name = String(p?.procedure || p?.name || "Procedure").trim();
+        const st = String(p?.status || "status not documented").trim();
+        const meta = [
+          p?.time ? `@ ${p.time}` : "",
+          p?.site ? `site ${p.site}` : "",
+          p?.size ? `size ${p.size}` : "",
+          p?.performer ? `by ${p.performer}` : "",
+          p?.outcome ? `outcome: ${p.outcome}` : "",
+          p?.complications ? `complications: ${p.complications}` : "",
+        ].filter(Boolean);
+        return `- ${name} (${st})${meta.length ? ` — ${meta.join(", ")}` : ""}`;
+      })
+      .filter(Boolean);
+    if (procLines.length > 0) lines.push("Procedures:\n" + procLines.join("\n"));
+  }
+  if (scrubbedObj?.procedureNotes) {
+    lines.push(`Procedure Notes: ${scrubbedObj.procedureNotes}`);
+  }
+
+  if (Array.isArray(scrubbedObj?.infusions) && scrubbedObj.infusions.length > 0) {
+    const infLines = scrubbedObj.infusions.map((inf: any) => {
+      if (typeof inf === "string") return `- ${inf}`;
+      const name = inf?.drugName || inf?.drug || inf?.name || "Infusion";
+      const rate = inf?.rate || inf?.dose || "";
+      const route = inf?.route || "";
+      const st = inf?.status || "status not documented";
+      const span = [inf?.startTime ? `start ${inf.startTime}` : "", inf?.stopTime ? `stop ${inf.stopTime}` : ""].filter(Boolean).join(", ");
+      return `- ${[name, rate, route].filter(Boolean).join(" ")} (${st})${span ? ` [${span}]` : ""}`;
+    });
+    if (infLines.length > 0) lines.push("Infusions:\n" + infLines.join("\n"));
+  }
+
   if (scrubbedObj?.progressNotes) lines.push(`Progress Notes: ${scrubbedObj.progressNotes}`);
   if (scrubbedObj?.provisionalPrimaryDiagnosis || scrubbedObj?.dischargeInfo?.primaryDiagnosis) {
     lines.push(
@@ -768,8 +1084,12 @@ export function serializeCaseDataForDischarge(caseData: any): {
     patientName: rawName,
     context: {
       patientName: rawName || undefined,
-      patientAgeYears: typeof age === "number" ? age : undefined,
-      isPediatric: typeof caseData?.isPediatric === "boolean" ? caseData.isPediatric : undefined,
+      patientAgeYears: pedRouting.ageYearsNormalized ?? (ageNum != null && (!ageUnitNorm || ageUnitNorm === "years") ? ageNum : undefined),
+      patientAgeUnit: ageUnitNorm ?? undefined,
+      patientAgeMonths: typeof rawAgeMonths === "number" ? rawAgeMonths : undefined,
+      patientAgeDays: typeof rawAgeDays === "number" ? rawAgeDays : undefined,
+      establishedDemographics,
+      isPediatric: pedRouting.isPediatric ?? (typeof caseData?.isPediatric === "boolean" ? caseData.isPediatric : undefined),
       caseWorkspaceId:
         typeof caseData?.workspaceId === "string"
           ? caseData.workspaceId
@@ -793,6 +1113,8 @@ export function buildDischargeSystemPrompt(profileState?: string, hospitalName?:
     "You generate JCI/NABH compliant clinical Discharge Summaries in strictly valid JSON.",
     "MANDATORY CLINICAL INTEGRITY RULES:",
     "- Use ONLY facts explicitly documented in the source record. NEVER invent diagnoses, vitals, investigations, past history, or outcomes.",
+    "- Preserve pediatric age units (days, weeks, months, years) accurately.",
+    "- Never label pending or ordered investigations as Done/Normal, and never report held/cancelled/not-given medications as administered.",
     "- DISCHARGE MEDICATIONS RULE: `dischargeMedications` MUST come ONLY from an explicit outpatient discharge prescription or take-home medication order in the source. NEVER copy ER IV/stat/infusion treatments (e.g. noradrenaline, IV bolus, IV stat) into `dischargeMedications`. If none documented, return null or [].",
     "- Preserve arrival vitals (`vitalsOnArrival`) separately from discharge vitals (`vitalsAtDischarge`).",
     "- `courseInHospital` must be factual prose without section headings or SBAR labels.",
@@ -831,6 +1153,7 @@ export function formatContractToAiDischargeData(
     investigationsSummary: contract.investigationsSummary,
     treatmentSummary: contract.treatmentSummary,
     disposition: contract.disposition,
+    pediatricSafety: contract.pediatricSafety,
   };
 }
 
@@ -864,6 +1187,7 @@ export function formatDischargeContractToPlainSummary(contract: DischargeDownstr
 export function formatDischargeContractToEmrShape(contract: DischargeDownstreamContract) {
   return {
     age: contract.age != null ? `${contract.age}${contract.ageUnit ? ` ${contract.ageUnit}` : "y"}` : null,
+    ageUnit: contract.ageUnit,
     gender: contract.gender,
     presentingComplaints: Array.isArray(contract.presentingComplaints)
       ? contract.presentingComplaints.join(", ")
@@ -874,7 +1198,11 @@ export function formatDischargeContractToEmrShape(contract: DischargeDownstreamC
     primarySurvey: contract.primarySurvey,
     vitalsOnArrival: contract.vitalsOnArrival,
     vitalsAtDischarge: contract.vitalsAtDischarge,
-    investigations: contract.investigationsSummary || contract.investigations,
+    investigations:
+      contract.investigationsSummary ||
+      (Array.isArray(contract.investigations)
+        ? contract.investigations.map(formatClinicalItemSafe).filter(Boolean).join("; ")
+        : contract.investigations),
     treatmentGiven: contract.treatmentSummary || contract.treatmentGiven.map(formatClinicalItemSafe).join("; "),
     diagnosisAtDischarge: contract.diagnosisAtDischarge.join("; "),
     dischargeMedications: Array.isArray(contract.dischargeMedications)
@@ -885,6 +1213,7 @@ export function formatDischargeContractToEmrShape(contract: DischargeDownstreamC
     courseInHospital: contract.courseInHospital,
     followUpAdvice: contract.followUpAdvice,
     returnPrecautions: contract.returnPrecautions,
+    pediatricSafety: contract.pediatricSafety,
   };
 }
 

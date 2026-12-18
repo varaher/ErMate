@@ -1105,31 +1105,38 @@ function normalizeAgeUnit(u?: string | null): "days" | "weeks" | "months" | "yea
 export function extractSourceAge(sourceText: string): ParsedSourceAge | null {
   const s = String(sourceText || "");
 
-  // Neonatal / days (e.g., "5dM", "5dF", "5-day-old", "5 days old", "Day 5 newborn")
-  let m = s.match(/\b(\d{1,4})\s*(?:-?\s*days?\s*old|d\s*[mf]\b|d\s+old\b)/i);
+  // Neonatal / days (e.g., "5dM", "5dF", "5-day-old", "5 days old", "Age: 4 days")
+  let m =
+    s.match(/\b(\d{1,4})\s*(?:-?\s*days?\s*old|d\s*[mf]\b|d\s+old\b)/i) ||
+    s.match(/\bage\s*[:=]?\s*(\d{1,4})\s*(?:days?|d)\b/i) ||
+    s.match(/\b(\d{1,4})\s*(?:days?|d)\s+(?:old|neonate|newborn|infant|baby|boy|girl|male|female)\b/i);
   if (m) {
     const v = parseInt(m[1], 10);
     const approxYears = v / 365.25;
     return { value: v, unit: "days", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
-  // Weeks (e.g., "3-week-old", "3 weeks old", "3wM")
-  m = s.match(/\b(\d{1,3})\s*(?:-?\s*weeks?\s*old|w\s*[mf]\b|wks?\s*old\b)/i);
+  // Weeks (e.g., "3-week-old", "3 weeks old", "3wM", "Age: 3 weeks")
+  m =
+    s.match(/\b(\d{1,3})\s*(?:-?\s*weeks?\s*old|w\s*[mf]\b|wks?\s*old\b)/i) ||
+    s.match(/\bage\s*[:=]?\s*(\d{1,3})\s*(?:weeks?|wks?|w)\b/i);
   if (m) {
     const v = parseInt(m[1], 10);
     const approxYears = v / 52.1429;
     return { value: v, unit: "weeks", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
-  // Months (e.g., "4moF", "4-month-old", "4 months old", "6 mo infant", "216 months")
-  m = s.match(/\b(\d{1,3})\s*(?:-?\s*months?\s*old|months?\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?|mos?\s*[mf]\b|mo\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?)/i);
+  // Months (e.g., "4moF", "4-month-old", "4 months old", "6 mo infant", "216 months", "Age: 4 months")
+  m =
+    s.match(/\b(\d{1,3})\s*(?:-?\s*months?\s*old|months?\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?|mos?\s*[mf]\b|mo\b(?:\s*(?:old|infant|baby|boy|girl|male|female))?)/i) ||
+    s.match(/\bage\s*[:=]?\s*(\d{1,3})\s*(?:months?|mos?|mths?|mo)\b/i);
   if (m) {
     const v = parseInt(m[1], 10);
     const approxYears = v / 12;
     return { value: v, unit: "months", ageYearsApprox: approxYears, isPediatric: Math.floor(approxYears) <= 16 };
   }
 
-  // Years (e.g., "6yo", "6 y/o", "6-year-old", "54M", "54/F", "Age: 54")
+  // Years (e.g., "6yo", "6 y/o", "6-year-old", "54M", "54/F", "Age: 54", "Age: 54 years")
   m =
     s.match(/\b(\d{1,3})\s*(?:-?\s*(?:years?\s*old|y\/o|yo|yrs?\s*old))\b/i) ||
     s.match(/\b(\d{1,3})\s*\/?\s*([MF])\b/) ||
