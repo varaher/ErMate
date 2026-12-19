@@ -29,8 +29,13 @@ import {
   isGeminiNeonQuotaConfirmed,
 } from "../aiEngine/policies.ts";
 import {
+  AUTHORIZED_CONFIRM_TOKEN,
+  AUTHORIZED_LIVE_CAP_INR,
   BenchmarkAlreadyRunningError,
+  LiveBenchmarkAlreadyExecutedError,
+  launchAuthorizedLiveBenchmarkWorker,
   launchIsolatedBenchmarkWorker,
+  type LiveWorkerLaunchOptions,
   type WorkerLaunchOptions,
   type WorkerLaunchResult,
 } from "../aiEngine/isolatedBenchmarkLauncher.ts";
@@ -653,6 +658,106 @@ export function createIsolatedWorkerCheckHandler(deps: IsolatedWorkerCheckDeps =
   };
 }
 
+export interface AuthorizedLiveBenchmarkDeps {
+  env?: NodeJS.ProcessEnv;
+  launchLiveFn?: (opts: LiveWorkerLaunchOptions) => Promise<WorkerLaunchResult>;
+  lockPath?: string;
+  liveReportPath?: string;
+}
+
+export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchmarkDeps = {}) {
+  const env = deps.env || process.env;
+  const launchLiveFn = deps.launchLiveFn || launchAuthorizedLiveBenchmarkWorker;
+
+  return async (req: AuthRequest, res: Response) => {
+    // 1. Hard gate: disabled by default and never available in production
+    if (!isPhase3cDiagnosticEnabled(env)) {
+      return res.status(404).json({ error: "Not found" });
+    }
+
+    // 2. Platform-admin-only verification
+    if (!req.user || !isVerifiedPlatformAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: "Verified platform admin access required.",
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    // 3. Strict explicit authorization payload validation
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (body.confirmLive !== AUTHORIZED_CONFIRM_TOKEN) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_AUTHORIZATION_TOKEN",
+        error: "Explicit live benchmark confirmation token is required.",
+      });
+    }
+    if (body.authorizedBudgetInr !== AUTHORIZED_LIVE_CAP_INR) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_AUTHORIZED_BUDGET",
+        error: `Authorized budget must equal exactly ₹${AUTHORIZED_LIVE_CAP_INR}.`,
+      });
+    }
+    const maxRetriesPerCall =
+      body.maxRetriesPerCall === undefined ? 1 : Number(body.maxRetriesPerCall);
+    if (!Number.isInteger(maxRetriesPerCall) || (maxRetriesPerCall !== 0 && maxRetriesPerCall !== 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_RETRY_LIMIT",
+        error: "maxRetriesPerCall must be 0 or 1.",
+      });
+    }
+
+    try {
+      const result = await launchLiveFn({
+        authorizationToken: AUTHORIZED_CONFIRM_TOKEN,
+        authorizedBudgetInr: AUTHORIZED_LIVE_CAP_INR,
+        maxRetriesPerCall,
+        parentEnv: env,
+        ...(deps.lockPath ? { lockPath: deps.lockPath } : {}),
+        ...(deps.liveReportPath ? { liveReportPath: deps.liveReportPath } : {}),
+      });
+      return res.status(result.ok ? 200 : 500).json({
+        success: result.ok,
+        executedAt: new Date().toISOString(),
+        readOnly: false,
+        isolatedProcess: true,
+        authorizedCapInr: AUTHORIZED_LIVE_CAP_INR,
+        firestoreWritesMade: 0,
+        creditsCharged: 0,
+        worker: result,
+        note:
+          "Executed ONE authorized Phase 3C.3 live benchmark inside an isolated child process with synthetic fixtures only. Report saved to benchmark-results/phase3c3-live-report.{json,md}.",
+      });
+    } catch (err: any) {
+      if (
+        err instanceof LiveBenchmarkAlreadyExecutedError ||
+        err?.code === "LIVE_BENCHMARK_ALREADY_EXECUTED"
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "LIVE_BENCHMARK_ALREADY_EXECUTED",
+          error: "The authorized one-shot Phase 3C.3 live benchmark has already been executed.",
+        });
+      }
+      if (err instanceof BenchmarkAlreadyRunningError || err?.code === "BENCHMARK_ALREADY_RUNNING") {
+        return res.status(409).json({
+          success: false,
+          code: "BENCHMARK_ALREADY_RUNNING",
+          error: "Another benchmark execution is already running.",
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: "Failed to launch authorized live benchmark worker.",
+      });
+    }
+  };
+}
+
 // Disabled-by-default gate runs BEFORE requireAuth so disabled/prod environments reveal zero auth surface
 router.get(
   "/provider-check",
@@ -676,6 +781,18 @@ router.post(
   },
   requireAuth,
   createIsolatedWorkerCheckHandler()
+);
+
+router.post(
+  "/authorized-live-benchmark",
+  (req, res, next) => {
+    if (!isPhase3cDiagnosticEnabled()) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    return next();
+  },
+  requireAuth,
+  createAuthorizedLiveBenchmarkHandler()
 );
 
 export default router;

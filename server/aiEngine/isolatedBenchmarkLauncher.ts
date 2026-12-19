@@ -17,11 +17,14 @@
  */
 
 import { spawn } from "node:child_process";
-import { closeSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 export const DEFAULT_BENCHMARK_LOCK_PATH = join(tmpdir(), "ermate-phase3c-benchmark.lock");
+export const AUTHORIZED_LIVE_CAP_INR = 325;
+export const DEFAULT_LIVE_REPORT_PATH = resolve("benchmark-results/phase3c3-live-report.json");
+export const AUTHORIZED_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED";
 
 const ALLOWED_BASE_ENV_KEYS = [
   "PATH",
@@ -57,6 +60,17 @@ export class BenchmarkAlreadyRunningError extends Error {
     super("Another benchmark execution is already in progress. Concurrent or duplicate runs are blocked.");
     this.name = "BenchmarkAlreadyRunningError";
     this.lockInfo = lockInfo;
+  }
+}
+
+export class LiveBenchmarkAlreadyExecutedError extends Error {
+  readonly code = "LIVE_BENCHMARK_ALREADY_EXECUTED";
+  readonly reportPath: string;
+
+  constructor(reportPath: string) {
+    super("The authorized one-shot Phase 3C.3 live benchmark report already exists. Duplicate paid runs are blocked.");
+    this.name = "LiveBenchmarkAlreadyExecutedError";
+    this.reportPath = reportPath;
   }
 }
 
@@ -161,6 +175,9 @@ export interface WorkerLaunchResult {
     totals: {
       totalPlannedCalls: number;
       totalExecutedCalls: number;
+      totalClinicallyScored?: number;
+      totalBlockedOrUnavailable?: number;
+      totalBudgetExceeded?: number;
       actualExpenditureInr: number;
     };
     budgetLedger: {
@@ -176,9 +193,40 @@ export interface WorkerLaunchResult {
       estimatedSpendInr: number;
       reconciledProviderChargesInr: number | null;
     };
+    permanentlySkippedProviders?: string[];
+    permanentlySkippedModels?: string[];
+    liveReportPath?: string | null;
+    sectionShortlists?: Array<{
+      section: string;
+      label: string;
+      executedCalls: number;
+      clinicallyScored: number;
+      blockedOrUnavailable: number;
+      safetyDisqualifiedCount: number;
+      actualInr: number;
+      topShortlist: Array<{
+        modelId: string;
+        passRatePercent: number;
+        avgLatencyMs: number;
+        totalCostInr: number;
+      }>;
+    }>;
     enforceableLimits: Record<string, string>;
   } | null;
   errorSummary: string | null;
+}
+
+export interface LiveWorkerLaunchOptions {
+  authorizationToken: string;
+  authorizedBudgetInr: number;
+  maxRetriesPerCall?: number;
+  timeoutMs?: number;
+  lockPath?: string;
+  liveReportPath?: string;
+  outputDir?: string;
+  reportPrefix?: string;
+  runnerPath?: string;
+  parentEnv?: NodeJS.ProcessEnv;
 }
 
 /**
@@ -193,8 +241,191 @@ export function buildWorkerArgs(mode: "dry_run"): string[] {
   return args;
 }
 
+/**
+ * Builds strict non-secret CLI arguments for the one-shot authorized live benchmark worker.
+ * Never includes API keys, user tokens, or unvalidated strings.
+ */
+export function buildLiveWorkerArgs(options: {
+  authorizationToken: string;
+  authorizedBudgetInr: number;
+  maxRetriesPerCall?: number;
+  outputDir?: string;
+  reportPrefix?: string;
+}): string[] {
+  if (options.authorizationToken !== AUTHORIZED_CONFIRM_TOKEN) {
+    throw new Error("Invalid live benchmark authorization token.");
+  }
+  if (
+    typeof options.authorizedBudgetInr !== "number" ||
+    !Number.isFinite(options.authorizedBudgetInr) ||
+    options.authorizedBudgetInr <= 0 ||
+    options.authorizedBudgetInr > AUTHORIZED_LIVE_CAP_INR
+  ) {
+    throw new Error(
+      `Authorized live benchmark budget must be a positive number <= ₹${AUTHORIZED_LIVE_CAP_INR}.`
+    );
+  }
+  const retries = options.maxRetriesPerCall ?? 1;
+  if (!Number.isInteger(retries) || retries < 0 || retries > 1) {
+    throw new Error("Authorized live benchmark maxRetriesPerCall must be 0 or 1.");
+  }
+  const safePrefix = (options.reportPrefix || "phase3c3-live-report").replace(/[^a-zA-Z0-9_-]/g, "");
+  const args = [
+    "--live",
+    `--confirm-live=${AUTHORIZED_CONFIRM_TOKEN}`,
+    `--authorize-budget-inr=${options.authorizedBudgetInr}`,
+    `--max-retries=${retries}`,
+    "--mode=single_model",
+    "--runs=1",
+    `--report-prefix=${safePrefix}`,
+    "--stdout-summary",
+    "--lock-managed-by-parent",
+  ];
+  if (options.outputDir) {
+    args.push(`--output-dir=${options.outputDir}`);
+  }
+  return args;
+}
+
 const SUMMARY_START = "<<<ERMATE_BENCHMARK_SUMMARY_JSON>>>";
 const SUMMARY_END = "<<<END_ERMATE_BENCHMARK_SUMMARY_JSON>>>";
+
+function parseSanitizedSummary(stdout: string): WorkerLaunchResult["summary"] {
+  const startIdx = stdout.indexOf(SUMMARY_START);
+  const endIdx = stdout.indexOf(SUMMARY_END);
+  if (startIdx === -1 || endIdx <= startIdx) return null;
+  const jsonStr = stdout.slice(startIdx + SUMMARY_START.length, endIdx).trim();
+  try {
+    const raw = JSON.parse(jsonStr);
+    return {
+      dryRun: Boolean(raw.dryRun),
+      liveAuthorizationStatus: String(raw.liveAuthorizationStatus || "unknown"),
+      providerRuntimeAccess: {
+        openaiKeyPresent: Boolean(raw.providerRuntimeAccess?.openaiKeyPresent),
+        anthropicKeyPresent: Boolean(raw.providerRuntimeAccess?.anthropicKeyPresent),
+        geminiKeyPresent: Boolean(raw.providerRuntimeAccess?.geminiKeyPresent),
+      },
+      totals: {
+        totalPlannedCalls: Number(raw.totals?.totalPlannedCalls || 0),
+        totalExecutedCalls: Number(raw.totals?.totalExecutedCalls || 0),
+        ...(raw.totals?.totalClinicallyScored !== undefined
+          ? { totalClinicallyScored: Number(raw.totals.totalClinicallyScored || 0) }
+          : {}),
+        ...(raw.totals?.totalBlockedOrUnavailable !== undefined
+          ? { totalBlockedOrUnavailable: Number(raw.totals.totalBlockedOrUnavailable || 0) }
+          : {}),
+        ...(raw.totals?.totalBudgetExceeded !== undefined
+          ? { totalBudgetExceeded: Number(raw.totals.totalBudgetExceeded || 0) }
+          : {}),
+        actualExpenditureInr: Number(raw.totals?.actualExpenditureInr || 0),
+      },
+      budgetLedger: {
+        authorizedCapInr: Number(raw.budgetLedger?.authorizedCapInr || 0),
+        reservedConnectivityProbesInr: Number(raw.budgetLedger?.reservedConnectivityProbesInr || 0),
+        reservedCallsInr: Number(raw.budgetLedger?.reservedCallsInr || 0),
+        totalProjectedInr: Number(raw.budgetLedger?.totalProjectedInr || 0),
+        remainingHeadroomInr: Number(raw.budgetLedger?.remainingHeadroomInr || 0),
+        costStatus: String(raw.budgetLedger?.costStatus || "estimated_price_table_not_reconciled"),
+      },
+      spendAccounting: {
+        spendBasis: String(raw.spendAccounting?.spendBasis || "estimated_price_table"),
+        estimatedSpendInr: Number(raw.spendAccounting?.estimatedSpendInr || 0),
+        reconciledProviderChargesInr:
+          raw.spendAccounting?.reconciledProviderChargesInr === null
+            ? null
+            : Number(raw.spendAccounting?.reconciledProviderChargesInr || 0),
+      },
+      ...(Array.isArray(raw.permanentlySkippedProviders)
+        ? { permanentlySkippedProviders: raw.permanentlySkippedProviders.map(String) }
+        : {}),
+      ...(Array.isArray(raw.permanentlySkippedModels)
+        ? { permanentlySkippedModels: raw.permanentlySkippedModels.map(String) }
+        : {}),
+      ...(raw.liveReportPath !== undefined
+        ? { liveReportPath: raw.liveReportPath ? String(raw.liveReportPath) : null }
+        : {}),
+      ...(Array.isArray(raw.sectionShortlists) ? { sectionShortlists: raw.sectionShortlists } : {}),
+      enforceableLimits:
+        raw.enforceableLimits && typeof raw.enforceableLimits === "object"
+          ? raw.enforceableLimits
+          : {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function runSpawnedWorker(params: {
+  workerArgs: string[];
+  childEnv: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  maxCaptureBytes: number;
+}): Promise<WorkerLaunchResult> {
+  return new Promise<WorkerLaunchResult>((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const child = spawn(process.execPath, params.workerArgs, {
+      env: params.childEnv,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, params.timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdout.length < params.maxCaptureBytes) {
+        stdout += chunk.toString("utf8");
+      }
+    });
+
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < params.maxCaptureBytes) {
+        stderr += chunk.toString("utf8");
+      }
+    });
+
+    child.on("error", () => {
+      clearTimeout(timer);
+      resolvePromise({
+        ok: false,
+        exitCode: null,
+        signal: null,
+        timedOut: false,
+        isolatedProcess: true,
+        parentEnvMutated: false,
+        secretsPassedInCliArgs: false,
+        summary: null,
+        errorSummary: "Failed to spawn isolated benchmark worker process.",
+      });
+    });
+
+    child.on("close", (exitCode, signal) => {
+      clearTimeout(timer);
+      const parsedSummary = parseSanitizedSummary(stdout);
+      const ok = exitCode === 0 && !timedOut && parsedSummary !== null;
+      resolvePromise({
+        ok,
+        exitCode,
+        signal,
+        timedOut,
+        isolatedProcess: true,
+        parentEnvMutated: false,
+        secretsPassedInCliArgs: false,
+        summary: parsedSummary,
+        errorSummary: ok
+          ? null
+          : timedOut
+            ? "Isolated benchmark worker timed out."
+            : `Isolated benchmark worker exited with code ${exitCode ?? "null"}.`,
+      });
+    });
+  });
+}
 
 export async function launchIsolatedBenchmarkWorker(
   options: WorkerLaunchOptions
@@ -211,115 +442,53 @@ export async function launchIsolatedBenchmarkWorker(
   const workerArgs = [tsxCliPath, runnerPath, ...buildWorkerArgs(options.mode)];
 
   try {
-    return await new Promise<WorkerLaunchResult>((resolvePromise) => {
-      let stdout = "";
-      let stderr = "";
-      let timedOut = false;
-      const MAX_CAPTURE_BYTES = 128 * 1024;
+    return await runSpawnedWorker({
+      workerArgs,
+      childEnv,
+      timeoutMs,
+      maxCaptureBytes: 128 * 1024,
+    });
+  } finally {
+    lock.release();
+  }
+}
 
-      const child = spawn(process.execPath, workerArgs, {
-        env: childEnv,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+/**
+ * Launches ONE explicitly authorized live benchmark run inside an isolated child process.
+ * Enforces single-flight atomic locking AND one-shot report existence guard.
+ */
+export async function launchAuthorizedLiveBenchmarkWorker(
+  options: LiveWorkerLaunchOptions
+): Promise<WorkerLaunchResult> {
+  const cliArgs = buildLiveWorkerArgs({
+    authorizationToken: options.authorizationToken,
+    authorizedBudgetInr: options.authorizedBudgetInr,
+    maxRetriesPerCall: options.maxRetriesPerCall,
+    outputDir: options.outputDir,
+    reportPrefix: options.reportPrefix,
+  });
 
-      const timer = setTimeout(() => {
-        timedOut = true;
-        child.kill("SIGKILL");
-      }, timeoutMs);
+  const liveReportPath = resolve(options.liveReportPath || DEFAULT_LIVE_REPORT_PATH);
+  if (existsSync(liveReportPath)) {
+    throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+  }
 
-      child.stdout.on("data", (chunk: Buffer) => {
-        if (stdout.length < MAX_CAPTURE_BYTES) {
-          stdout += chunk.toString("utf8");
-        }
-      });
+  const lock = acquireBenchmarkLock("isolated_worker_authorized_live", options.lockPath);
+  try {
+    if (existsSync(liveReportPath)) {
+      throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+    }
+    const timeoutMs = Math.max(10_000, Math.min(900_000, options.timeoutMs ?? 600_000));
+    const runnerPath = resolve(options.runnerPath || "clinical_ai_benchmark_runner.ts");
+    const tsxCliPath = resolve("node_modules/tsx/dist/cli.mjs");
+    const childEnv = buildIsolatedWorkerEnv(options.parentEnv || process.env);
+    const workerArgs = [tsxCliPath, runnerPath, ...cliArgs];
 
-      child.stderr.on("data", (chunk: Buffer) => {
-        if (stderr.length < MAX_CAPTURE_BYTES) {
-          stderr += chunk.toString("utf8");
-        }
-      });
-
-      child.on("error", () => {
-        clearTimeout(timer);
-        resolvePromise({
-          ok: false,
-          exitCode: null,
-          signal: null,
-          timedOut: false,
-          isolatedProcess: true,
-          parentEnvMutated: false,
-          secretsPassedInCliArgs: false,
-          summary: null,
-          errorSummary: "Failed to spawn isolated benchmark worker process.",
-        });
-      });
-
-      child.on("close", (exitCode, signal) => {
-        clearTimeout(timer);
-        let parsedSummary: WorkerLaunchResult["summary"] = null;
-        const startIdx = stdout.indexOf(SUMMARY_START);
-        const endIdx = stdout.indexOf(SUMMARY_END);
-        if (startIdx !== -1 && endIdx > startIdx) {
-          const jsonStr = stdout.slice(startIdx + SUMMARY_START.length, endIdx).trim();
-          try {
-            const raw = JSON.parse(jsonStr);
-            parsedSummary = {
-              dryRun: Boolean(raw.dryRun),
-              liveAuthorizationStatus: String(raw.liveAuthorizationStatus || "unknown"),
-              providerRuntimeAccess: {
-                openaiKeyPresent: Boolean(raw.providerRuntimeAccess?.openaiKeyPresent),
-                anthropicKeyPresent: Boolean(raw.providerRuntimeAccess?.anthropicKeyPresent),
-                geminiKeyPresent: Boolean(raw.providerRuntimeAccess?.geminiKeyPresent),
-              },
-              totals: {
-                totalPlannedCalls: Number(raw.totals?.totalPlannedCalls || 0),
-                totalExecutedCalls: Number(raw.totals?.totalExecutedCalls || 0),
-                actualExpenditureInr: Number(raw.totals?.actualExpenditureInr || 0),
-              },
-              budgetLedger: {
-                authorizedCapInr: Number(raw.budgetLedger?.authorizedCapInr || 0),
-                reservedConnectivityProbesInr: Number(raw.budgetLedger?.reservedConnectivityProbesInr || 0),
-                reservedCallsInr: Number(raw.budgetLedger?.reservedCallsInr || 0),
-                totalProjectedInr: Number(raw.budgetLedger?.totalProjectedInr || 0),
-                remainingHeadroomInr: Number(raw.budgetLedger?.remainingHeadroomInr || 0),
-                costStatus: String(raw.budgetLedger?.costStatus || "estimated_price_table_not_reconciled"),
-              },
-              spendAccounting: {
-                spendBasis: String(raw.spendAccounting?.spendBasis || "estimated_price_table"),
-                estimatedSpendInr: Number(raw.spendAccounting?.estimatedSpendInr || 0),
-                reconciledProviderChargesInr:
-                  raw.spendAccounting?.reconciledProviderChargesInr === null
-                    ? null
-                    : Number(raw.spendAccounting?.reconciledProviderChargesInr || 0),
-              },
-              enforceableLimits:
-                raw.enforceableLimits && typeof raw.enforceableLimits === "object"
-                  ? raw.enforceableLimits
-                  : {},
-            };
-          } catch {
-            parsedSummary = null;
-          }
-        }
-
-        const ok = exitCode === 0 && !timedOut && parsedSummary !== null;
-        resolvePromise({
-          ok,
-          exitCode,
-          signal,
-          timedOut,
-          isolatedProcess: true,
-          parentEnvMutated: false,
-          secretsPassedInCliArgs: false,
-          summary: parsedSummary,
-          errorSummary: ok
-            ? null
-            : timedOut
-              ? "Isolated benchmark worker timed out."
-              : `Isolated benchmark worker exited with code ${exitCode ?? "null"}.`,
-        });
-      });
+    return await runSpawnedWorker({
+      workerArgs,
+      childEnv,
+      timeoutMs,
+      maxCaptureBytes: 256 * 1024,
     });
   } finally {
     lock.release();

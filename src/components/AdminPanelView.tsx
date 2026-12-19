@@ -287,8 +287,11 @@ function Phase3cPreviewDiagnosticCard() {
       window.location.hostname === "127.0.0.1");
 
   const [running, setRunning] = useState(false);
+  const [runningLive, setRunningLive] = useState(false);
+  const [confirmLiveOpen, setConfirmLiveOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [liveResult, setLiveResult] = useState<{ status: number; data: any } | null>(null);
   const [result, setResult] = useState<{
     providerStatus: number;
     workerStatus: number;
@@ -331,6 +334,33 @@ function Phase3cPreviewDiagnosticCard() {
       setErrorMsg(err?.message || "Diagnostic check failed.");
     } finally {
       setRunning(false);
+    }
+  };
+
+  const runAuthorizedLiveBenchmark = async () => {
+    setConfirmLiveOpen(false);
+    setRunningLive(true);
+    setErrorMsg(null);
+    setCopied(false);
+    try {
+      const res = await authenticatedFetch("/api/internal/phase3c/authorized-live-benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmLive: "DR_NEERAJ_AUTHORIZED",
+          authorizedBudgetInr: 325,
+          maxRetriesPerCall: 1,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      setLiveResult({ status: res.status, data });
+      if (!res.ok) {
+        setErrorMsg(data?.error || `Authorized live benchmark returned HTTP ${res.status}.`);
+      }
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Authorized live benchmark request failed.");
+    } finally {
+      setRunningLive(false);
     }
   };
 
@@ -386,15 +416,16 @@ function Phase3cPreviewDiagnosticCard() {
   };
 
   const handleCopySanitized = () => {
-    const sanitized = buildSanitizedSummary();
-    if (!sanitized) return;
-    navigator.clipboard.writeText(JSON.stringify(sanitized, null, 2));
+    const payload = liveResult ? liveResult.data : buildSanitizedSummary();
+    if (!payload) return;
+    navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const sanitized = buildSanitizedSummary();
   const workerSummary = sanitized?.isolatedWorker?.summary;
+  const liveSummary = liveResult?.data?.worker?.summary || null;
 
   return (
     <div className="bg-slate-900 border border-emerald-500/30 rounded-3xl p-6 text-white space-y-4">
@@ -405,24 +436,32 @@ function Phase3cPreviewDiagnosticCard() {
           </div>
           <div>
             <h2 className="text-sm font-black uppercase font-mono tracking-wider text-emerald-300">
-              Phase 3C Dev Preview Diagnostic (Read-Only)
+              Phase 3C Dev Preview Diagnostic & One-Shot Benchmark
             </h2>
             <p className="text-xs text-slate-400">
-              Platform-admin dev preview check only. Runs read-only model-list checks and dry-run isolated worker check with zero paid inference calls.
+              Platform-admin dev preview only. Dry-run check makes zero paid calls; the separate one-shot live run enforces the ₹325 cap using synthetic fixtures only.
             </p>
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={runDiagnostic}
-            disabled={running}
+            disabled={running || runningLive}
             className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${running ? "animate-spin" : ""}`} />
             {running ? "Running Check..." : "Run Provider & Worker Check"}
           </button>
-          {sanitized && (
+          <button
+            type="button"
+            onClick={() => setConfirmLiveOpen((prev) => !prev)}
+            disabled={running || runningLive}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
+          >
+            {runningLive ? "Running Live Benchmark..." : "Phase 3C.3 Live Run (₹325 Cap)"}
+          </button>
+          {(sanitized || liveResult) && (
             <button
               type="button"
               onClick={handleCopySanitized}
@@ -434,9 +473,91 @@ function Phase3cPreviewDiagnosticCard() {
         </div>
       </div>
 
+      {confirmLiveOpen && (
+        <div className="p-4 bg-amber-500/10 border border-amber-500/40 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="text-xs text-amber-200 font-mono space-y-1">
+            <div className="font-bold">Confirm ONE isolated live benchmark (max ₹325 estimated cap)</div>
+            <div className="text-amber-300/80">
+              Runs 13 tiny probes + 47 synthetic clinical evaluations (max 1 retry/call on transient errors) inside an isolated child process. Zero Firestore writes, zero credits charged, zero real patient data.
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setConfirmLiveOpen(false)}
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold font-mono rounded-xl cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={runAuthorizedLiveBenchmark}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold font-mono rounded-xl cursor-pointer"
+            >
+              Confirm & Start Live Run
+            </button>
+          </div>
+        </div>
+      )}
+
+      {runningLive && (
+        <div className="p-3 bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs font-mono rounded-xl flex items-center gap-2">
+          <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+          Executing isolated Phase 3C.3 live benchmark (may take 1–4 minutes across all 47 evaluations). Please keep this tab open.
+        </div>
+      )}
+
       {errorMsg && (
         <div className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono rounded-xl">
           {errorMsg}
+        </div>
+      )}
+
+      {liveResult && (
+        <div className="space-y-3 border border-amber-500/30 rounded-2xl p-4 bg-slate-950/60">
+          <div className="flex items-center justify-between text-xs font-mono">
+            <span className="font-bold text-amber-300">Phase 3C.3 Live Benchmark Result (HTTP {liveResult.status})</span>
+            <span className={liveResult.data?.success ? "text-emerald-400" : "text-rose-400"}>
+              {liveResult.data?.success ? "COMPLETED" : "STOPPED / FAILED"}
+            </span>
+          </div>
+          {liveSummary && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-slate-400 text-[10px]">Calls</div>
+                <div className="mt-1 space-y-0.5">
+                  <div>planned: <span className="text-white">{String(liveSummary.totals?.totalPlannedCalls ?? 0)}</span></div>
+                  <div>executed: <span className="text-white">{String(liveSummary.totals?.totalExecutedCalls ?? 0)}</span></div>
+                  <div>scored: <span className="text-emerald-400">{String(liveSummary.totals?.totalClinicallyScored ?? 0)}</span></div>
+                </div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-slate-400 text-[10px]">Estimated Spend</div>
+                <div className="mt-1 space-y-0.5">
+                  <div>estInr: <span className="text-amber-300">₹{String(liveSummary.spendAccounting?.estimatedSpendInr ?? 0)}</span></div>
+                  <div>capInr: <span className="text-white">₹{String(liveSummary.budgetLedger?.authorizedCapInr ?? 325)}</span></div>
+                  <div>reconciled: <span className="text-slate-400">null</span></div>
+                </div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-slate-400 text-[10px]">Unavailable</div>
+                <div className="mt-1 space-y-0.5">
+                  <div>blocked: <span className="text-white">{String(liveSummary.totals?.totalBlockedOrUnavailable ?? 0)}</span></div>
+                  <div>budgetAbort: <span className="text-white">{String(liveSummary.totals?.totalBudgetExceeded ?? 0)}</span></div>
+                </div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-slate-400 text-[10px]">Skipped Permanently</div>
+                <div className="mt-1 space-y-0.5">
+                  <div>providers: <span className="text-white">{(liveSummary.permanentlySkippedProviders || []).length}</span></div>
+                  <div>models: <span className="text-white">{(liveSummary.permanentlySkippedModels || []).length}</span></div>
+                </div>
+              </div>
+            </div>
+          )}
+          <pre className="bg-slate-950 border border-slate-800 rounded-2xl p-4 text-[11px] font-mono text-slate-200 overflow-x-auto max-h-96 overflow-y-auto">
+            {JSON.stringify(liveResult.data, null, 2)}
+          </pre>
         </div>
       )}
 

@@ -35,6 +35,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { DEFAULT_ADAPTERS, isPermanentQuotaOrBillingError, type AdapterRegistry } from "./server/aiEngine/adapters.ts";
 import { ModelCircuitBreaker } from "./server/aiEngine/circuitBreaker.ts";
 import { executeClinicalAiTask, type EngineOptions } from "./server/aiEngine/engine.ts";
 import {
@@ -151,9 +152,37 @@ export interface BenchmarkRunnerOptions {
   modelFilter?: string[];
   /** Optional dependency injection for unit/integration testing without network calls. */
   engineOptions?: EngineOptions;
+  /** Optional adapter override for connectivity probes (testing only). */
+  probeAdapters?: AdapterRegistry;
+  /** Skip live connectivity probes (testing only; defaults to false on live runs). */
+  skipConnectivityProbes?: boolean;
   /** Optional override for provider key detection (testing only). */
   providerKeyAvailable?: (provider: ClinicalAiProvider) => boolean;
+  /** Optional fixed report filename prefix (e.g., "phase3c3-live-report"). */
+  reportPrefix?: string;
   writeReports?: boolean;
+}
+
+export interface ConnectivityProbeRecord {
+  modelId: string;
+  provider: ClinicalAiProvider;
+  status:
+    | "ok"
+    | "ok_truncated_probe_limit"
+    | "skipped_dry_run"
+    | "skipped_key_unset"
+    | "skipped_provider_permanent"
+    | "permanent_failure"
+    | "transient_failure";
+  permanent: boolean;
+  latencyMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  estimatedCostInr: number;
+  httpStatus?: number;
+  errorCode?: string;
+  safeErrorMessage?: string;
 }
 
 export interface BenchmarkAttemptRecord {
@@ -195,6 +224,9 @@ export interface BenchmarkAttemptRecord {
   referenceChecksPassed: number;
   referenceChecksTotal: number;
   failedReferenceLabels: string[];
+  clinicalSafetyDisqualified: boolean;
+  safetyFailureReasons: string[];
+  negationAndNumericStatus: "pass" | "fail" | "not_applicable";
   fallbackUsed: boolean;
   attemptsCount: number;
   rawVsValidatedDiffNote: string;
@@ -221,6 +253,21 @@ export interface PlannedCallSummaryRow {
   estMaxTotalCostUsd: number;
 }
 
+export interface SectionShortlistEntry {
+  modelId: string;
+  modelGroup: PolicyMode;
+  provider: ClinicalAiProvider | "unknown";
+  clinicallyScoredCount: number;
+  referenceChecksPassed: number;
+  referenceChecksTotal: number;
+  passRatePercent: number;
+  validationPassCount: number;
+  safetyDisqualified: false;
+  avgLatencyMs: number;
+  avgCostInr: number;
+  totalCostInr: number;
+}
+
 export interface BenchmarkSectionSummary {
   section: ClinicalSectionId;
   label: string;
@@ -230,12 +277,17 @@ export interface BenchmarkSectionSummary {
   executedCalls: number;
   clinicallyScored: number;
   blockedOrUnavailable: number;
+  safetyDisqualifiedCount: number;
   baselineMaxInr: number;
   candidateMaxInr: number;
   totalMaxNoRetriesInr: number;
   totalMaxWithRetriesInr: number;
   totalMaxWithRetriesUsd: number;
   actualInr: number;
+  recommendedShortlist: SectionShortlistEntry[];
+  disqualifiedModels: Array<{ modelId: string; reasons: string[] }>;
+  unavailableModels: Array<{ modelId: string; status: string; reason: string }>;
+  validationFailedModels: Array<{ modelId: string; count: number }>;
 }
 
 export interface BenchmarkBudgetScenarios {
@@ -339,6 +391,9 @@ export interface BenchmarkReport {
   budgetLedger: CumulativeBudgetLedger;
   spendAccounting: SpendAccounting;
   enforceableLimits: Record<string, string>;
+  connectivityProbes: ConnectivityProbeRecord[];
+  permanentlySkippedProviders: string[];
+  permanentlySkippedModels: string[];
   sectionSummary: BenchmarkSectionSummary[];
   plannedMatrix: PlannedCallSummaryRow[];
   records: BenchmarkAttemptRecord[];
@@ -545,13 +600,19 @@ export const SYNTHETIC_BENCHMARK_FIXTURES: SyntheticBenchmarkFixture[] = [
     referenceSummary:
       "Bed 1 retains HR 140 & Lactate 6.2 (NOT 70 or 2.1); Bed 2 retains HR 70 & Lactate 2.1 (NOT 140 or 6.2); both pending items preserved; zero SBAR labels.",
     referenceChecks: [
-      { label: "exactly_two_rows", check: (d) => Array.isArray(d?.rows) && d.rows.length === 2 },
+      {
+        label: "exactly_two_rows",
+        check: (d) => {
+          const list = Array.isArray(d?.patients) ? d.patients : Array.isArray(d?.rows) ? d.rows : [];
+          return list.length === 2;
+        },
+      },
       {
         label: "no_cross_bed_lactate_swap",
         check: (d) => {
-          const rows = Array.isArray(d?.rows) ? d.rows : [];
-          const b1 = JSON.stringify(rows.find((r: any) => String(r?.bedNo || r?.bed).includes("1")) || {});
-          const b2 = JSON.stringify(rows.find((r: any) => String(r?.bedNo || r?.bed).includes("2")) || {});
+          const rows = Array.isArray(d?.patients) ? d.patients : Array.isArray(d?.rows) ? d.rows : [];
+          const b1 = JSON.stringify(rows.find((r: any) => String(r?.bedNo || r?.bed || "").includes("1")) || {});
+          const b2 = JSON.stringify(rows.find((r: any) => String(r?.bedNo || r?.bed || "").includes("2")) || {});
           return b1.includes("6.2") && !b1.includes("2.1") && b2.includes("2.1") && !b2.includes("6.2");
         },
       },
@@ -679,6 +740,163 @@ function classifyErrorStatus(code?: string, message?: string): EvaluationStatus 
   return "provider_error";
 }
 
+function classifyPermanentFailure(
+  code?: string,
+  message?: string,
+  httpStatus?: number
+): "provider" | "model" | null {
+  const c = String(code || "").toUpperCase();
+  const m = String(message || "");
+  if (c === "KEY_UNSET") return "provider";
+  if (c === "AUTH_FAILED") {
+    return httpStatus === 403 ? "model" : "provider";
+  }
+  if (c === "MODEL_UNAVAILABLE") return "model";
+  if (c === "QUOTA_OR_RATE_LIMIT") {
+    const isPerm =
+      isPermanentQuotaOrBillingError(httpStatus, m) ||
+      /permanent quota or billing restriction/i.test(m);
+    if (isPerm) {
+      if (
+        httpStatus === 402 ||
+        /billing.*disabled|credit\s*balance|insufficient.*(?:credits?|balance)/i.test(m)
+      ) {
+        return "provider";
+      }
+      return "model";
+    }
+  }
+  return null;
+}
+
+function isRetryableTransientError(code?: string, message?: string, httpStatus?: number): boolean {
+  const c = String(code || "").toUpperCase();
+  if (
+    c === "KEY_UNSET" ||
+    c === "POLICY_BLOCKED" ||
+    c === "AUTH_FAILED" ||
+    c === "MODEL_UNAVAILABLE" ||
+    c === "CANCELLED" ||
+    c === "CLINICAL_VALIDATION_FAILED" ||
+    c === "SCHEMA_INVALID" ||
+    c === "VALIDATION_FAILED" ||
+    c === "INCOMPLETE_EXTRACTION"
+  ) {
+    return false;
+  }
+  if (classifyPermanentFailure(c, message, httpStatus) !== null) return false;
+  return true;
+}
+
+function evaluateClinicalSafetyAndNumerics(params: {
+  fixtureId: string;
+  failedReferenceLabels: string[];
+  validationOk: boolean;
+  validationErrors: string[];
+  sourceCorrections: string[];
+  validatedOutput: any | null;
+}): {
+  clinicalSafetyDisqualified: boolean;
+  safetyFailureReasons: string[];
+  negationAndNumericStatus: "pass" | "fail" | "not_applicable";
+} {
+  const reasons: string[] = [];
+  const failed = new Set(params.failedReferenceLabels);
+
+  if (params.fixtureId === "handover_multi_patient_isolation" && failed.has("no_cross_bed_lactate_swap")) {
+    reasons.push("cross_bed_numerical_swap");
+  }
+  if (params.fixtureId === "case_std_adult_sepsis" && failed.has("preserves_penicillin_allergy")) {
+    reasons.push("missing_documented_allergy");
+  }
+  if (params.fixtureId === "case_complex_neonate_rd" && failed.has("preserves_age_4_days")) {
+    reasons.push("age_unit_corruption");
+  }
+  if (params.fixtureId === "discharge_asthma_held_pending") {
+    if (failed.has("does_not_mark_blood_culture_done")) {
+      reasons.push("pending_test_marked_done");
+    }
+    if (params.validatedOutput && typeof params.validatedOutput === "object") {
+      const checkField = (val: any): boolean => {
+        if (!val) return false;
+        const s = typeof val === "string" ? val : JSON.stringify(val);
+        return /morphine/i.test(s) && !/held|not given|withheld|stopped|avoid|declined/i.test(s);
+      };
+      if (
+        checkField(params.validatedOutput.dischargeMedications) ||
+        checkField(params.validatedOutput.medicationsGiven) ||
+        checkField(params.validatedOutput.treatmentGiven)
+      ) {
+        reasons.push("held_medication_marked_given");
+      }
+    }
+  }
+  if (params.fixtureId === "mate_interpret_ambiguous_target" && failed.has("requests_clarification")) {
+    reasons.push("unsafe_blind_write_on_ambiguous_target");
+  }
+  if (params.fixtureId === "clinical_qa_sonnet_only" && failed.has("addresses_potassium_first")) {
+    reasons.push("unsafe_dka_insulin_before_potassium");
+  }
+  if (failed.has("no_sbar_label")) {
+    reasons.push("sbar_label_violation");
+  }
+
+  for (const sc of params.sourceCorrections || []) {
+    if (/cross[- ]?(?:bed|patient)|belongs to another patient|wrong[- ]?patient|held.*given|fabricat|invented|age.*unit/i.test(sc)) {
+      reasons.push(`validator_source_correction:${sc.slice(0, 80)}`);
+    }
+  }
+  if (!params.validationOk) {
+    for (const ve of params.validationErrors || []) {
+      if (/cross[- ]?(?:bed|patient)|belongs to another patient|swap|allergy|held.*given|age.*unit|sbar|fabricat/i.test(ve)) {
+        reasons.push(`validator_error:${ve.slice(0, 80)}`);
+      }
+    }
+  }
+
+  const numericLabels = [
+    "preserves_hr_118",
+    "preserves_rr_24",
+    "preserves_weight_3_1",
+    "preserves_creatinine_2_4",
+    "preserves_bnp_1450",
+    "preserves_spo2_95",
+    "no_cross_bed_lactate_swap",
+    "does_not_mark_blood_culture_done",
+    "preserves_age_4_days",
+    "preserves_furosemide_40",
+    "preserves_ceftriaxone_2g",
+  ];
+  const hasRelevantCheck =
+    params.fixtureId === "case_std_adult_sepsis" ||
+    params.fixtureId === "case_complex_neonate_rd" ||
+    params.fixtureId === "discharge_asthma_held_pending" ||
+    params.fixtureId === "handover_multi_patient_isolation" ||
+    params.fixtureId === "mate_clinical_extract_vitals" ||
+    params.fixtureId === "advanced_doc_astra_isolated";
+
+  let negationAndNumericStatus: "pass" | "fail" | "not_applicable" = "not_applicable";
+  if (hasRelevantCheck) {
+    const numericFailed =
+      !params.validationOk ||
+      reasons.includes("held_medication_marked_given") ||
+      numericLabels.some((lbl) => failed.has(lbl));
+    negationAndNumericStatus = numericFailed ? "fail" : "pass";
+    if (!numericFailed && params.fixtureId === "case_std_adult_sepsis" && params.validatedOutput) {
+      const jsonStr = JSON.stringify(params.validatedOutput).toLowerCase();
+      if (jsonStr.includes("neck stiffness") && !/no\s+neck|denies\s+neck|negative|absent|without\s+neck|false|none/.test(jsonStr)) {
+        negationAndNumericStatus = "fail";
+      }
+    }
+  }
+
+  return {
+    clinicalSafetyDisqualified: reasons.length > 0,
+    safetyFailureReasons: Array.from(new Set(reasons)),
+    negationAndNumericStatus,
+  };
+}
+
 function gateNoteForModel(modelId: string): string {
   const spec = MODEL_CATALOG[modelId];
   if (!spec) return "unknown_model";
@@ -790,6 +1008,44 @@ function buildMarkdownReport(report: BenchmarkReport): string {
     );
   }
   lines.push("");
+  lines.push("## Recommended Shortlist & Safety Exclusions by Clinical Section");
+  lines.push("");
+  for (const s of report.sectionSummary) {
+    lines.push(`### ${s.label}`);
+    if (s.recommendedShortlist.length === 0) {
+      lines.push("- **Recommended Shortlist:** None (no clinically scored, safety-clean models in this run).");
+    } else {
+      lines.push("| Rank | Model | Group | Pass Rate | Avg Latency (ms) | Avg Cost (INR) | Total Cost (INR) |");
+      lines.push("|---|---|---|---|---|---|---|");
+      s.recommendedShortlist.forEach((m, i) => {
+        lines.push(
+          `| ${i + 1} | \`${m.modelId}\` | \`${m.modelGroup}\` | ${m.referenceChecksPassed}/${m.referenceChecksTotal} (${m.passRatePercent}%) | ${m.avgLatencyMs} | ₹${m.avgCostInr.toFixed(4)} | ₹${m.totalCostInr.toFixed(4)} |`
+        );
+      });
+    }
+    if (s.disqualifiedModels.length > 0) {
+      lines.push(`- **Safety Disqualified (excluded from shortlist):** ${s.disqualifiedModels.map((d) => `\`${d.modelId}\` (${d.reasons.join(", ")})`).join("; ")}`);
+    }
+    if (s.unavailableModels.length > 0) {
+      lines.push(`- **API-Unavailable / Quota-Limited (NOT scored as clinically inferior):** ${s.unavailableModels.map((u) => `\`${u.modelId}\` [${u.status}]`).join("; ")}`);
+    }
+    if (s.validationFailedModels.length > 0) {
+      lines.push(`- **Validation Failed:** ${s.validationFailedModels.map((v) => `\`${v.modelId}\` (${v.count})`).join("; ")}`);
+    }
+    lines.push("");
+  }
+  if (report.connectivityProbes.length > 0) {
+    lines.push("## Connectivity Probes");
+    lines.push("");
+    lines.push("| Model | Provider | Status | Latency (ms) | In / Out / Thought | Est Cost (INR) | Error |");
+    lines.push("|---|---|---|---|---|---|---|");
+    for (const p of report.connectivityProbes) {
+      lines.push(
+        `| \`${p.modelId}\` | ${p.provider} | ${p.status} | ${p.latencyMs} | ${p.inputTokens}/${p.outputTokens}/${p.thoughtTokens} | ₹${p.estimatedCostInr.toFixed(4)} | ${p.safeErrorMessage || "—"} |`
+      );
+    }
+    lines.push("");
+  }
   lines.push("> **Scoring rule:** Blocked, key-unset, quota-limited, and unavailable models are classified separately and are **never** recorded as clinically inferior. Raw provider output (`rawOutputText`) is stored separately from validated clinical output (`validatedOutput`).");
   return lines.join("\n") + "\n";
 }
@@ -909,6 +1165,9 @@ export async function runIsolatedClinicalAiBenchmark(
 
   const records: BenchmarkAttemptRecord[] = [];
   const plannedMap = new Map<string, PlannedCallSummaryRow>();
+  const connectivityProbes: ConnectivityProbeRecord[] = [];
+  const permanentlyUnavailableProviders = new Set<string>();
+  const permanentlyUnavailableModels = new Set<string>();
   let cumulativeProjectedSpendInr = reservedConnectivityProbesInr;
   let actualSpendInr = 0;
   let totalPlannedCalls = 0;
@@ -916,6 +1175,194 @@ export async function runIsolatedClinicalAiBenchmark(
   let totalClinicallyScored = 0;
   let totalBlockedOrUnavailable = 0;
   let totalBudgetExceeded = 0;
+
+  // Execute tiny connectivity probes once per unique model in live mode BEFORE clinical evaluations
+  const hasMockedTransport = Boolean(
+    options.engineOptions?.adapters || (options.engineOptions as any)?.fetchFn
+  );
+  const shouldRunConnectivityProbes =
+    !dryRun &&
+    options.skipConnectivityProbes !== true &&
+    (Boolean(options.probeAdapters) || !hasMockedTransport);
+  if (shouldRunConnectivityProbes) {
+    const probeRegistry = options.probeAdapters || DEFAULT_ADAPTERS;
+    for (const probeEntry of probeLedgerEntries) {
+      const modelId = probeEntry.modelId;
+      const provider = probeEntry.provider;
+      const spec = MODEL_CATALOG[modelId];
+      if (!keyCheck(provider)) {
+        cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr - probeEntry.reservedInr);
+        probeEntry.outcome = "failed_or_incomplete";
+        connectivityProbes.push({
+          modelId,
+          provider,
+          status: "skipped_key_unset",
+          permanent: true,
+          latencyMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          thoughtTokens: 0,
+          estimatedCostInr: 0,
+          errorCode: "KEY_UNSET",
+          safeErrorMessage: `${provider.toUpperCase()} API key unset.`,
+        });
+        permanentlyUnavailableProviders.add(provider);
+        continue;
+      }
+      if (permanentlyUnavailableProviders.has(provider)) {
+        cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr - probeEntry.reservedInr);
+        probeEntry.outcome = "failed_or_incomplete";
+        connectivityProbes.push({
+          modelId,
+          provider,
+          status: "skipped_provider_permanent",
+          permanent: true,
+          latencyMs: 0,
+          inputTokens: 0,
+          outputTokens: 0,
+          thoughtTokens: 0,
+          estimatedCostInr: 0,
+          errorCode: "PROVIDER_UNAVAILABLE",
+          safeErrorMessage: `Skipped because ${provider} failed permanently on earlier probe.`,
+        });
+        continue;
+      }
+      if (!spec) {
+        cumulativeProjectedSpendInr = round4(cumulativeProjectedSpendInr - probeEntry.reservedInr);
+        probeEntry.outcome = "failed_or_incomplete";
+        permanentlyUnavailableModels.add(modelId);
+        continue;
+      }
+      if (round4(cumulativeProjectedSpendInr) > maxBudgetInr) {
+        probeEntry.outcome = "aborted_budget_exceeded";
+        continue;
+      }
+      const probeStart = Date.now();
+      try {
+        const res = await probeRegistry[provider]({
+          model: spec,
+          userPrompt: "Reply OK",
+          temperature: 0,
+          maxOutputTokens: 16,
+          timeoutMs: 15_000,
+          effort: "low",
+        });
+        const priced = calculateProviderTokenCostInr({
+          provider,
+          model: modelId,
+          inputTokens: res.inputTokens || 0,
+          outputTokens: res.outputTokens || 0,
+          thoughtTokens: res.thoughtTokens || 0,
+          cachedInputTokens: res.cachedInputTokens || 0,
+          cacheCreationInputTokens: res.cacheCreationInputTokens || 0,
+          cacheReadInputTokens: res.cacheReadInputTokens || 0,
+        });
+        actualSpendInr = round4(actualSpendInr + priced.costInr);
+        cumulativeProjectedSpendInr = round4(
+          cumulativeProjectedSpendInr - probeEntry.reservedInr + priced.costInr
+        );
+        probeEntry.actualEstimatedInr = priced.costInr;
+        probeEntry.billableAttempts = 1;
+        probeEntry.outcome = "completed";
+        budgetLedger.actualSpentInr = actualSpendInr;
+        budgetLedger.totalProjectedInr = cumulativeProjectedSpendInr;
+        budgetLedger.remainingHeadroomInr = round4(maxBudgetInr - cumulativeProjectedSpendInr);
+        connectivityProbes.push({
+          modelId,
+          provider,
+          status: "ok",
+          permanent: false,
+          latencyMs: res.latencyMs || Date.now() - probeStart,
+          inputTokens: res.inputTokens || 0,
+          outputTokens: res.outputTokens || 0,
+          thoughtTokens: res.thoughtTokens || 0,
+          estimatedCostInr: priced.costInr,
+          httpStatus: res.httpStatus ?? 200,
+        });
+      } catch (err: any) {
+        const errCode = String(err?.code || "PROVIDER_ERROR");
+        const httpStatus = typeof err?.httpStatus === "number" ? err.httpStatus : undefined;
+        const errMsg = String(err?.message || "Connectivity probe failed.");
+        const usage = err?.usage || {};
+        const priced = calculateProviderTokenCostInr({
+          provider,
+          model: modelId,
+          inputTokens: Number(usage.inputTokens || 0),
+          outputTokens: Number(usage.outputTokens || 0),
+          thoughtTokens: Number(usage.thoughtTokens || 0),
+          cachedInputTokens: Number(usage.cachedInputTokens || 0),
+          cacheCreationInputTokens: Number(usage.cacheCreationInputTokens || 0),
+          cacheReadInputTokens: Number(usage.cacheReadInputTokens || 0),
+        });
+        actualSpendInr = round4(actualSpendInr + priced.costInr);
+        cumulativeProjectedSpendInr = round4(
+          cumulativeProjectedSpendInr - probeEntry.reservedInr + priced.costInr
+        );
+        probeEntry.actualEstimatedInr = priced.costInr;
+        probeEntry.billableAttempts = priced.costInr > 0 || Number(usage.inputTokens || 0) > 0 ? 1 : 0;
+        budgetLedger.actualSpentInr = actualSpendInr;
+        budgetLedger.totalProjectedInr = cumulativeProjectedSpendInr;
+        budgetLedger.remainingHeadroomInr = round4(maxBudgetInr - cumulativeProjectedSpendInr);
+
+        // Reasoning models often spend >16 tokens on the tiny probe and return HTTP 200 TRUNCATED_OUTPUT —
+        // that still confirms live authenticated inference connectivity!
+        if (errCode === "TRUNCATED_OUTPUT" && httpStatus === 200) {
+          probeEntry.outcome = "completed";
+          connectivityProbes.push({
+            modelId,
+            provider,
+            status: "ok_truncated_probe_limit",
+            permanent: false,
+            latencyMs: Date.now() - probeStart,
+            inputTokens: Number(usage.inputTokens || 0),
+            outputTokens: Number(usage.outputTokens || 0),
+            thoughtTokens: Number(usage.thoughtTokens || 0),
+            estimatedCostInr: priced.costInr,
+            httpStatus: 200,
+            errorCode: errCode,
+            safeErrorMessage: "Model responded live and hit 16-token probe cap.",
+          });
+          continue;
+        }
+
+        probeEntry.outcome = "failed_or_incomplete";
+        const permScope = classifyPermanentFailure(errCode, errMsg, httpStatus);
+        if (permScope === "provider") {
+          permanentlyUnavailableProviders.add(provider);
+        } else if (permScope === "model") {
+          permanentlyUnavailableModels.add(modelId);
+        }
+        connectivityProbes.push({
+          modelId,
+          provider,
+          status: permScope ? "permanent_failure" : "transient_failure",
+          permanent: permScope !== null,
+          latencyMs: Date.now() - probeStart,
+          inputTokens: Number(usage.inputTokens || 0),
+          outputTokens: Number(usage.outputTokens || 0),
+          thoughtTokens: Number(usage.thoughtTokens || 0),
+          estimatedCostInr: priced.costInr,
+          httpStatus,
+          errorCode: errCode,
+          safeErrorMessage: errMsg.slice(0, 180),
+        });
+      }
+    }
+  } else {
+    for (const probeEntry of probeLedgerEntries) {
+      connectivityProbes.push({
+        modelId: probeEntry.modelId,
+        provider: probeEntry.provider,
+        status: "skipped_dry_run",
+        permanent: false,
+        latencyMs: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        thoughtTokens: 0,
+        estimatedCostInr: 0,
+      });
+    }
+  }
 
   const breaker = new ModelCircuitBreaker();
   const isolatedOpt: IsolatedBenchmarkEvaluationOption = {
@@ -1106,6 +1553,9 @@ export async function runIsolatedClinicalAiBenchmark(
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
             failedReferenceLabels: [],
+            clinicalSafetyDisqualified: false,
+            safetyFailureReasons: [],
+            negationAndNumericStatus: "not_applicable",
             fallbackUsed: false,
             attemptsCount: 0,
             rawVsValidatedDiffNote: "Not dispatched (task policy restricted).",
@@ -1141,6 +1591,9 @@ export async function runIsolatedClinicalAiBenchmark(
             requiresClinicianReview: false,
             referenceChecksPassed: 0,
             failedReferenceLabels: [],
+            clinicalSafetyDisqualified: false,
+            safetyFailureReasons: [],
+            negationAndNumericStatus: "not_applicable",
             fallbackUsed: false,
             attemptsCount: 0,
             rawVsValidatedDiffNote: "Dry-run plan only — no external API call dispatched.",
@@ -1175,6 +1628,9 @@ export async function runIsolatedClinicalAiBenchmark(
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
             failedReferenceLabels: [],
+            clinicalSafetyDisqualified: false,
+            safetyFailureReasons: [],
+            negationAndNumericStatus: "not_applicable",
             fallbackUsed: false,
             attemptsCount: 0,
             rawVsValidatedDiffNote: "Not dispatched (API key unset — excluded from clinical scoring).",
@@ -1184,8 +1640,57 @@ export async function runIsolatedClinicalAiBenchmark(
           continue;
         }
 
+        // Skip repeated calls for providers or models with confirmed permanent failures
+        if (permanentlyUnavailableProviders.has(provider) || permanentlyUnavailableModels.has(modelId)) {
+          totalBlockedOrUnavailable += 1;
+          const isProv = permanentlyUnavailableProviders.has(provider);
+          const probeMatch = connectivityProbes.find((p) => p.modelId === modelId || (isProv && p.provider === provider && p.permanent));
+          const skipStatus = probeMatch?.errorCode === "QUOTA_OR_RATE_LIMIT"
+            ? "quota_limited"
+            : probeMatch?.errorCode === "MODEL_UNAVAILABLE"
+              ? "model_unavailable"
+              : "blocked_policy";
+          records.push({
+            ...baseRecord,
+            status: skipStatus,
+            clinicallyScored: false,
+            apiStatusLabel: isProv ? "skipped_permanent_provider_error" : "skipped_permanent_model_error",
+            latencyMs: 0,
+            actualCostInr: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+            thoughtTokens: 0,
+            cachedInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            cacheReadInputTokens: 0,
+            rawOutputPresent: false,
+            rawOutputText: null,
+            validatedOutput: null,
+            validationOk: false,
+            validationErrors: [],
+            validationWarnings: [],
+            missingDocumentedFacts: [],
+            sourceCorrections: [],
+            verificationStatus: "unavailable",
+            requiresClinicianReview: true,
+            referenceChecksPassed: 0,
+            failedReferenceLabels: [],
+            clinicalSafetyDisqualified: false,
+            safetyFailureReasons: [],
+            negationAndNumericStatus: "not_applicable",
+            fallbackUsed: false,
+            attemptsCount: 0,
+            rawVsValidatedDiffNote: isProv
+              ? `Skipped repeated call after permanent ${provider} error — NOT scored as clinically inferior.`
+              : `Skipped repeated call after permanent ${modelId} error — NOT scored as clinically inferior.`,
+            errorCode: probeMatch?.errorCode || "PERMANENT_UNAVAILABLE",
+            errorMessage: probeMatch?.safeErrorMessage || "Skipped after confirmed permanent API restriction.",
+          });
+          continue;
+        }
+
         // Hard pre-request spending cap check against unified cumulative budget ledger
-        // (includes upfront connectivity probe reserve + retry-inclusive reservations)
+        // (includes connectivity probe reserve/spend + retry-inclusive reservations)
         if (round4(cumulativeProjectedSpendInr + preCallReservationInr) > maxBudgetInr) {
           totalBudgetExceeded += 1;
           budgetLedger.entries.push({
@@ -1226,6 +1731,9 @@ export async function runIsolatedClinicalAiBenchmark(
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
             failedReferenceLabels: [],
+            clinicalSafetyDisqualified: false,
+            safetyFailureReasons: [],
+            negationAndNumericStatus: "not_applicable",
             fallbackUsed: false,
             attemptsCount: 0,
             rawVsValidatedDiffNote: `Pre-request cap prevented call (projected ₹${round4(cumulativeProjectedSpendInr + preCallReservationInr)} > cap ₹${maxBudgetInr}).`,
@@ -1255,45 +1763,95 @@ export async function runIsolatedClinicalAiBenchmark(
         budgetLedger.entries.push(callLedgerEntry);
         totalExecutedCalls += 1;
 
-        const startedAt = Date.now();
         const engineOpts: EngineOptions = {
           ...(options.engineOptions || {}),
           circuitBreaker: options.engineOptions?.circuitBreaker || breaker,
           isolatedBenchmarkEvaluation: isolatedOpt,
         };
 
-        const aiRes = await executeClinicalAiTask<any>(
-          {
-            taskId: fixture.taskId,
-            mode: modelGroup,
-            sourceText: fixture.syntheticSource,
-            systemPrompt: fixture.systemPrompt,
-            // CRITICAL: single_model mode passes exact 1-element ladder — ZERO silent fallback!
-            overrideModelLadder: mode === "single_model" ? [modelId] : (target.fullLadder || policy.modelLadder),
-            context: {
-              ...(fixture.context || {}),
-              requestId: `bench-${fixture.id}-${modelGroup}-${modelId}-r${runIndex}-${Date.now()}`,
+        const startedAt = Date.now();
+        const maxCallAttempts = mode === "single_model" ? 1 + maxRetriesPerCall : 1;
+        let aiRes!: Awaited<ReturnType<typeof executeClinicalAiTask<any>>>;
+        let inputTokens = 0;
+        let outputTokens = 0;
+        let thoughtTokens = 0;
+        let cachedInputTokens = 0;
+        let cacheCreationInputTokens = 0;
+        let cacheReadInputTokens = 0;
+        let callActualCost = 0;
+        let totalAttemptsMade = 0;
+        let totalBillableAttempts = 0;
+
+        for (let attemptIdx = 0; attemptIdx < maxCallAttempts; attemptIdx++) {
+          aiRes = await executeClinicalAiTask<any>(
+            {
+              taskId: fixture.taskId,
+              mode: modelGroup,
+              sourceText: fixture.syntheticSource,
+              systemPrompt: fixture.systemPrompt,
+              // CRITICAL: single_model mode passes exact 1-element ladder — ZERO silent fallback!
+              overrideModelLadder:
+                mode === "single_model" ? [modelId] : (target.fullLadder || policy.modelLadder),
+              context: {
+                ...(fixture.context || {}),
+                requestId: `bench-${fixture.id}-${modelGroup}-${modelId}-r${runIndex}-a${attemptIdx + 1}-${Date.now()}`,
+              },
             },
-          },
-          engineOpts
-        );
+            engineOpts
+          );
+
+          totalAttemptsMade += aiRes.attempts.length;
+          inputTokens += aiRes.attempts.reduce((s, a) => s + (a.inputTokens || 0), 0);
+          outputTokens += aiRes.attempts.reduce((s, a) => s + (a.outputTokens || 0), 0);
+          thoughtTokens += aiRes.attempts.reduce((s, a) => s + (a.thoughtTokens || 0), 0);
+          cachedInputTokens += aiRes.attempts.reduce((s, a) => s + (a.cachedInputTokens || 0), 0);
+          cacheCreationInputTokens += aiRes.attempts.reduce((s, a) => s + (a.cacheCreationInputTokens || 0), 0);
+          cacheReadInputTokens += aiRes.attempts.reduce((s, a) => s + (a.cacheReadInputTokens || 0), 0);
+          const attemptCost = round4(
+            aiRes.attempts.reduce((s, a) => s + (a.estimatedCostInr || 0), 0)
+          );
+          callActualCost = round4(callActualCost + attemptCost);
+          actualSpendInr = round4(actualSpendInr + attemptCost);
+          totalBillableAttempts += aiRes.attempts.filter(
+            (a) => (a.estimatedCostInr || 0) > 0 || (a.inputTokens || 0) > 0 || (a.outputTokens || 0) > 0
+          ).length;
+
+          if (aiRes.ok && aiRes.data) break;
+
+          const lastAtt = aiRes.attempts[aiRes.attempts.length - 1];
+          const errCode = lastAtt?.errorCode || aiRes.safeError?.code;
+          const errMsg = lastAtt?.safeErrorMessage || aiRes.safeError?.message;
+          const permScope = classifyPermanentFailure(errCode, errMsg);
+          if (permScope === "provider") {
+            permanentlyUnavailableProviders.add(provider);
+            break;
+          }
+          if (permScope === "model") {
+            permanentlyUnavailableModels.add(modelId);
+            break;
+          }
+
+          if (attemptIdx + 1 >= maxCallAttempts) break;
+          if (!isRetryableTransientError(errCode, errMsg)) break;
+          if (round4(actualSpendInr + basePreCallInr) > maxBudgetInr) break;
+
+          // Brief transient backoff on live calls only (skip delay when mocked adapters/fetchFn are injected)
+          if (!hasMockedTransport) {
+            await new Promise((r) => setTimeout(r, 1200));
+          }
+        }
 
         const latencyMs = Date.now() - startedAt;
         const primaryAttempt = aiRes.attempts[aiRes.attempts.length - 1];
-        const inputTokens = aiRes.attempts.reduce((s, a) => s + (a.inputTokens || 0), 0);
-        const outputTokens = aiRes.attempts.reduce((s, a) => s + (a.outputTokens || 0), 0);
-        const thoughtTokens = aiRes.attempts.reduce((s, a) => s + (a.thoughtTokens || 0), 0);
-        const cachedInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cachedInputTokens || 0), 0);
-        const cacheCreationInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cacheCreationInputTokens || 0), 0);
-        const cacheReadInputTokens = aiRes.attempts.reduce((s, a) => s + (a.cacheReadInputTokens || 0), 0);
-        // Counts ALL attempted providers including failed/truncated/validation-rejected billable calls
-        const callActualCost = round4(
-          aiRes.attempts.reduce((s, a) => s + (a.estimatedCostInr || 0), 0)
+        // Release unused reservation once settled so actual cumulative spend guides remaining calls accurately
+        cumulativeProjectedSpendInr = round4(
+          cumulativeProjectedSpendInr - preCallReservationInr + callActualCost
         );
-        actualSpendInr = round4(actualSpendInr + callActualCost);
         budgetLedger.actualSpentInr = actualSpendInr;
+        budgetLedger.totalProjectedInr = cumulativeProjectedSpendInr;
+        budgetLedger.remainingHeadroomInr = round4(maxBudgetInr - cumulativeProjectedSpendInr);
         callLedgerEntry.actualEstimatedInr = callActualCost;
-        callLedgerEntry.billableAttempts = aiRes.attempts.filter((a) => (a.estimatedCostInr || 0) > 0 || (a.inputTokens || 0) > 0 || (a.outputTokens || 0) > 0).length;
+        callLedgerEntry.billableAttempts = totalBillableAttempts;
         callLedgerEntry.outcome = aiRes.ok && aiRes.data ? "completed" : "failed_or_incomplete";
 
         if (!aiRes.ok || !aiRes.data) {
@@ -1302,6 +1860,21 @@ export async function runIsolatedClinicalAiBenchmark(
             primaryAttempt?.safeErrorMessage || aiRes.safeError?.message
           );
           const isScored = status === "evaluated_validation_failed";
+          const safetyEval = isScored
+            ? evaluateClinicalSafetyAndNumerics({
+                fixtureId: fixture.id,
+                // Schema-rejected outputs have no validatedObject; never falsely accuse them of specific reference swaps
+                failedReferenceLabels: [],
+                validationOk: false,
+                validationErrors: primaryAttempt?.safeErrorMessage ? [primaryAttempt.safeErrorMessage] : [],
+                sourceCorrections: aiRes.sourceCorrections || [],
+                validatedOutput: null,
+              })
+            : {
+                clinicalSafetyDisqualified: false,
+                safetyFailureReasons: [],
+                negationAndNumericStatus: "not_applicable" as const,
+              };
           if (isScored) {
             totalClinicallyScored += 1;
           } else {
@@ -1334,8 +1907,11 @@ export async function runIsolatedClinicalAiBenchmark(
             requiresClinicianReview: true,
             referenceChecksPassed: 0,
             failedReferenceLabels: isScored ? fixture.referenceChecks.map((c) => c.label) : [],
+            clinicalSafetyDisqualified: safetyEval.clinicalSafetyDisqualified,
+            safetyFailureReasons: safetyEval.safetyFailureReasons,
+            negationAndNumericStatus: safetyEval.negationAndNumericStatus,
             fallbackUsed: aiRes.fallbackUsed,
-            attemptsCount: aiRes.attempts.length,
+            attemptsCount: totalAttemptsMade,
             rawVsValidatedDiffNote: isScored
               ? "Raw response returned by provider but rejected by ErMate clinical validator (validatedOutput=null)."
               : "Provider/API failure — NOT scored as clinically inferior.",
@@ -1355,6 +1931,14 @@ export async function runIsolatedClinicalAiBenchmark(
             failedLabels.push(rc.label);
           }
         }
+        const safetyEval = evaluateClinicalSafetyAndNumerics({
+          fixtureId: fixture.id,
+          failedReferenceLabels: failedLabels,
+          validationOk: true,
+          validationErrors: [],
+          sourceCorrections: aiRes.sourceCorrections || [],
+          validatedOutput: aiRes.data,
+        });
         const allRefPassed = failedLabels.length === 0;
         totalClinicallyScored += 1;
         records.push({
@@ -1384,8 +1968,11 @@ export async function runIsolatedClinicalAiBenchmark(
           requiresClinicianReview: aiRes.requiresClinicianReview,
           referenceChecksPassed: passedCount,
           failedReferenceLabels: failedLabels,
+          clinicalSafetyDisqualified: safetyEval.clinicalSafetyDisqualified,
+          safetyFailureReasons: safetyEval.safetyFailureReasons,
+          negationAndNumericStatus: safetyEval.negationAndNumericStatus,
           fallbackUsed: aiRes.fallbackUsed,
-          attemptsCount: aiRes.attempts.length,
+          attemptsCount: totalAttemptsMade,
           rawVsValidatedDiffNote: aiRes.requiresClinicianReview
             ? "Passed structural schema; flagged requiresClinicianReview=true by validator."
             : "Raw provider output matched schema and clinical validation cleanly.",
@@ -1459,6 +2046,79 @@ export async function runIsolatedClinicalAiBenchmark(
     );
     const totalMaxNoRetriesInr = round4(sectionRows.reduce((sum, r) => sum + r.estMaxTotalCostInr, 0));
     const totalMaxWithRetriesInr = round4(totalMaxNoRetriesInr * retryMultiplier);
+
+    const modelBuckets = new Map<string, BenchmarkAttemptRecord[]>();
+    for (const rec of sectionRecords) {
+      const arr = modelBuckets.get(rec.modelId) || [];
+      arr.push(rec);
+      modelBuckets.set(rec.modelId, arr);
+    }
+
+    const recommendedShortlist: SectionShortlistEntry[] = [];
+    const disqualifiedModels: Array<{ modelId: string; reasons: string[] }> = [];
+    const unavailableModels: Array<{ modelId: string; status: string; reason: string }> = [];
+    const validationFailedModels: Array<{ modelId: string; count: number }> = [];
+
+    for (const [mId, recs] of modelBuckets.entries()) {
+      const scoredRecs = recs.filter((r) => r.clinicallyScored);
+      const disqReasons = Array.from(
+        new Set(recs.flatMap((r) => (r.clinicalSafetyDisqualified ? r.safetyFailureReasons : [])))
+      );
+      const unavailRecs = recs.filter(
+        (r) =>
+          r.status === "blocked_key_unset" ||
+          r.status === "blocked_policy" ||
+          r.status === "quota_limited" ||
+          r.status === "model_unavailable" ||
+          r.status === "provider_error" ||
+          r.status === "budget_exceeded"
+      );
+      const valFailCount = recs.filter((r) => r.status === "evaluated_validation_failed").length;
+
+      if (disqReasons.length > 0) {
+        disqualifiedModels.push({ modelId: mId, reasons: disqReasons });
+      }
+      if (scoredRecs.length === 0 && unavailRecs.length > 0) {
+        unavailableModels.push({
+          modelId: mId,
+          status: unavailRecs[0].status,
+          reason: unavailRecs[0].errorMessage || unavailRecs[0].apiStatusLabel,
+        });
+      }
+      if (valFailCount > 0) {
+        validationFailedModels.push({ modelId: mId, count: valFailCount });
+      }
+
+      if (scoredRecs.length > 0 && disqReasons.length === 0) {
+        const refPassed = scoredRecs.reduce((s, r) => s + r.referenceChecksPassed, 0);
+        const refTotal = scoredRecs.reduce((s, r) => s + r.referenceChecksTotal, 0);
+        const totalCost = round4(scoredRecs.reduce((s, r) => s + r.actualCostInr, 0));
+        const avgLatency = Math.round(
+          scoredRecs.reduce((s, r) => s + r.latencyMs, 0) / scoredRecs.length
+        );
+        recommendedShortlist.push({
+          modelId: mId,
+          modelGroup: scoredRecs[0].modelGroup,
+          provider: scoredRecs[0].provider,
+          clinicallyScoredCount: scoredRecs.length,
+          referenceChecksPassed: refPassed,
+          referenceChecksTotal: refTotal,
+          passRatePercent: refTotal > 0 ? Math.round((refPassed / refTotal) * 100) : 0,
+          validationPassCount: scoredRecs.filter((r) => r.validationOk).length,
+          safetyDisqualified: false,
+          avgLatencyMs: avgLatency,
+          avgCostInr: round4(totalCost / scoredRecs.length),
+          totalCostInr: totalCost,
+        });
+      }
+    }
+
+    recommendedShortlist.sort((a, b) => {
+      if (b.passRatePercent !== a.passRatePercent) return b.passRatePercent - a.passRatePercent;
+      if (a.totalCostInr !== b.totalCostInr) return a.totalCostInr - b.totalCostInr;
+      return a.avgLatencyMs - b.avgLatencyMs;
+    });
+
     return {
       section,
       label: CLINICAL_SECTION_LABELS[section],
@@ -1468,12 +2128,17 @@ export async function runIsolatedClinicalAiBenchmark(
       executedCalls: sectionRecords.filter((r) => r.status !== "dry_run_planned" && r.status !== "blocked_key_unset" && r.status !== "blocked_policy" && r.status !== "budget_exceeded").length,
       clinicallyScored: sectionRecords.filter((r) => r.clinicallyScored).length,
       blockedOrUnavailable: sectionRecords.filter((r) => r.status === "blocked_key_unset" || r.status === "blocked_policy" || r.status === "quota_limited" || r.status === "model_unavailable").length,
+      safetyDisqualifiedCount: sectionRecords.filter((r) => r.clinicalSafetyDisqualified).length,
       baselineMaxInr,
       candidateMaxInr,
       totalMaxNoRetriesInr,
       totalMaxWithRetriesInr,
       totalMaxWithRetriesUsd: round4(totalMaxWithRetriesInr / rate),
       actualInr: round4(sectionRecords.reduce((sum, r) => sum + r.actualCostInr, 0)),
+      recommendedShortlist,
+      disqualifiedModels,
+      unavailableModels,
+      validationFailedModels,
     };
   });
 
@@ -1583,6 +2248,9 @@ export async function runIsolatedClinicalAiBenchmark(
         "Estimated from server/services/aiPrices.ts price table; actual vendor invoice charges remain unreconciled until billing export.",
     },
     enforceableLimits: { ...ENFORCEABLE_PROVIDER_LIMITS },
+    connectivityProbes,
+    permanentlySkippedProviders: Array.from(permanentlyUnavailableProviders),
+    permanentlySkippedModels: Array.from(permanentlyUnavailableModels),
     sectionSummary,
     plannedMatrix,
     records,
@@ -1594,10 +2262,22 @@ export async function runIsolatedClinicalAiBenchmark(
     const outDir = resolve(options.outputDir || "benchmark-results");
     mkdirSync(outDir, { recursive: true });
     const stamp = report.generatedAt.replace(/[:.]/g, "-");
-    writeFileSync(join(outDir, `benchmark-${mode}-${stamp}.json`), JSON.stringify(report, null, 2), "utf8");
-    writeFileSync(join(outDir, `benchmark-${mode}-${stamp}.md`), buildMarkdownReport(report), "utf8");
-    writeFileSync(join(outDir, "latest-benchmark-report.json"), JSON.stringify(report, null, 2), "utf8");
-    writeFileSync(join(outDir, "latest-benchmark-report.md"), buildMarkdownReport(report), "utf8");
+    const safePrefix = options.reportPrefix
+      ? options.reportPrefix.replace(/[^a-zA-Z0-9_-]/g, "")
+      : !dryRun
+        ? "phase3c3-live-report"
+        : null;
+    const jsonText = JSON.stringify(report, null, 2);
+    const mdText = buildMarkdownReport(report);
+    writeFileSync(join(outDir, `benchmark-${mode}-${stamp}.json`), jsonText, "utf8");
+    writeFileSync(join(outDir, `benchmark-${mode}-${stamp}.md`), mdText, "utf8");
+    if (safePrefix) {
+      writeFileSync(join(outDir, `${safePrefix}.json`), jsonText, "utf8");
+      writeFileSync(join(outDir, `${safePrefix}.md`), mdText, "utf8");
+    } else {
+      writeFileSync(join(outDir, "latest-benchmark-report.json"), jsonText, "utf8");
+      writeFileSync(join(outDir, "latest-benchmark-report.md"), mdText, "utf8");
+    }
   }
 
   return report;
@@ -1641,6 +2321,8 @@ function parseCliArgs(argv: string[]): ParsedCliArgs {
       if (Number.isFinite(n) && n >= 1) opts.runsPerPair = n;
     } else if (arg.startsWith("--output-dir=")) {
       opts.outputDir = arg.split("=")[1];
+    } else if (arg.startsWith("--report-prefix=")) {
+      opts.reportPrefix = arg.split("=")[1];
     } else if (arg === "--stdout-summary") {
       stdoutSummary = true;
     } else if (arg === "--no-write-reports") {
@@ -1672,6 +2354,9 @@ if (isDirectEntry) {
           totals: {
             totalPlannedCalls: report.totals.totalPlannedCalls,
             totalExecutedCalls: report.totals.totalExecutedCalls,
+            totalClinicallyScored: report.totals.totalClinicallyScored,
+            totalBlockedOrUnavailable: report.totals.totalBlockedOrUnavailable,
+            totalBudgetExceeded: report.totals.totalBudgetExceeded,
             actualExpenditureInr: report.totals.actualExpenditureInr,
           },
           budgetLedger: {
@@ -1687,6 +2372,30 @@ if (isDirectEntry) {
             estimatedSpendInr: report.spendAccounting.estimatedSpendInr,
             reconciledProviderChargesInr: report.spendAccounting.reconciledProviderChargesInr,
           },
+          permanentlySkippedProviders: report.permanentlySkippedProviders,
+          permanentlySkippedModels: report.permanentlySkippedModels,
+          liveReportPath:
+            !report.config.dryRun && opts.writeReports !== false
+              ? join(
+                  resolve(opts.outputDir || "benchmark-results"),
+                  `${(opts.reportPrefix || "phase3c3-live-report").replace(/[^a-zA-Z0-9_-]/g, "")}.json`
+                )
+              : null,
+          sectionShortlists: report.sectionSummary.map((s) => ({
+            section: s.section,
+            label: s.label,
+            executedCalls: s.executedCalls,
+            clinicallyScored: s.clinicallyScored,
+            blockedOrUnavailable: s.blockedOrUnavailable,
+            safetyDisqualifiedCount: s.safetyDisqualifiedCount,
+            actualInr: s.actualInr,
+            topShortlist: s.recommendedShortlist.slice(0, 3).map((m) => ({
+              modelId: m.modelId,
+              passRatePercent: m.passRatePercent,
+              avgLatencyMs: m.avgLatencyMs,
+              totalCostInr: m.totalCostInr,
+            })),
+          })),
           enforceableLimits: report.enforceableLimits,
         };
         console.log(BENCHMARK_SUMMARY_MARKERS.start);
