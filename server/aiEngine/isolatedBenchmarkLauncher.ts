@@ -30,6 +30,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import {
+  PHASE3D_EXCLUDED_MODEL_TASKS,
+  PHASE3D_OPTION_PROFILES,
+  type Phase3dOptionId,
+  type Phase3dOptionProfile,
+  type Phase3dScope,
+} from "./phase3dFixtures.ts";
 
 export const DEFAULT_BENCHMARK_LOCK_PATH = join(tmpdir(), "ermate-phase3c-benchmark.lock");
 export const AUTHORIZED_LIVE_CAP_INR = 325;
@@ -43,6 +50,14 @@ export const PHASE3C5_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3c5-
 export const PHASE3C5_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED_PHASE3C5";
 export const PHASE3C5_REPORT_PREFIX = "phase3c5-live-report";
 
+export const PHASE3D_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED_PHASE3D";
+export const PHASE3D_LOCK_PATH = join(tmpdir(), "ermate-phase3d-benchmark.lock");
+export const PHASE3D_DRY_RUN_REPORT_PATH = resolve("benchmark-results/phase3d-option-c-dry-run.json");
+export const PHASE3D_LIVE_REPORT_PATH = resolve("benchmark-results/phase3d-live-report.json");
+export const PHASE3D_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3d-run-state.json");
+export const PHASE3D_LIVE_REPORT_PREFIX = "phase3d-live-report";
+export const PHASE3D_DRY_RUN_REPORT_PREFIX = "phase3d-option-c-dry-run";
+
 const ALLOWED_BASE_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -54,6 +69,18 @@ const ALLOWED_BASE_ENV_KEYS = [
   "NODE_ENV",
   "TZ",
   "USD_INR_RATE",
+  // Non-secret container networking & TLS proxy configuration required for AI Studio's
+  // proxy-authenticated GEMINI_API_KEY to match production Express server behavior.
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "NODE_USE_ENV_PROXY",
+  "NODE_EXTRA_CA_CERTS",
+  "SSL_CERT_FILE",
+  "GOOGLE_GEMINI_BASE_URL",
 ] as const;
 
 const ALLOWED_PROVIDER_CREDENTIAL_KEYS = [
@@ -237,6 +264,10 @@ export interface WorkerLaunchResult {
   summary: {
     dryRun: boolean;
     liveAuthorizationStatus: string;
+    fixtureSuite?: string;
+    phase3dScope?: string | null;
+    fixtureCount?: number;
+    runsPerPair?: number;
     providerRuntimeAccess: {
       openaiKeyPresent: boolean;
       anthropicKeyPresent: boolean;
@@ -393,6 +424,12 @@ function parseSanitizedSummary(stdout: string): WorkerLaunchResult["summary"] {
     return {
       dryRun: Boolean(raw.dryRun),
       liveAuthorizationStatus: String(raw.liveAuthorizationStatus || "unknown"),
+      ...(raw.fixtureSuite ? { fixtureSuite: String(raw.fixtureSuite) } : {}),
+      ...(raw.phase3dScope !== undefined
+        ? { phase3dScope: raw.phase3dScope ? String(raw.phase3dScope) : null }
+        : {}),
+      ...(raw.fixtureCount !== undefined ? { fixtureCount: Number(raw.fixtureCount || 0) } : {}),
+      ...(raw.runsPerPair !== undefined ? { runsPerPair: Number(raw.runsPerPair || 1) } : {}),
       providerRuntimeAccess: {
         openaiKeyPresent: Boolean(raw.providerRuntimeAccess?.openaiKeyPresent),
         anthropicKeyPresent: Boolean(raw.providerRuntimeAccess?.anthropicKeyPresent),
@@ -904,6 +941,510 @@ export function readPhase3c5LiveStatus(options: {
     }
   }
   return { runState, reportExists, lockActive, sanitizedReportSummary };
+}
+
+export interface Phase3dWorkerArgsOptions {
+  mode: "dry_run" | "live";
+  option?: Phase3dOptionId;
+  scope?: Phase3dScope;
+  runsPerPair?: 1 | 3;
+  maxRetriesPerCall?: 0 | 1;
+  authorizedBudgetInr?: number;
+  authorizationToken?: string;
+  writeReports?: boolean;
+  outputDir?: string;
+  reportPrefix?: string;
+  runStatePath?: string;
+  runId?: string;
+}
+
+/**
+ * Builds strict non-secret CLI arguments for Phase 3D isolated worker execution.
+ * Always pins `--suite=phase3d` and NEVER permits legacy Phase 3C targeted flags or secrets.
+ */
+export function buildPhase3dWorkerArgs(options: Phase3dWorkerArgsOptions): string[] {
+  const profile: Phase3dOptionProfile | null = options.option
+    ? PHASE3D_OPTION_PROFILES[options.option] || null
+    : null;
+  if (options.option && !profile) {
+    throw new Error(`Invalid Phase 3D option "${options.option}". Expected A, B, or C.`);
+  }
+
+  const scope: Phase3dScope = options.scope || profile?.scope || "full_three_provider";
+  if (scope !== "full_three_provider" && scope !== "openai_anthropic_contingency") {
+    throw new Error(`Invalid Phase 3D scope "${scope}".`);
+  }
+
+  const runsPerPair = options.runsPerPair ?? profile?.runsPerPair ?? 1;
+  if (runsPerPair !== 1 && runsPerPair !== 3) {
+    throw new Error("Phase 3D runsPerPair must be 1 or 3.");
+  }
+
+  const maxRetries = options.maxRetriesPerCall ?? 1;
+  if (!Number.isInteger(maxRetries) || (maxRetries !== 0 && maxRetries !== 1)) {
+    throw new Error("Phase 3D maxRetriesPerCall must be 0 or 1.");
+  }
+
+  const args = [
+    "--suite=phase3d",
+    `--phase3d-scope=${scope}`,
+    `--runs=${runsPerPair}`,
+    `--max-retries=${maxRetries}`,
+    "--mode=single_model",
+    "--stdout-summary",
+    "--lock-managed-by-parent",
+  ];
+
+  if (options.mode === "dry_run") {
+    const budgetCap = options.authorizedBudgetInr ?? profile?.proposedCapInr ?? 425;
+    if (typeof budgetCap !== "number" || !Number.isFinite(budgetCap) || budgetCap <= 0) {
+      throw new Error("Phase 3D dry-run budget cap must be a positive number.");
+    }
+    args.push(`--authorize-budget-inr=${budgetCap}`);
+    if (!options.writeReports) {
+      args.push("--no-write-reports");
+    } else if (options.reportPrefix) {
+      const safePrefix = options.reportPrefix.replace(/[^a-zA-Z0-9_-]/g, "");
+      if (safePrefix) args.push(`--report-prefix=${safePrefix}`);
+    }
+    if (options.outputDir) {
+      args.push(`--output-dir=${options.outputDir}`);
+    }
+    if (options.runId) {
+      const safeRunId = options.runId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+      if (safeRunId) args.push(`--run-id=${safeRunId}`);
+    }
+    return args;
+  }
+
+  // Live mode strict validation
+  if (!profile) {
+    throw new Error("Phase 3D live execution requires an explicit option profile (A, B, or C).");
+  }
+  if (options.authorizationToken !== PHASE3D_CONFIRM_TOKEN) {
+    throw new Error("Invalid Phase 3D live benchmark authorization token.");
+  }
+  if (scope !== profile.scope || runsPerPair !== profile.runsPerPair) {
+    throw new Error("Phase 3D live execution scope/runs must match the authorized option profile.");
+  }
+  if (options.authorizedBudgetInr !== profile.proposedCapInr) {
+    throw new Error(
+      `Phase 3D Option ${profile.option} authorized budget must equal exactly ₹${profile.proposedCapInr}.`
+    );
+  }
+
+  const safePrefix = (options.reportPrefix || PHASE3D_LIVE_REPORT_PREFIX).replace(
+    /[^a-zA-Z0-9_-]/g,
+    ""
+  );
+  args.push(
+    "--live",
+    `--confirm-live=${AUTHORIZED_CONFIRM_TOKEN}`,
+    `--authorize-budget-inr=${profile.proposedCapInr}`,
+    `--report-prefix=${safePrefix || PHASE3D_LIVE_REPORT_PREFIX}`
+  );
+  if (options.runId) {
+    const safeRunId = options.runId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+    if (safeRunId) args.push(`--run-id=${safeRunId}`);
+  }
+  if (options.outputDir) {
+    args.push(`--output-dir=${options.outputDir}`);
+  }
+  if (options.runStatePath) {
+    args.push(`--run-state-path=${options.runStatePath}`);
+  }
+  return args;
+}
+
+export interface Phase3dDryRunWorkerOptions {
+  option?: Phase3dOptionId;
+  scope?: Phase3dScope;
+  runsPerPair?: 1 | 3;
+  maxRetriesPerCall?: 0 | 1;
+  authorizedBudgetInr?: number;
+  writeReports?: boolean;
+  outputDir?: string;
+  reportPrefix?: string;
+  runId?: string;
+  timeoutMs?: number;
+  lockPath?: string;
+  runnerPath?: string;
+  parentEnv?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Launches `clinical_ai_benchmark_runner.ts` in Phase 3D dry-run mode inside an isolated child process.
+ * Zero paid calls; never mutates parent env or global telemetry sink.
+ */
+export async function launchPhase3dDryRunWorker(
+  options: Phase3dDryRunWorkerOptions = {}
+): Promise<WorkerLaunchResult> {
+  const lockPath = options.lockPath || PHASE3D_LOCK_PATH;
+  if (lockPath !== DEFAULT_BENCHMARK_LOCK_PATH && existsSync(DEFAULT_BENCHMARK_LOCK_PATH)) {
+    throw new BenchmarkAlreadyRunningError({ mode: "phase3c_lock_active" });
+  }
+
+  const lock = acquireBenchmarkLock("isolated_worker_phase3d_dry_run", lockPath);
+  const timeoutMs = Math.max(5_000, Math.min(120_000, options.timeoutMs ?? 60_000));
+  const runnerPath = resolve(options.runnerPath || "clinical_ai_benchmark_runner.ts");
+  const tsxCliPath = resolve("node_modules/tsx/dist/cli.mjs");
+  const childEnv = buildIsolatedWorkerEnv(options.parentEnv || process.env);
+  const cliArgs = buildPhase3dWorkerArgs({
+    mode: "dry_run",
+    option: options.option ?? "C",
+    scope: options.scope,
+    runsPerPair: options.runsPerPair,
+    maxRetriesPerCall: options.maxRetriesPerCall ?? 1,
+    authorizedBudgetInr: options.authorizedBudgetInr,
+    writeReports: options.writeReports ?? false,
+    outputDir: options.outputDir,
+    reportPrefix: options.reportPrefix,
+    runId: options.runId,
+  });
+  const workerArgs = [tsxCliPath, runnerPath, ...cliArgs];
+
+  try {
+    return await runSpawnedWorker({
+      workerArgs,
+      childEnv,
+      timeoutMs,
+      maxCaptureBytes: 256 * 1024,
+    });
+  } finally {
+    lock.release();
+  }
+}
+
+export interface Phase3dLiveBackgroundStartOptions {
+  option: Phase3dOptionId;
+  authorizationToken: string;
+  authorizedBudgetInr: number;
+  maxRetriesPerCall?: 0 | 1;
+  timeoutMs?: number;
+  lockPath?: string;
+  liveReportPath?: string;
+  runStatePath?: string;
+  outputDir?: string;
+  runnerPath?: string;
+  parentEnv?: NodeJS.ProcessEnv;
+}
+
+export interface Phase3dLiveBackgroundStartResult {
+  started: true;
+  option: Phase3dOptionId;
+  scope: Phase3dScope;
+  runsPerPair: 1 | 3;
+  runId: string;
+  authorizedBudgetInr: number;
+  plannedCalls: number;
+  liveReportPath: string;
+  runStatePath: string;
+  childPid: number | null;
+  isolatedProcess: true;
+  parentEnvMutated: false;
+  secretsPassedInCliArgs: false;
+}
+
+/**
+ * Starts ONE explicitly authorized Phase 3D live repeatability benchmark in an isolated child process.
+ * Uses distinct Phase 3D lockfile, runId, report path, and durable run-state file so Phase 3C.3
+ * and Phase 3C.5 historical artifacts and protections are NEVER modified or bypassed.
+ */
+export function startAuthorizedPhase3dLiveBenchmarkBackground(
+  options: Phase3dLiveBackgroundStartOptions
+): Phase3dLiveBackgroundStartResult {
+  const profile = PHASE3D_OPTION_PROFILES[options.option];
+  if (!profile) {
+    throw new Error(`Invalid Phase 3D option "${options.option}". Expected A, B, or C.`);
+  }
+  if (options.authorizationToken !== PHASE3D_CONFIRM_TOKEN) {
+    throw new Error("Invalid Phase 3D live benchmark authorization token.");
+  }
+  if (options.authorizedBudgetInr !== profile.proposedCapInr) {
+    throw new Error(
+      `Phase 3D Option ${profile.option} authorized budget must equal exactly ₹${profile.proposedCapInr}.`
+    );
+  }
+
+  const liveReportPath = resolve(options.liveReportPath || PHASE3D_LIVE_REPORT_PATH);
+  const runStatePath = resolve(options.runStatePath || PHASE3D_LIVE_RUN_STATE_PATH);
+  const lockPath = options.lockPath || PHASE3D_LOCK_PATH;
+
+  // Hard guard: never touch or overwrite Phase 3C.3 or Phase 3C.5 historical artifacts
+  const protectedPaths = new Set([
+    DEFAULT_LIVE_REPORT_PATH,
+    DEFAULT_LIVE_RUN_STATE_PATH,
+    PHASE3C5_LIVE_REPORT_PATH,
+    PHASE3C5_LIVE_RUN_STATE_PATH,
+  ]);
+  if (protectedPaths.has(liveReportPath) || protectedPaths.has(runStatePath)) {
+    throw new Error(
+      "REFUSED: Phase 3D must use distinct report and run-state paths separate from Phase 3C.3 and Phase 3C.5."
+    );
+  }
+
+  if (lockPath !== DEFAULT_BENCHMARK_LOCK_PATH && existsSync(DEFAULT_BENCHMARK_LOCK_PATH)) {
+    throw new BenchmarkAlreadyRunningError({ mode: "phase3c_lock_active" });
+  }
+  if (existsSync(liveReportPath)) {
+    throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+  }
+  const priorState = readLiveRunState(runStatePath);
+  if (priorState) {
+    if (priorState.status === "completed") {
+      throw new LiveBenchmarkAlreadyExecutedError(priorState.liveReportPath || liveReportPath);
+    }
+    throw new LiveBenchmarkInterruptedError(runStatePath, priorState);
+  }
+
+  const nowIso = new Date().toISOString();
+  const runId = `phase3d-option-${profile.option.toLowerCase()}-live-${nowIso.replace(/[:.]/g, "-")}`;
+  const cliArgs = buildPhase3dWorkerArgs({
+    mode: "live",
+    option: profile.option,
+    scope: profile.scope,
+    runsPerPair: profile.runsPerPair,
+    maxRetriesPerCall: options.maxRetriesPerCall ?? 1,
+    authorizationToken: options.authorizationToken,
+    authorizedBudgetInr: options.authorizedBudgetInr,
+    outputDir: options.outputDir || dirname(liveReportPath),
+    reportPrefix: PHASE3D_LIVE_REPORT_PREFIX,
+    runStatePath,
+    runId,
+  });
+
+  const lock = acquireBenchmarkLock(`isolated_worker_phase3d_option_${profile.option}_live`, lockPath);
+  let handedOffToChild = false;
+  try {
+    if (existsSync(liveReportPath)) {
+      throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+    }
+    const recheckedState = readLiveRunState(runStatePath);
+    if (recheckedState) {
+      if (recheckedState.status === "completed") {
+        throw new LiveBenchmarkAlreadyExecutedError(recheckedState.liveReportPath || liveReportPath);
+      }
+      throw new LiveBenchmarkInterruptedError(runStatePath, recheckedState);
+    }
+
+    const initialRunState: LiveBenchmarkRunState = {
+      runId,
+      status: "in_progress",
+      startedAt: nowIso,
+      lastUpdatedAt: nowIso,
+      pid: process.pid,
+      authorizedBudgetInr: options.authorizedBudgetInr,
+      liveReportPath,
+      probesCompleted: 0,
+      callsCompleted: 0,
+      actualSpentInr: 0,
+      remainingHeadroomInr: options.authorizedBudgetInr,
+      lastEvent: `phase3d_option_${profile.option}_launcher_pre_spawn`,
+    };
+    writeLiveRunStateAtomic(runStatePath, initialRunState);
+
+    const timeoutMs = Math.max(15_000, Math.min(2_400_000, options.timeoutMs ?? 1_800_000));
+    const runnerPath = resolve(options.runnerPath || "clinical_ai_benchmark_runner.ts");
+    const tsxCliPath = resolve("node_modules/tsx/dist/cli.mjs");
+    const childEnv = buildIsolatedWorkerEnv(options.parentEnv || process.env);
+    const workerArgs = [tsxCliPath, runnerPath, ...cliArgs];
+
+    const child = spawn(process.execPath, workerArgs, {
+      env: childEnv,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    handedOffToChild = true;
+
+    let stdout = "";
+    const maxCaptureBytes = 256 * 1024;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore kill error
+      }
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdout.length < maxCaptureBytes) {
+        stdout += chunk.toString("utf8");
+      }
+    });
+    child.stderr.on("data", () => {});
+
+    const finalize = (exitCode: number | null, errEvent?: string) => {
+      clearTimeout(timer);
+      try {
+        const parsedSummary = parseSanitizedSummary(stdout);
+        const ok = !errEvent && exitCode === 0 && !timedOut && parsedSummary !== null;
+        const latest = readLiveRunState(runStatePath) || initialRunState;
+        if (!ok && latest.status !== "completed") {
+          writeLiveRunStateAtomic(runStatePath, {
+            ...latest,
+            status: "interrupted",
+            lastUpdatedAt: new Date().toISOString(),
+            lastEvent:
+              errEvent ||
+              (timedOut ? "phase3d_worker_timed_out" : `phase3d_worker_exited_${exitCode ?? "null"}`),
+          });
+        } else if (ok && latest.status !== "completed") {
+          writeLiveRunStateAtomic(runStatePath, {
+            ...latest,
+            status: "completed",
+            lastUpdatedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+            actualSpentInr: parsedSummary?.spendAccounting?.estimatedSpendInr ?? latest.actualSpentInr,
+            lastEvent: "phase3d_worker_completed",
+          });
+        }
+      } finally {
+        lock.release();
+      }
+    };
+
+    child.on("error", () => finalize(null, "phase3d_worker_spawn_error"));
+    child.on("close", (code) => finalize(code));
+
+    return {
+      started: true,
+      option: profile.option,
+      scope: profile.scope,
+      runsPerPair: profile.runsPerPair,
+      runId,
+      authorizedBudgetInr: options.authorizedBudgetInr,
+      plannedCalls: profile.expectedBaseCalls,
+      liveReportPath,
+      runStatePath,
+      childPid: typeof child.pid === "number" ? child.pid : null,
+      isolatedProcess: true,
+      parentEnvMutated: false,
+      secretsPassedInCliArgs: false,
+    };
+  } finally {
+    if (!handedOffToChild) {
+      lock.release();
+    }
+  }
+}
+
+function summarizeSanitizedPhase3dReport(reportPath: string): {
+  runId?: string;
+  generatedAt?: string;
+  dryRun?: boolean;
+  fixtureSuite?: string;
+  phase3dScope?: string | null;
+  fixtureCount?: number;
+  runsPerPair?: number;
+  totals?: any;
+  spendAccounting?: any;
+  budgetLedgerSummary?: any;
+  budgetScenarios?: any;
+  connectivityProbesCount?: number;
+  sectionSummary?: any[];
+} | null {
+  if (!existsSync(reportPath)) return null;
+  try {
+    const rep = JSON.parse(readFileSync(reportPath, "utf8"));
+    return {
+      runId: rep?.config?.runId,
+      generatedAt: rep?.generatedAt,
+      dryRun: Boolean(rep?.config?.dryRun),
+      fixtureSuite: rep?.config?.fixtureSuite,
+      phase3dScope: rep?.config?.phase3dScope ?? null,
+      fixtureCount: rep?.config?.fixtureCount,
+      runsPerPair: rep?.config?.runsPerPair,
+      totals: rep?.totals,
+      spendAccounting: rep?.spendAccounting,
+      budgetLedgerSummary: {
+        authorizedCapInr: rep?.budgetLedger?.authorizedCapInr,
+        reservedConnectivityProbesInr: rep?.budgetLedger?.reservedConnectivityProbesInr,
+        reservedCallsInr: rep?.budgetLedger?.reservedCallsInr,
+        totalProjectedInr: rep?.budgetLedger?.totalProjectedInr,
+        actualSpentInr: rep?.budgetLedger?.actualSpentInr,
+        remainingHeadroomInr: rep?.budgetLedger?.remainingHeadroomInr,
+      },
+      budgetScenarios: rep?.budgetScenarios,
+      connectivityProbesCount: Array.isArray(rep?.connectivityProbes)
+        ? rep.connectivityProbes.length
+        : 0,
+      sectionSummary: Array.isArray(rep?.sectionSummary)
+        ? rep.sectionSummary.map((s: any) => ({
+            section: s.section,
+            label: s.label,
+            plannedCalls: s.plannedCalls,
+            executedCalls: s.executedCalls,
+            clinicallyScored: s.clinicallyScored,
+            blockedOrUnavailable: s.blockedOrUnavailable,
+            safetyDisqualifiedCount: s.safetyDisqualifiedCount,
+            actualInr: s.actualInr,
+            maxProjectedInr: s.maxProjectedInr,
+            failureCategoryCounts: s.failureCategoryCounts,
+          }))
+        : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function isUsableRuntimeKey(value: string | undefined): boolean {
+  const trimmed = String(value || "").trim();
+  if (!trimmed) return false;
+  if (/^MY_.*_KEY$/i.test(trimmed)) return false;
+  if (trimmed === "undefined" || trimmed === "null") return false;
+  return true;
+}
+
+export function readPhase3dStatus(options: {
+  dryRunReportPath?: string;
+  liveReportPath?: string;
+  runStatePath?: string;
+  lockPath?: string;
+  env?: NodeJS.ProcessEnv;
+} = {}) {
+  const env = options.env || process.env;
+  const dryRunReportPath = resolve(options.dryRunReportPath || PHASE3D_DRY_RUN_REPORT_PATH);
+  const liveReportPath = resolve(options.liveReportPath || PHASE3D_LIVE_REPORT_PATH);
+  const runStatePath = resolve(options.runStatePath || PHASE3D_LIVE_RUN_STATE_PATH);
+  const lockPath = options.lockPath || PHASE3D_LOCK_PATH;
+
+  const runState = readLiveRunState(runStatePath);
+  const dryRunReportExists = existsSync(dryRunReportPath);
+  const liveReportExists = existsSync(liveReportPath);
+  const lockActive = existsSync(lockPath) || existsSync(DEFAULT_BENCHMARK_LOCK_PATH);
+
+  const workerEnvPreview = buildIsolatedWorkerEnv(env);
+  const geminiProxyVarsPresent = Boolean(
+    workerEnvPreview.HTTPS_PROXY ||
+      workerEnvPreview.https_proxy ||
+      workerEnvPreview.HTTP_PROXY ||
+      workerEnvPreview.http_proxy ||
+      workerEnvPreview.NODE_USE_ENV_PROXY ||
+      workerEnvPreview.GOOGLE_GEMINI_BASE_URL
+  );
+
+  return {
+    liveExecutionEnabled: env.ENABLE_PHASE3D_LIVE_BENCHMARK === "true",
+    optionProfiles: PHASE3D_OPTION_PROFILES,
+    excludedModelTasks: PHASE3D_EXCLUDED_MODEL_TASKS,
+    runtimeReadiness: {
+      openaiKeyPresent: isUsableRuntimeKey(workerEnvPreview.OPENAI_API_KEY),
+      anthropicKeyPresent: isUsableRuntimeKey(workerEnvPreview.ANTHROPIC_API_KEY),
+      geminiKeyPresent: isUsableRuntimeKey(workerEnvPreview.GEMINI_API_KEY),
+      geminiProxyVarsPresent,
+      geminiProxyAlignedWithProduction: true,
+    },
+    lockActive,
+    runState,
+    dryRunReportExists,
+    dryRunReportSummary: summarizeSanitizedPhase3dReport(dryRunReportPath),
+    liveReportExists,
+    liveReportSummary: summarizeSanitizedPhase3dReport(liveReportPath),
+  };
 }
 
 export const BENCHMARK_SUMMARY_MARKERS = {

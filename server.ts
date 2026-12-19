@@ -60,6 +60,7 @@ import icuRouter from "./server/routes/icu.routes.ts";
 import opdRouter from "./server/routes/opd.routes.ts";
 import hpiRouter from "./server/routes/hpi.routes.ts";
 import phase3cDiagnosticRouter from "./server/routes/phase3cDiagnostic.routes.ts";
+import phase3dBenchmarkRouter from "./server/routes/phase3dBenchmark.routes.ts";
 
 import { generateMortalityAudit, generateMortalityAuditDocx } from "./server/mortalityAudit.ts";
 import { legacySqlGuard, buildSyncUserRecord, evaluateCreditGate, learningFeedbackRejectHandler, errorForLog } from "./server/legacyContainment.ts";
@@ -239,7 +240,8 @@ app.use("/api/admin", adminRouter);
 app.use("/api/mate", mateRouter);
 app.use("/api/protocol-flags", protocolFlagsRouter);
 app.use("/api/case-sheet", hpiRouter); // HPI written from the whole case (server/caseSummaryHpi.ts)
-app.use("/api/internal/phase3c", phase3cDiagnosticRouter); // Disabled by default & unavailable in prod
+app.use("/api/internal/phase3c", phase3cDiagnosticRouter); // Permanently disabled (HTTP 410)
+app.use("/api/internal/phase3d", phase3dBenchmarkRouter); // Preview-only & verified owner-restricted
 app.use(icuRouter);
 app.use(opdRouter);
 const upload = multer({ storage: multer.memoryStorage() });

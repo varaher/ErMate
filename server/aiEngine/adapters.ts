@@ -785,8 +785,11 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
         ...(params.systemPrompt ? { system_instruction: params.systemPrompt } : {}),
         ...(params.jsonSchema
           ? {
-              response_mime_type: "application/json",
-              response_format: toProviderJsonSchema(params.jsonSchema, "google"),
+              response_format: {
+                type: "text",
+                mime_type: "application/json",
+                schema: toProviderJsonSchema(params.jsonSchema, "google"),
+              },
             }
           : {}),
         generation_config: {

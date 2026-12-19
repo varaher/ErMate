@@ -270,11 +270,12 @@ async function runTests() {
         g4Req.headers["x-goog-api-key"] === "AIzaSy_DUMMY_TEST_KEY_FOR_MOCK_ONLY_00000" &&
         g4Req.body.model === "gemini-4-neon" &&
         g4Req.body.store === false &&
-        g4Req.body.response_mime_type === "application/json" &&
-        g4Req.body.response_format?.type === "object" &&
-        !("schema" in g4Req.body.response_format) &&
+        g4Req.body.response_mime_type === undefined &&
+        g4Req.body.response_format?.type === "text" &&
+        g4Req.body.response_format?.mime_type === "application/json" &&
+        g4Req.body.response_format?.schema?.type === "object" &&
         g4Req.body.generation_config?.thinking_level === "medium",
-      "Gemini 4 Interactions wire payload uses official response_mime_type + raw JSON Schema response_format + x-goog-api-key"
+      "Gemini 4 Interactions wire payload uses canonical TextResponseFormat_2 response_format + x-goog-api-key without deprecated response_mime_type"
     );
     assert(
       g31Req.url.includes("/v1beta/models/gemini-3.1-pro-preview:generateContent") &&

@@ -536,5 +536,30 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
 - **6. Offline Verification Results**:
   - `verify_clinical_ai_phase3c6.ts`: **34/34**; `verify_clinical_ai_adversarial.ts`: **62/62**; `verify_clinical_ai_benchmark.ts`: **39/39**; `verify_clinical_ai_phase3c_closure.ts`: **10/10**; `verify_clinical_ai_phase3c1.ts`: **10/10**; `verify_clinical_ai_phase3a_closure.ts`: **7/7**; `verify_clinical_ai_phase3a.ts`: **11/11**; `verify_clinical_ai_phase2_residuals.ts`: **11/11**; `verify_clinical_ai_phase2_integration.ts`: **14/14**; `verify_clinical_ai_phase1c_residuals.ts`: **23/23**; `verify_clinical_ai_phase1c.ts`: **55/55**; `verify_server_import_safety.ts`: **PASS**; `node guardAgainstGemini.js`: **0 violations**; `npx tsc --noEmit -p .`: **exit 0**; `compile_applet` & `lint_applet`: **PASS**.
 
+---
+
+## 20. Phase 3D.0 — Repeatability Benchmark Execution Readiness (19 Dec 2026)
+
+- **Zero Paid Inference Calls Executed & Live Locked By Default**: All production feature flags (`AI_ENGINE_*_ENABLED`), `production_baseline` routing, Astra/Neon gates, Firebase records, and all 5 permanently disabled `/api/internal/phase3c/*` (`HTTP 410`) endpoints remain untouched. `ENABLE_PHASE3D_LIVE_BENCHMARK` is unset (`false`).
+- **1. Gemini Credential Mismatch Root Cause & Fix (`server/aiEngine/isolatedBenchmarkLauncher.ts`, `server/aiEngine/adapters.ts`)**:
+  - **Root Cause**: Working ErMate Gemini production routes (`server.ts`, `server/handover.ts`, `server/routes/extraction.routes.ts`) inherit container networking/TLS env vars (`NODE_USE_ENV_PROXY=1`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`) that route `fetch` through the AI Studio sandbox proxy validating the 46-char non-`AIza` `GEMINI_API_KEY`. `buildIsolatedWorkerEnv()` previously stripped those non-secret proxy/CA variables, causing direct public requests to fail with HTTP `400 API key not valid`.
+  - **Fix**: Preserved non-secret proxy/CA env vars in `ALLOWED_BASE_ENV_KEYS` while continuing to strip all sensitive secrets (Firebase, SQL, Stripe, Razorpay, Sarvam, session, admin). Empirically confirmed via read-only `GET /v1beta/models`: old worker env → HTTP `400`, updated worker env → HTTP `200`.
+  - Updated `callGoogleAdapter` (`server/aiEngine/adapters.ts`) Gemini 4 `ai.interactions.create` structured JSON payload to canonical non-deprecated `TextResponseFormat_2` (`response_format: { type: "text", mime_type: "application/json", schema }`).
+- **2. 14-Fixture Phase 3D Runner Integration & Hard Phase 3C Isolation (`server/aiEngine/phase3dFixtures.ts`, `clinical_ai_benchmark_runner.ts`)**:
+  - Integrated all 14 synthetic PHI-clean Phase 3D fixtures into the existing `clinical_ai_benchmark_runner.ts` (`--suite=phase3d`, zero duplicate runner) with explicit per-fixture semantic checks (`PHASE3D_REFERENCE_CHECKS_BY_ID`) and clinical safety disqualification rules across all 14 fixtures.
+  - Added hard Phase 3C isolation guards blocking `--suite=phase3d --targeted-phase3c4-rebenchmark` and rejecting any legacy Phase 3C fixture ID in `pairFilter`.
+  - Implemented `full_three_provider` (**60** pairs) and `openai_anthropic_contingency` (**46** pairs) scopes with `1`-run or `3`-run repeatability (`Option A` 180 calls, `Option B` 138 calls, `Option C` 60 calls).
+  - Enforced exact 2-pair safety exclusions (`gpt-4o-mini @ mate_clinical_extract` and `claude-sonnet-4-6 @ advanced_documentation`) per `(modelId, taskId)` without globally excluding those models from unrelated tasks.
+- **3. Preview-Only Owner Interface & Distinct Phase 3D Safeguards (`server/routes/phase3dBenchmark.routes.ts`, `server.ts`, `src/components/AdminPanelView.tsx`)**:
+  - Added `/api/internal/phase3d/{status,dry-run,execute-live}` returning `404` in production/non-`ais-dev-*` before auth, `403` for non-admin/unverified users, and `403 PHASE3D_LIVE_AUTHORIZATION_REQUIRED` on `/execute-live` while `ENABLE_PHASE3D_LIVE_BENCHMARK` is unset.
+  - Added distinct Phase 3D lockfile (`ermate-phase3d-benchmark.lock`), report paths, durable run-state (`phase3d-run-state.json`), and collision guards protecting Phase 3C.3/3C.5 historical files.
+  - Added preview-only owner `Phase3dReadinessPanel` in `src/components/AdminPanelView.tsx` (hidden outside preview, zero API key UI, live execution locked).
+- **4. Fresh Option C Dry-Run Report (`benchmark-results/phase3d-option-c-dry-run.{json,md}`)**:
+  - **14 fixtures**, **60 planned calls** (Case Sheet 22, Discharge Summary 11, Handover 14, MATE 13), **0 executed**, **₹0.00 spent**.
+  - Conservative runner budget ceiling: 13-model connectivity probes **₹1.8435** ($0.0209); single run no retries **₹221.84** ($2.5209); single run w/ 1 worst-case retry/call **₹443.68** ($5.0418); single run w/ 1 retry + probes **₹445.52** ($5.0627) — **₹20.52 above** the earlier ₹425 estimate only under 100%-retry max-output saturation (Option A 180-call 3-run w/ retries+probes = ₹1,332.87 vs ₹1,275; Option B 138-call contingency w/ retries+probes = ₹893.18 vs ₹850).
+- **5. Offline Verification**:
+  - `verify_clinical_ai_phase3d0.ts` (**8/8**), `verify_clinical_ai_phase3c6.ts` (**34/34**), `verify_clinical_ai_phase3c5.ts` (**8/8**), `verify_clinical_ai_phase3c3_live_prep.ts` (**6/6**), `verify_clinical_ai_phase3c_closure.ts` (**10/10**), `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `verify_server_import_safety.ts` (**PASS**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `compile_applet` & `lint_applet` (**PASS**).
+
+
 
 
