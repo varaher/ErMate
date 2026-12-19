@@ -100,7 +100,7 @@ export const PHASE3D_OPTION_PROFILES: Record<Phase3dOptionId, Phase3dOptionProfi
     expectedFixtures: 14,
     expectedUniquePairs: 60,
     expectedBaseCalls: 60,
-    proposedCapInr: 425,
+    proposedCapInr: 450,
     requiresVerifiedGeminiInference: true,
   },
 };

@@ -560,6 +560,29 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
 - **5. Offline Verification**:
   - `verify_clinical_ai_phase3d0.ts` (**8/8**), `verify_clinical_ai_phase3c6.ts` (**34/34**), `verify_clinical_ai_phase3c5.ts` (**8/8**), `verify_clinical_ai_phase3c3_live_prep.ts` (**6/6**), `verify_clinical_ai_phase3c_closure.ts` (**10/10**), `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `verify_server_import_safety.ts` (**PASS**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `compile_applet` & `lint_applet` (**PASS**).
 
+---
 
+## 21. Phase 3D.1 — Option C Live Compatibility Benchmark Preflight & One-Shot Authorized Gate (19 Dec 2026)
 
-
+- **Owner Authorization & Zero Unattended Paid Spend**: Dr. Neeraj authorized a maximum additional estimated expenditure of **₹450.00** for **exactly one** isolated Option C live compatibility run (3 providers, 13 models, 14 synthetic PHI-clean fixtures, 60 planned evaluations, 1 run per combination, max 1 retry per evaluation, inclusive of 13 connectivity probes). Per Requirement #8, zero paid calls were initiated automatically — launch requires an explicit verified-owner click in the preview-only Admin Panel (`Phase3dReadinessPanel`).
+- **1. Option C Budget Reconciliation & Regenerated Dry-Run (`server/aiEngine/phase3dFixtures.ts`, `server/aiEngine/isolatedBenchmarkLauncher.ts`, `benchmark-results/phase3d-option-c-dry-run.{json,md}`)**:
+  - Reconciled `PHASE3D_OPTION_PROFILES.C.proposedCapInr` and dry-run fallback cap from **₹425** to **₹450**.
+  - Regenerated Option C dry-run (`runId: phase3d1-option-c-dry-run`, 0 executed, **₹0.00** spent):
+    - **Matrix**: 3 providers, 13 models, 14 fixtures, **60 planned calls** — Case Sheet **22**, Discharge Summary **11**, Handover **14**, MATE **13**.
+    - **Preserved Clinical Safety Exclusions**: `gpt-4o-mini @ mate_clinical_extract` and `claude-sonnet-4-6 @ advanced_documentation` remain excluded per `(modelId, taskId)` while remaining active on unrelated tasks.
+    - **Conservative Retry-Inclusive Budget Projection**: Single run no retries **₹221.84** ($2.5209); w/ 1 worst-case retry/call **₹443.68** ($5.0418); 13 connectivity probes (incl. Gemini 4 256-token floor & `+50%` thought reserve) **₹1.8435** ($0.0209); **total worst-case ₹445.52 ($5.0627)** — strictly within **₹450.00** (**+₹4.48 / $0.0509** headroom).
+- **2. One-Shot Preview-Only Verified-Owner Live Execution Gate (`server/routes/phase3dBenchmark.routes.ts`, `server/aiEngine/isolatedBenchmarkLauncher.ts`, `src/components/AdminPanelView.tsx`)**:
+  - Distinct Phase 3D.1 live artifacts (`benchmark-results/phase3d1-option-c-live-report.{json,md}`, `benchmark-results/phase3d1-option-c-run-state.json`) leave all Phase 3C.3, 3C.5, 3C.6, and 3D.0 historical files untouched.
+  - `POST /api/internal/phase3d/execute-live` enforces:
+    - Preview-only environment (`404` in production or non-`ais-dev-*` before auth).
+    - Verified platform admin (`403` for unauthenticated / non-admin / unverified users).
+    - Option A (`₹1,275`) & Option B (`₹850`) remain strictly locked (`403 PHASE3D_LIVE_AUTHORIZATION_REQUIRED`).
+    - Exact reconciled Option C cap (`₹450`; rejects stale `₹425` or mismatched options with `400`).
+    - Isolated-worker preflight credential check verifying OpenAI, Anthropic, and Gemini keys via `buildIsolatedWorkerEnv()` before spawning (`412 PROVIDER_CREDENTIALS_INCOMPLETE`, ₹0 spent if incomplete).
+    - Atomic lockfile (`ermate-phase3d-benchmark.lock`) + durable run-state blocking concurrent or interrupted duplicate launches (`409`).
+    - Automatic post-completion closure returning **`HTTP 410 PHASE3D1_LIVE_EXECUTION_CLOSED`** (`Cache-Control: no-store`) as soon as `phase3d1-option-c-live-report.json` exists or durable run-state reaches `completed`.
+  - Updated `Phase3dReadinessPanel` (`src/components/AdminPanelView.tsx`) with Step 1 zero-cost isolated-worker dry-run credential verification, Step 2 explicit owner confirmation checkbox + one-shot launch button, 3-second live progress polling, and automatic post-completion lock UI.
+  - Enhanced live markdown reporting (`clinical_ai_benchmark_runner.ts`) to append detailed model-wise/task-wise result tables and per-section primary/fallback & targeted repeatability recommendations.
+- **3. Offline Verification & Production Hold**:
+  - `verify_clinical_ai_phase3d1.ts` (**5/5**), `verify_clinical_ai_phase3d0.ts` (**8/8**), `verify_clinical_ai_phase3c6.ts` (**34/34**), `verify_clinical_ai_phase3c5.ts` (**8/8**), `verify_clinical_ai_phase3c_closure.ts` (**10/10**), `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `verify_server_import_safety.ts` (**PASS**), `node guardAgainstGemini.js` (0 violations), `compile_applet` & `lint_applet` (**PASS**).
+  - All 5 `/api/internal/phase3c/*` routes remain permanently `HTTP 410`; all 4 `AI_ENGINE_*_ENABLED` flags, `production_baseline` routing, Astra/Neon gates, Firebase production writes, and credit billing remain untouched.

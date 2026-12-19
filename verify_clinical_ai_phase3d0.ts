@@ -751,12 +751,13 @@ async function run() {
     assert.equal(resOwner.body.paidInferenceCallsMade, 0);
     assert.equal(resOwner.headers["cache-control"], "no-store");
 
+    // Option A & B remain locked by default (403 PHASE3D_LIVE_AUTHORIZATION_REQUIRED)
     const liveLockedHandler = createPhase3dLiveExecuteHandler({ env: previewEnv });
     const resLiveLocked = makeMockRes();
     await liveLockedHandler(
       {
         user: VERIFIED_OWNER,
-        body: { option: "C", confirmLive: PHASE3D_CONFIRM_TOKEN, authorizedBudgetInr: 425 },
+        body: { option: "A", confirmLive: PHASE3D_CONFIRM_TOKEN, authorizedBudgetInr: 1275 },
       } as any,
       resLiveLocked
     );
@@ -814,7 +815,7 @@ async function run() {
         startAuthorizedPhase3dLiveBenchmarkBackground({
           option: "C",
           authorizationToken: PHASE3D_CONFIRM_TOKEN,
-          authorizedBudgetInr: 425,
+          authorizedBudgetInr: 450,
           liveReportPath: DEFAULT_LIVE_REPORT_PATH,
         }),
       /REFUSED.*Phase 3D.*separate from Phase 3C/i
@@ -824,7 +825,7 @@ async function run() {
         startAuthorizedPhase3dLiveBenchmarkBackground({
           option: "C",
           authorizationToken: PHASE3D_CONFIRM_TOKEN,
-          authorizedBudgetInr: 425,
+          authorizedBudgetInr: 450,
           liveReportPath: PHASE3C5_LIVE_REPORT_PATH,
         }),
       /REFUSED.*Phase 3D.*separate from Phase 3C/i
@@ -883,8 +884,12 @@ async function run() {
     assert.equal(saved.totals.totalPlannedCalls, 60);
     assert.equal(saved.totals.totalExecutedCalls, 0);
     assert.equal(saved.totals.actualExpenditureInr, 0);
-    assert.equal(saved.budgetScenarios.proposedBudgetCapInr, 425);
+    assert.equal(saved.budgetScenarios.proposedBudgetCapInr, 450);
     assert.equal(saved.budgetScenarios.isSpendingAuthorized, false);
+    assert.ok(
+      saved.budgetScenarios.singleRunWithRetriesAndProbesInr <= 450,
+      `Retry-inclusive ceiling ₹${saved.budgetScenarios.singleRunWithRetriesAndProbesInr} must fit within ₹450`
+    );
 
     assert.equal(existsSync(PHASE3D_LIVE_REPORT_PATH), false);
     assert.equal(existsSync(PHASE3D_LIVE_RUN_STATE_PATH), false);

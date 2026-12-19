@@ -8,14 +8,21 @@
  *      non-dev Cloud Run service (`K_SERVICE` present and not starting with "ais-dev-").
  *      Checked BEFORE authentication to keep production surface completely hidden.
  *   2. OWNER-ONLY: requires verified Firebase Auth (`requireAuth`) AND `isVerifiedPlatformAdmin(req.user)`.
- *   3. LIVE EXECUTION LOCKED BY DEFAULT: `POST /execute-live` returns HTTP 403 unless
- *      `ENABLE_PHASE3D_LIVE_BENCHMARK === "true"` in a preview runtime AND explicit option,
- *      confirmation token, and exact authorized budget cap are supplied.
- *   4. ISOLATED CHILD PROCESS ONLY: never mutates parent server env, never writes to Firestore,
+ *   3. PHASE 3D.1 AUTHORIZED ONE-SHOT GATE:
+ *      - Option C (60 evaluations, 14 fixtures, 13 models, 3 providers, exact cap ₹450) is
+ *        authorized for EXACTLY ONE preview-only, verified-owner execution via explicit click.
+ *      - Automatically closes to HTTP 410 (`PHASE3D1_LIVE_EXECUTION_CLOSED`) once completed.
+ *      - Option A (₹1,275) and Option B (₹850) remain strictly locked (HTTP 403) unless
+ *        `ENABLE_PHASE3D_LIVE_BENCHMARK === "true"`.
+ *   4. PRE-FLIGHT CREDENTIAL VERIFICATION: refuses live launch with HTTP 412 unless OpenAI,
+ *      Anthropic, and Gemini credentials are all present in the isolated worker env.
+ *   5. ISOLATED CHILD PROCESS ONLY: never mutates parent server env, never writes to Firestore,
  *      never charges credits, and never exposes API keys or secrets.
- *   5. PHASE 3C ISOLATION: all `/api/internal/phase3c/*` endpoints remain permanently HTTP 410.
+ *   6. PHASE 3C ISOLATION: all `/api/internal/phase3c/*` endpoints remain permanently HTTP 410.
  */
 
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { Router, type NextFunction, type Response } from "express";
 import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
 import { isVerifiedPlatformAdmin } from "../services/platformAdmin.ts";
@@ -32,8 +39,14 @@ import {
   BenchmarkAlreadyRunningError,
   LiveBenchmarkAlreadyExecutedError,
   LiveBenchmarkInterruptedError,
+  PHASE3D1_AUTHORIZED_CAP_INR,
+  PHASE3D1_AUTHORIZED_OPTION,
   PHASE3D_CONFIRM_TOKEN,
+  PHASE3D_LIVE_REPORT_PATH,
+  PHASE3D_LIVE_RUN_STATE_PATH,
+  buildIsolatedWorkerEnv,
   launchPhase3dDryRunWorker,
+  readLiveRunState,
   readPhase3dStatus,
   startAuthorizedPhase3dLiveBenchmarkBackground,
   type Phase3dDryRunWorkerOptions,
@@ -60,9 +73,32 @@ export function isPhase3dLiveExecutionEnabled(env: NodeJS.ProcessEnv = process.e
   return env.ENABLE_PHASE3D_LIVE_BENCHMARK === "true";
 }
 
+/**
+ * Phase 3D.1 explicit owner authorization:
+ * Permits EXACTLY ONE Option C (₹450) run in preview unless explicitly disabled via env or completed.
+ * Option A and Option B remain locked unless ENABLE_PHASE3D_LIVE_BENCHMARK === "true".
+ */
+export function isPhase3d1OneShotOptionCAuthorized(
+  env: NodeJS.ProcessEnv = process.env,
+  option?: Phase3dOptionId
+): boolean {
+  if (!isPhase3dPreviewEnvironment(env)) return false;
+  if (env.DISABLE_PHASE3D1_LIVE_BENCHMARK === "true") return false;
+  if (option && option !== PHASE3D1_AUTHORIZED_OPTION) return false;
+  return true;
+}
+
 function parseValidPhase3dOption(raw: unknown): Phase3dOptionId | null {
   if (raw === "A" || raw === "B" || raw === "C") return raw;
   return null;
+}
+
+function hasUsableKey(val: string | undefined): boolean {
+  const s = String(val || "").trim();
+  if (!s) return false;
+  if (/^MY_.*_KEY$/i.test(s)) return false;
+  if (s === "undefined" || s === "null") return false;
+  return true;
 }
 
 export interface Phase3dRouteDeps {
@@ -76,6 +112,8 @@ export interface Phase3dRouteDeps {
   runStatePath?: string;
   /** Test-only override to exercise execute-live validation/conflict paths without mutating process.env. */
   allowInTest?: boolean;
+  /** Test-only override to skip all-3-keys check when testing handler gates with mocked startLiveFn. */
+  allowMissingKeysInTest?: boolean;
 }
 
 export function createPhase3dStatusHandler(deps: Phase3dRouteDeps = {}) {
@@ -102,6 +140,10 @@ export function createPhase3dStatusHandler(deps: Phase3dRouteDeps = {}) {
       ...(deps.runStatePath ? { runStatePath: deps.runStatePath } : {}),
     });
 
+    const oneShotAuthorized =
+      isPhase3d1OneShotOptionCAuthorized(env, PHASE3D1_AUTHORIZED_OPTION) &&
+      status.phase3d1AuthorizedLiveAvailable;
+
     return res.json({
       success: true,
       checkedAt: new Date().toISOString(),
@@ -121,6 +163,7 @@ export function createPhase3dStatusHandler(deps: Phase3dRouteDeps = {}) {
         aiEngineMateEnabled: env.AI_ENGINE_MATE_ENABLED === "true",
       },
       ...status,
+      phase3d1AuthorizedLiveAvailable: oneShotAuthorized,
     });
   };
 }
@@ -223,16 +266,6 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
 
     res.setHeader("Cache-Control", "no-store");
 
-    // Disabled by default until owner explicitly authorizes live expenditure
-    if (!deps.allowInTest && !isPhase3dLiveExecutionEnabled(env)) {
-      return res.status(403).json({
-        success: false,
-        code: "PHASE3D_LIVE_AUTHORIZATION_REQUIRED",
-        error:
-          "Phase 3D live execution is locked by default until explicit owner budget authorization (ENABLE_PHASE3D_LIVE_BENCHMARK=true) is enabled.",
-      });
-    }
-
     const body = req.body && typeof req.body === "object" ? req.body : {};
     const option = parseValidPhase3dOption(body.option);
     if (!option) {
@@ -243,6 +276,33 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
       });
     }
     const profile = PHASE3D_OPTION_PROFILES[option];
+
+    const liveReportPath = resolve(deps.liveReportPath || PHASE3D_LIVE_REPORT_PATH);
+    const runStatePath = resolve(deps.runStatePath || PHASE3D_LIVE_RUN_STATE_PATH);
+
+    // Auto-close to HTTP 410 once the single authorized Phase 3D.1 Option C run completes
+    if (option === PHASE3D1_AUTHORIZED_OPTION) {
+      const priorState = readLiveRunState(runStatePath);
+      if (existsSync(liveReportPath) || priorState?.status === "completed") {
+        return res.status(410).json({
+          success: false,
+          code: "PHASE3D1_LIVE_EXECUTION_CLOSED",
+          error:
+            "The single authorized Phase 3D.1 Option C live benchmark has already completed and this temporary execution gate is now closed.",
+        });
+      }
+    }
+
+    // Option A & B stay locked unless ENABLE_PHASE3D_LIVE_BENCHMARK=true;
+    // Option C is permitted for exactly one preview-only verified-owner run under Dr. Neeraj's ₹450 authorization.
+    const authorizedByOneShot = isPhase3d1OneShotOptionCAuthorized(env, option);
+    if (!deps.allowInTest && !isPhase3dLiveExecutionEnabled(env) && !authorizedByOneShot) {
+      return res.status(403).json({
+        success: false,
+        code: "PHASE3D_LIVE_AUTHORIZATION_REQUIRED",
+        error: `Phase 3D Option ${option} live execution is locked until explicit owner budget authorization is enabled.`,
+      });
+    }
 
     if (body.confirmLive !== PHASE3D_CONFIRM_TOKEN) {
       return res.status(400).json({
@@ -258,6 +318,13 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
         error: `Authorized Phase 3D Option ${option} budget must equal exactly ₹${profile.proposedCapInr}.`,
       });
     }
+    if (option === PHASE3D1_AUTHORIZED_OPTION && body.authorizedBudgetInr !== PHASE3D1_AUTHORIZED_CAP_INR) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_AUTHORIZED_BUDGET",
+        error: `Authorized Phase 3D.1 Option C budget must equal exactly ₹${PHASE3D1_AUTHORIZED_CAP_INR}.`,
+      });
+    }
     const maxRetriesPerCall =
       body.maxRetriesPerCall === undefined ? 1 : Number(body.maxRetriesPerCall);
     if (!Number.isInteger(maxRetriesPerCall) || (maxRetriesPerCall !== 0 && maxRetriesPerCall !== 1)) {
@@ -266,6 +333,22 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
         code: "INVALID_RETRY_LIMIT",
         error: "maxRetriesPerCall must be 0 or 1.",
       });
+    }
+
+    // Confirm all 3 provider credentials are present in the isolated worker env before dispatching Option C
+    if (!deps.allowMissingKeysInTest && profile.scope === "full_three_provider") {
+      const workerEnv = buildIsolatedWorkerEnv(env);
+      const missing: string[] = [];
+      if (!hasUsableKey(workerEnv.OPENAI_API_KEY)) missing.push("OpenAI");
+      if (!hasUsableKey(workerEnv.ANTHROPIC_API_KEY)) missing.push("Anthropic");
+      if (!hasUsableKey(workerEnv.GEMINI_API_KEY)) missing.push("Gemini");
+      if (missing.length > 0) {
+        return res.status(412).json({
+          success: false,
+          code: "PROVIDER_CREDENTIALS_INCOMPLETE",
+          error: `Cannot launch full 3-provider Option ${option} benchmark: missing runtime credential(s) in isolated worker environment (${missing.join(", ")}). Zero paid calls were made.`,
+        });
+      }
     }
 
     try {
@@ -292,7 +375,7 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
         isolatedProcess: true,
         firestoreWritesMade: 0,
         creditsCharged: 0,
-        note: `Started ONE authorized Phase 3D Option ${started.option} live benchmark inside an isolated child process. Poll GET /api/internal/phase3d/status for progress.`,
+        note: `Started ONE authorized Phase 3D.1 Option ${started.option} live benchmark (60 evaluations, max ₹${started.authorizedBudgetInr}) inside an isolated child process. Poll GET /api/internal/phase3d/status for live progress; do NOT re-click.`,
       });
     } catch (err: any) {
       if (
@@ -303,17 +386,18 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
           success: false,
           code: "LIVE_BENCHMARK_INTERRUPTED",
           error:
-            "A Phase 3D live run is already in progress or was interrupted before completion. Duplicate execution is blocked.",
+            "A Phase 3D.1 live run is already in progress or was interrupted before completion. Duplicate execution is blocked.",
         });
       }
       if (
         err instanceof LiveBenchmarkAlreadyExecutedError ||
         err?.code === "LIVE_BENCHMARK_ALREADY_EXECUTED"
       ) {
-        return res.status(409).json({
+        return res.status(410).json({
           success: false,
-          code: "LIVE_BENCHMARK_ALREADY_EXECUTED",
-          error: "A Phase 3D live benchmark report already exists. Duplicate paid runs are blocked.",
+          code: "PHASE3D1_LIVE_EXECUTION_CLOSED",
+          error:
+            "The authorized Phase 3D.1 Option C live benchmark report already exists. Duplicate paid runs are blocked.",
         });
       }
       if (err instanceof BenchmarkAlreadyRunningError || err?.code === "BENCHMARK_ALREADY_RUNNING") {
@@ -325,7 +409,7 @@ export function createPhase3dLiveExecuteHandler(deps: Phase3dRouteDeps = {}) {
       }
       return res.status(500).json({
         success: false,
-        error: "Failed to launch authorized Phase 3D live benchmark worker.",
+        error: "Failed to launch authorized Phase 3D.1 live benchmark worker.",
       });
     }
   };

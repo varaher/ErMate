@@ -53,10 +53,12 @@ export const PHASE3C5_REPORT_PREFIX = "phase3c5-live-report";
 export const PHASE3D_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED_PHASE3D";
 export const PHASE3D_LOCK_PATH = join(tmpdir(), "ermate-phase3d-benchmark.lock");
 export const PHASE3D_DRY_RUN_REPORT_PATH = resolve("benchmark-results/phase3d-option-c-dry-run.json");
-export const PHASE3D_LIVE_REPORT_PATH = resolve("benchmark-results/phase3d-live-report.json");
-export const PHASE3D_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3d-run-state.json");
-export const PHASE3D_LIVE_REPORT_PREFIX = "phase3d-live-report";
+export const PHASE3D_LIVE_REPORT_PATH = resolve("benchmark-results/phase3d1-option-c-live-report.json");
+export const PHASE3D_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3d1-option-c-run-state.json");
+export const PHASE3D_LIVE_REPORT_PREFIX = "phase3d1-option-c-live-report";
 export const PHASE3D_DRY_RUN_REPORT_PREFIX = "phase3d-option-c-dry-run";
+export const PHASE3D1_AUTHORIZED_OPTION: Phase3dOptionId = "C";
+export const PHASE3D1_AUTHORIZED_CAP_INR = 450;
 
 const ALLOWED_BASE_ENV_KEYS = [
   "PATH",
@@ -996,7 +998,7 @@ export function buildPhase3dWorkerArgs(options: Phase3dWorkerArgsOptions): strin
   ];
 
   if (options.mode === "dry_run") {
-    const budgetCap = options.authorizedBudgetInr ?? profile?.proposedCapInr ?? 425;
+    const budgetCap = options.authorizedBudgetInr ?? profile?.proposedCapInr ?? 450;
     if (typeof budgetCap !== "number" || !Number.isFinite(budgetCap) || budgetCap <= 0) {
       throw new Error("Phase 3D dry-run budget cap must be a positive number.");
     }
@@ -1198,7 +1200,7 @@ export function startAuthorizedPhase3dLiveBenchmarkBackground(
   }
 
   const nowIso = new Date().toISOString();
-  const runId = `phase3d-option-${profile.option.toLowerCase()}-live-${nowIso.replace(/[:.]/g, "-")}`;
+  const runId = `phase3d1-option-${profile.option.toLowerCase()}-live-${nowIso.replace(/[:.]/g, "-")}`;
   const cliArgs = buildPhase3dWorkerArgs({
     mode: "live",
     option: profile.option,
@@ -1427,8 +1429,19 @@ export function readPhase3dStatus(options: {
       workerEnvPreview.GOOGLE_GEMINI_BASE_URL
   );
 
+  const phase3d1Completed = liveReportExists || runState?.status === "completed";
+  const phase3d1AuthorizedLiveAvailable =
+    !phase3d1Completed &&
+    runState?.status !== "in_progress" &&
+    runState?.status !== "interrupted" &&
+    !lockActive;
+
   return {
     liveExecutionEnabled: env.ENABLE_PHASE3D_LIVE_BENCHMARK === "true",
+    phase3d1AuthorizedOption: PHASE3D1_AUTHORIZED_OPTION,
+    phase3d1AuthorizedCapInr: PHASE3D1_AUTHORIZED_CAP_INR,
+    phase3d1Completed,
+    phase3d1AuthorizedLiveAvailable,
     optionProfiles: PHASE3D_OPTION_PROFILES,
     excludedModelTasks: PHASE3D_EXCLUDED_MODEL_TASKS,
     runtimeReadiness: {

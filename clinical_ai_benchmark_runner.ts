@@ -2534,6 +2534,47 @@ function buildMarkdownReport(report: BenchmarkReport): string {
     }
     lines.push("");
   }
+  if (!report.config.dryRun && report.records.length > 0) {
+    lines.push("## Detailed Model-Wise & Task-Wise Evaluation Results");
+    lines.push("");
+    lines.push("| Section | Fixture | Task | Model | Group | Status | Checks | Neg/Num | Safety | Latency (ms) | In/Out/Thought | Est Cost (INR) | Category / Note |");
+    lines.push("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (const r of report.records) {
+      const checksStr = r.referenceChecksTotal > 0 ? `${r.referenceChecksPassed}/${r.referenceChecksTotal}` : "—";
+      const safetyStr = r.clinicalSafetyDisqualified
+        ? `DISQUALIFIED (${(r.safetyFailureReasons || []).join(", ")})`
+        : "clean";
+      const note =
+        r.failureCategory && r.failureCategory !== "none"
+          ? `${r.failureCategory}${r.failureCategoryReason ? `: ${r.failureCategoryReason.slice(0, 70)}` : r.errorMessage ? `: ${r.errorMessage.slice(0, 70)}` : ""}`
+          : r.status === "evaluated_pass"
+            ? "passed"
+            : r.errorMessage?.slice(0, 70) || r.status;
+      lines.push(
+        `| ${r.section} | \`${r.fixtureId}\` | \`${r.taskId}\` | \`${r.modelId}\` | \`${r.modelGroup}\` | ${r.status} | ${checksStr} | ${r.negationAndNumericStatus} | ${safetyStr} | ${r.latencyMs ?? 0} | ${r.inputTokens ?? 0}/${r.outputTokens ?? 0}/${r.thoughtTokens ?? 0} | ₹${Number(r.actualCostInr || 0).toFixed(4)} | ${String(note).replace(/\|/g, "/")} |`
+      );
+    }
+    lines.push("");
+
+    lines.push("## Primary & Fallback Recommendations & Targeted Repeatability Plan");
+    lines.push("");
+    for (const s of report.sectionSummary) {
+      const primary = s.recommendedShortlist[0];
+      const fallback = s.recommendedShortlist[1];
+      lines.push(`### ${s.label}`);
+      lines.push(
+        `- **Recommended Primary Candidate:** ${primary ? `\`${primary.modelId}\` (${primary.passRatePercent}% checks, ${primary.avgLatencyMs}ms avg, ₹${primary.avgCostInr.toFixed(4)}/call)` : "None safety-clean in this run — retain current production baseline"}`
+      );
+      lines.push(
+        `- **Recommended Fallback Candidate:** ${fallback ? `\`${fallback.modelId}\` (${fallback.passRatePercent}% checks, ${fallback.avgLatencyMs}ms avg, ₹${fallback.avgCostInr.toFixed(4)}/call)` : "Retain verified baseline fallback"}`
+      );
+      const topTwo = s.recommendedShortlist.slice(0, 2).map((m) => `\`${m.modelId}\``);
+      lines.push(
+        `- **Targeted 3-Run Repeatability Scope:** ${topTwo.length > 0 ? `Advance ${topTwo.join(" and ")} only (skip disqualified/failing models to minimize repeatability spend).` : "Resolve blocking validation/provider issues before 3-run repeatability."}`
+      );
+      lines.push("");
+    }
+  }
   lines.push("> **Scoring rule:** Blocked, key-unset, quota-limited, adapter-incompatible, and unavailable models are classified separately and are **never** recorded as clinically inferior. Raw provider output (`rawOutputText`) is stored separately from validated clinical output (`validatedOutput`).");
   return lines.join("\n") + "\n";
 }

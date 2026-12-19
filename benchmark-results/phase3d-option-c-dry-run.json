@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-19T06:58:55.066Z",
+  "generatedAt": "2026-12-19T08:42:21.885Z",
   "isolationMode": {
     "aiBenchmarkIsolated": true,
     "productionFirestoreWrites": 0,
@@ -16,7 +16,7 @@
     "note": "Boolean key presence detected inside the benchmark runner's execution runtime only; does not confirm preview-server Secrets or live inference access."
   },
   "config": {
-    "runId": "phase3d-option-c-dry-run",
+    "runId": "phase3d1-option-c-dry-run",
     "fixtureSuite": "phase3d_repeatability",
     "phase3dScope": "full_three_provider",
     "fixtureCount": 14,
@@ -38,7 +38,7 @@
     "includeBaselineComparison": true,
     "runsPerPair": 1,
     "maxRetriesPerCall": 1,
-    "maxBudgetInr": 425,
+    "maxBudgetInr": 450,
     "usdToInr": 88,
     "liveAuthorizationStatus": "dry_run_default"
   },
@@ -74,7 +74,7 @@
     "includesReasoningTokenBudget": true,
     "sdkAutomaticRetriesDisabled": true,
     "permanentErrorsNonRetryable": true,
-    "proposedBudgetCapInr": 425,
+    "proposedBudgetCapInr": 450,
     "isSpendingAuthorized": false,
     "estimatedConnectivityProbeCostInr": 1.8435,
     "singleRunNoRetriesInr": 221.8379,
@@ -82,20 +82,20 @@
     "singleRunWithRetriesInr": 443.6758,
     "singleRunWithRetriesUsd": 5.0418,
     "singleRunWithRetriesAndProbesInr": 445.5193,
-    "proposedCapHeadroomInr": -20.5193,
+    "proposedCapHeadroomInr": 4.4807,
     "threeRunRepeatabilityNoRetriesInr": 665.5137,
     "threeRunRepeatabilityNoRetriesUsd": 7.5627,
     "threeRunRepeatabilityWithRetriesInr": 1331.0274,
     "threeRunRepeatabilityWithRetriesUsd": 15.1253
   },
   "budgetLedger": {
-    "authorizedCapInr": 425,
+    "authorizedCapInr": 450,
     "retryMultiplier": 2,
     "reservedConnectivityProbesInr": 1.8435,
     "reservedCallsInr": 0,
     "actualSpentInr": 0,
     "totalProjectedInr": 1.8435,
-    "remainingHeadroomInr": 423.1565,
+    "remainingHeadroomInr": 448.1565,
     "costStatus": "estimated_price_table_not_reconciled",
     "entries": [
       {

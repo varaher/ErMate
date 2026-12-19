@@ -1,7 +1,7 @@
 # ErMate Phase 3D — Isolated Clinical AI Repeatability Benchmark Report
 
-- **Generated:** 2026-12-19T06:58:55.066Z
-- **Run ID:** `phase3d-option-c-dry-run`
+- **Generated:** 2026-12-19T08:42:21.885Z
+- **Run ID:** `phase3d1-option-c-dry-run`
 - **Fixture Suite:** `phase3d_repeatability` (14 synthetic fixtures)
 - **Phase 3D Scope:** `full_three_provider` (1 run(s)/pair)
 - **Dry Run:** YES (zero paid API calls)
@@ -9,7 +9,7 @@
 - **Policy Mode:** `candidate_modernized`
 - **Live Authorization:** `dry_run_default`
 - **Include Baseline Comparison:** YES
-- **Max Budget Cap:** ₹425.00 (USD/INR: 88)
+- **Max Budget Cap:** ₹450.00 (USD/INR: 88)
 - **Worst-Case Retry Allowance:** 1 retry per call (multiplier: 2x)
 - **Isolation:** `AI_BENCHMARK_ISOLATED=true`, Firestore writes=0, credits charged=0, prod aiUsage rows=0, real patient data=false
 - **Safety-Disqualified (Model, Task) Exclusions:** `gpt-4o-mini` @ `mate_clinical_extract`, `claude-sonnet-4-6` @ `advanced_documentation` (scoped strictly per task; models remain eligible on unrelated tasks)
@@ -31,7 +31,7 @@
 
 ## Maximum Benchmark Budget Scenarios (incl. Retries, Reasoning Tokens, Probes & Enforced Output Limits)
 
-- **Proposed Cumulative Cap (NOT authorized yet):** ₹425.00 — `isSpendingAuthorized: false`
+- **Proposed Cumulative Cap (NOT authorized yet):** ₹450.00 — `isSpendingAuthorized: false`
 - **Runner Runtime Provider Key Access:** OpenAI=`false`, Anthropic=`false`, Gemini=`true`
 - **Retry Policy:** SDK automatic retries **disabled** (`maxRetries: 0` / `retryOptions.attempts: 1`); permanent auth, permission (401/403), 402, billing, and zero-quota (`limit: 0`) errors are **never retried**.
 
@@ -41,7 +41,7 @@
 | Single Run (with 1 worst-case retry/call) | ₹443.68 | $5.0418 |
 | Connectivity Inference Probes (1 tiny probe/model, actual enforceable limits incl. Gemini 4 256-token floor + thought reserve) | ₹1.8435 | $0.0209 |
 | **Single Run + 1 Retry/Call + Probes** | **₹445.52** | **$5.0627** |
-| Remaining Headroom vs Proposed ₹425.00 Cap | ₹-20.52 | $-0.2332 |
+| Remaining Headroom vs Proposed ₹450.00 Cap | ₹4.48 | $0.0509 |
 | 3-Run Repeatability (no retries) | ₹665.51 | $7.5627 |
 | 3-Run Repeatability (with 1 worst-case retry/call) | ₹1331.03 | $15.1253 |
 
@@ -49,11 +49,11 @@
 
 ## Unified Cumulative Budget Ledger & Spend Reconciliation
 
-- **Authorized Cap:** ₹425.00 (retry multiplier: 2x)
+- **Authorized Cap:** ₹450.00 (retry multiplier: 2x)
 - **Connectivity Probe Reserve (Upfront):** ₹1.8435
 - **Clinical Call Reservations (Retry-Inclusive):** ₹0.0000
 - **Total Projected Committed:** ₹1.8435
-- **Remaining Headroom:** ₹423.1565
+- **Remaining Headroom:** ₹448.1565
 - **Estimated Spend (`server/services/aiPrices.ts`):** ₹0.0000
 - **Reconciled Provider Charges:** `null (pending provider invoice export)`
 - **Note:** Estimated from server/services/aiPrices.ts price table; actual vendor invoice charges remain unreconciled until billing export.

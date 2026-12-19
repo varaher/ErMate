@@ -378,10 +378,13 @@ function Phase3dReadinessPanel() {
   const [selectedOption, setSelectedOption] = useState<Phase3dOptionKey>("C");
   const [runningDryRun, setRunningDryRun] = useState(false);
   const [dryRunResult, setDryRunResult] = useState<any>(null);
+  const [ownerConfirmed, setOwnerConfirmed] = useState(false);
+  const [launchingLive, setLaunchingLive] = useState(false);
+  const [liveAcceptedMsg, setLiveAcceptedMsg] = useState<string>("");
   const [errorMsg, setErrorMsg] = useState<string>("");
 
-  const fetchStatus = async () => {
-    setLoading(true);
+  const fetchStatus = async (silent = false) => {
+    if (!silent) setLoading(true);
     setErrorMsg("");
     try {
       const user = auth.currentUser;
@@ -410,13 +413,24 @@ function Phase3dReadinessPanel() {
       setErrorMsg(err?.message || "Unable to fetch Phase 3D readiness status.");
       setAvailable(true);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
 
   useEffect(() => {
     fetchStatus();
   }, []);
+
+  // Poll every 3 seconds while an authorized Phase 3D.1 live run is actively in progress
+  useEffect(() => {
+    const isRunning =
+      statusData?.runState?.status === "in_progress" || Boolean(statusData?.lockActive);
+    if (!available || !isRunning) return;
+    const timer = setInterval(() => {
+      fetchStatus(true);
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [available, statusData?.runState?.status, statusData?.lockActive]);
 
   const handleRunDryRun = async () => {
     setRunningDryRun(true);
@@ -439,11 +453,49 @@ function Phase3dReadinessPanel() {
         throw new Error(data.error || "Isolated Phase 3D dry-run failed.");
       }
       setDryRunResult(data);
-      await fetchStatus();
+      await fetchStatus(true);
     } catch (err: any) {
       setErrorMsg(err?.message || "Failed to run isolated dry-run.");
     } finally {
       setRunningDryRun(false);
+    }
+  };
+
+  const handleExecuteAuthorizedOptionCLive = async () => {
+    if (!ownerConfirmed || launchingLive) return;
+    setLaunchingLive(true);
+    setErrorMsg("");
+    setLiveAcceptedMsg("");
+    try {
+      const user = auth.currentUser;
+      if (!user) throw new Error("Not authenticated.");
+      const idToken = await user.getIdToken(true);
+      const res = await fetch("/api/internal/phase3d/execute-live", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({
+          option: "C",
+          confirmLive: "DR_NEERAJ_AUTHORIZED_PHASE3D",
+          authorizedBudgetInr: 450,
+          maxRetriesPerCall: 1,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to start authorized Phase 3D.1 Option C live run.");
+      }
+      setLiveAcceptedMsg(
+        `Authorized run started (${data.runId}) — 60 evaluations, max ₹${data.authorizedCapInr}. Polling isolated worker status...`
+      );
+      setOwnerConfirmed(false);
+      await fetchStatus(true);
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to launch authorized Phase 3D.1 Option C live run.");
+    } finally {
+      setLaunchingLive(false);
     }
   };
 
@@ -454,7 +506,22 @@ function Phase3dReadinessPanel() {
   const activeProfile = optionProfiles[selectedOption];
   const readiness = statusData?.runtimeReadiness || {};
   const drySummary = statusData?.dryRunReportSummary;
+  const liveSummary = statusData?.liveReportSummary;
   const runState = statusData?.runState;
+  const workerKeys = dryRunResult?.worker?.summary?.providerRuntimeAccess;
+  const allThreeServerKeysReady = Boolean(
+    readiness.openaiKeyPresent && readiness.anthropicKeyPresent && readiness.geminiKeyPresent
+  );
+  const isCompleted = Boolean(statusData?.phase3d1Completed);
+  const isInProgress = runState?.status === "in_progress" || Boolean(statusData?.lockActive);
+  const isInterrupted = runState?.status === "interrupted";
+  const canLaunchOneShot = Boolean(
+    statusData?.phase3d1AuthorizedLiveAvailable &&
+      !isCompleted &&
+      !isInProgress &&
+      !isInterrupted &&
+      allThreeServerKeysReady
+  );
 
   return (
     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 text-white space-y-5">
@@ -465,28 +532,40 @@ function Phase3dReadinessPanel() {
           </div>
           <div>
             <h2 className="text-base font-black uppercase font-mono tracking-wider">
-              Phase 3D Repeatability Benchmark Readiness
+              Phase 3D.1 — Option C Live Compatibility Benchmark
             </h2>
             <p className="text-xs text-slate-400 font-sans">
-              Preview-only, owner-restricted isolated benchmark controller (14 synthetic fixtures · Phase 3C endpoints permanently disabled).
+              Preview-only, verified-owner isolated controller (14 synthetic fixtures · 13 models · 60 evaluations · max ₹450 · Phase 3C routes permanently disabled).
             </p>
           </div>
         </div>
         <div className="flex items-center gap-2">
           <span
             className={`text-[10px] font-mono font-bold px-2.5 py-1 rounded-full border ${
-              statusData?.liveExecutionEnabled
+              isCompleted
                 ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/30"
-                : "bg-amber-500/10 text-amber-300 border-amber-500/30"
+                : isInProgress
+                  ? "bg-indigo-500/10 text-indigo-300 border-indigo-500/30"
+                  : isInterrupted
+                    ? "bg-rose-500/10 text-rose-300 border-rose-500/30"
+                    : canLaunchOneShot
+                      ? "bg-emerald-500/10 text-emerald-300 border-emerald-500/30"
+                      : "bg-amber-500/10 text-amber-300 border-amber-500/30"
             }`}
           >
-            {statusData?.liveExecutionEnabled
-              ? "LIVE ENABLED (OWNER GATE)"
-              : "LIVE LOCKED (DRY-RUN ONLY)"}
+            {isCompleted
+              ? "COMPLETED · ONE-SHOT GATE CLOSED"
+              : isInProgress
+                ? "RUNNING IN ISOLATED WORKER..."
+                : isInterrupted
+                  ? "INTERRUPTED · DUPLICATE LOCKED"
+                  : canLaunchOneShot
+                    ? "OPTION C (₹450) AUTHORIZED · READY"
+                    : "DRY-RUN ONLY / KEYS CHECK"}
           </span>
           <button
             type="button"
-            onClick={fetchStatus}
+            onClick={() => fetchStatus(false)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-xs font-mono rounded-xl border border-slate-700 cursor-pointer"
           >
@@ -502,19 +581,25 @@ function Phase3dReadinessPanel() {
         </div>
       )}
 
+      {liveAcceptedMsg && (
+        <div className="p-3 bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs rounded-xl font-mono">
+          {liveAcceptedMsg}
+        </div>
+      )}
+
       {loading && !statusData ? (
         <div className="py-4 text-xs font-mono text-slate-400">Checking preview benchmark status...</div>
       ) : (
         <>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400 uppercase">OpenAI Runtime Key</div>
+              <div className="text-[10px] text-slate-400 uppercase">OpenAI Isolated Key</div>
               <div className={readiness.openaiKeyPresent ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
                 {readiness.openaiKeyPresent ? "Configured" : "Not Present"}
               </div>
             </div>
             <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
-              <div className="text-[10px] text-slate-400 uppercase">Anthropic Runtime Key</div>
+              <div className="text-[10px] text-slate-400 uppercase">Anthropic Isolated Key</div>
               <div className={readiness.anthropicKeyPresent ? "text-emerald-400 font-bold" : "text-rose-400 font-bold"}>
                 {readiness.anthropicKeyPresent ? "Configured" : "Not Present"}
               </div>
@@ -536,7 +621,7 @@ function Phase3dReadinessPanel() {
                   ? "LOCK ACTIVE"
                   : runState?.status
                     ? String(runState.status).toUpperCase()
-                    : "IDLE (0 SPENT)"}
+                    : "IDLE (₹0 SPENT)"}
               </div>
             </div>
           </div>
@@ -545,7 +630,7 @@ function Phase3dReadinessPanel() {
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="space-y-1">
                 <div className="text-xs font-mono font-bold uppercase text-slate-300">
-                  Execution Scope &amp; Repeatability Option
+                  Step 1 — Dry-Run &amp; Isolated Worker Credential Preflight (₹0)
                 </div>
                 <div className="flex flex-wrap gap-2">
                   {(["C", "B", "A"] as Phase3dOptionKey[]).map((opt) => {
@@ -571,10 +656,12 @@ function Phase3dReadinessPanel() {
               <button
                 type="button"
                 onClick={handleRunDryRun}
-                disabled={runningDryRun || Boolean(statusData?.lockActive)}
+                disabled={runningDryRun || isInProgress}
                 className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 text-white text-xs font-mono font-bold rounded-xl cursor-pointer shrink-0"
               >
-                {runningDryRun ? "Running Isolated Dry-Run..." : `Run Option ${selectedOption} Dry-Run (₹0)`}
+                {runningDryRun
+                  ? "Verifying Isolated Worker..."
+                  : `Verify Option ${selectedOption} Dry-Run (₹0)`}
               </button>
             </div>
 
@@ -583,37 +670,114 @@ function Phase3dReadinessPanel() {
                 <span>Scope: {activeProfile.scope}</span>
                 <span>Fixtures: {activeProfile.expectedFixtures}</span>
                 <span>Base Calls: {activeProfile.expectedBaseCalls}</span>
-                <span>Proposed Cap: ₹{activeProfile.proposedCapInr}</span>
+                <span>Cap: ₹{activeProfile.proposedCapInr}</span>
               </div>
             )}
           </div>
+
+          {dryRunResult?.worker?.summary && (
+            <div className="bg-indigo-950/40 border border-indigo-500/30 rounded-2xl p-3.5 text-xs font-mono text-indigo-200 space-y-1">
+              <div className="font-bold text-indigo-300">
+                Isolated Worker Dry-Run Verified — Option {dryRunResult.option} ({dryRunResult.worker.summary.fixtureCount} fixtures, {dryRunResult.worker.summary.totals?.totalPlannedCalls} calls, ₹0 spent)
+              </div>
+              <div className="text-[11px] text-indigo-200/80">
+                Actual Isolated Worker Credentials: OpenAI={String(Boolean(workerKeys?.openaiKeyPresent))} · Anthropic={String(Boolean(workerKeys?.anthropicKeyPresent))} · Gemini={String(Boolean(workerKeys?.geminiKeyPresent))} · Probes Reserve: ₹{Number(dryRunResult.worker.summary.budgetLedger?.reservedConnectivityProbesInr || 0).toFixed(4)}
+              </div>
+            </div>
+          )}
 
           {drySummary && (
             <div className="bg-slate-950 border border-emerald-500/20 rounded-2xl p-4 space-y-2 text-xs font-mono">
               <div className="flex items-center justify-between">
                 <span className="text-emerald-400 font-bold uppercase text-[11px]">
-                  Latest Saved Option C Dry-Run ({drySummary.fixtureCount} Fixtures · {drySummary.totals?.totalPlannedCalls} Planned Calls)
+                  Reconciled Option C Dry-Run ({drySummary.fixtureCount} Fixtures · {drySummary.totals?.totalPlannedCalls} Planned Calls)
                 </span>
                 <span className="text-[10px] text-slate-400">
-                  Spent: ₹{Number(drySummary.totals?.actualExpenditureInr || 0).toFixed(2)}
+                  Dry-Run Spent: ₹{Number(drySummary.totals?.actualExpenditureInr || 0).toFixed(2)}
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-300">
                 <div>Probes Reserve: ₹{Number(drySummary.budgetLedgerSummary?.reservedConnectivityProbesInr || 0).toFixed(4)}</div>
                 <div>No-Retry Max: ₹{Number(drySummary.budgetScenarios?.singleRunNoRetriesInr ?? drySummary.totals?.maxEstimatedExpenditureInr ?? 0).toFixed(2)}</div>
-                <div>Retry-Incl. Max: ₹{Number(drySummary.budgetScenarios?.singleRunWithRetriesAndProbesInr ?? drySummary.budgetLedgerSummary?.totalProjectedInr ?? 0).toFixed(2)}</div>
-                <div>Proposed Cap: ₹{Number(drySummary.budgetLedgerSummary?.authorizedCapInr || 0).toFixed(2)} (Headroom: ₹{Number(drySummary.budgetScenarios?.proposedCapHeadroomInr ?? drySummary.budgetLedgerSummary?.remainingHeadroomInr ?? 0).toFixed(2)})</div>
+                <div>Retry-Incl. Max: ₹{Number(drySummary.budgetScenarios?.singleRunWithRetriesAndProbesInr ?? 0).toFixed(2)}</div>
+                <div>Cap: ₹{Number(drySummary.budgetLedgerSummary?.authorizedCapInr || 450).toFixed(2)} (Headroom: +₹{Number(drySummary.budgetScenarios?.proposedCapHeadroomInr ?? 0).toFixed(2)})</div>
               </div>
             </div>
           )}
 
-          {dryRunResult?.worker?.summary && (
-            <div className="bg-indigo-950/40 border border-indigo-500/30 rounded-2xl p-3.5 text-xs font-mono text-indigo-200 space-y-1">
-              <div className="font-bold text-indigo-300">
-                Live Dry-Run Preflight Passed — Option {dryRunResult.option} ({dryRunResult.worker.summary.fixtureCount} fixtures, {dryRunResult.worker.summary.totals?.totalPlannedCalls} calls, ₹0 spent)
+          {/* Step 2 — One-Shot Authorized Option C Live Execution Control */}
+          {canLaunchOneShot && (
+            <div className="bg-emerald-950/30 border border-emerald-500/40 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-mono font-bold uppercase text-emerald-300">
+                  Step 2 — Launch Authorized Option C Live Benchmark (One-Shot · Max ₹450)
+                </div>
+                <span className="text-[10px] font-mono text-emerald-400">
+                  Option A &amp; B remain locked
+                </span>
               </div>
-              <div className="text-[11px] text-indigo-200/80">
-                Upfront Probe Reserve: ₹{Number(dryRunResult.worker.summary.budgetLedger?.reservedConnectivityProbesInr || 0).toFixed(4)} · Configured Cap: ₹{Number(dryRunResult.worker.summary.budgetLedger?.authorizedCapInr || 0).toFixed(2)}.
+              <p className="text-xs text-slate-300 font-sans">
+                Launches exactly one isolated child-process run across all 3 providers, 13 models, 14 synthetic fixtures, and 60 evaluations (Case Sheet 22 · Discharge 11 · Handover 14 · MATE 13), max 1 retry/call, hard cumulative cap ₹450.00. Auto-locks upon completion.
+              </p>
+              <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={ownerConfirmed}
+                  onChange={(e) => setOwnerConfirmed(e.target.checked)}
+                  className="mt-0.5 rounded border-emerald-500/50 bg-slate-900"
+                />
+                <span>
+                  I confirm launching Dr. Neeraj&apos;s single authorized Phase 3D.1 Option C live compatibility run (maximum estimated expenditure ₹450 inclusive of probes and retries).
+                </span>
+              </label>
+              <button
+                type="button"
+                onClick={handleExecuteAuthorizedOptionCLive}
+                disabled={!ownerConfirmed || launchingLive}
+                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-400 text-white text-xs font-mono font-bold rounded-xl cursor-pointer transition-colors"
+              >
+                {launchingLive
+                  ? "Launching Isolated Live Worker..."
+                  : "Launch Authorized Option C Live Benchmark (1×60, Max ₹450)"}
+              </button>
+            </div>
+          )}
+
+          {/* Durable Live Progress & Final Live Summary */}
+          {runState && (
+            <div className="bg-slate-950 border border-indigo-500/30 rounded-2xl p-4 space-y-2 text-xs font-mono">
+              <div className="flex items-center justify-between">
+                <span className="text-indigo-300 font-bold uppercase text-[11px]">
+                  Phase 3D.1 Live Run State: {String(runState.status).toUpperCase()} ({runState.runId})
+                </span>
+                <span className="text-[10px] text-slate-400">
+                  Event: {runState.lastEvent || "—"}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-300">
+                <div>Probes Done: {runState.probesCompleted ?? 0}</div>
+                <div>Calls Done: {runState.callsCompleted ?? 0} / 60</div>
+                <div>Est. Spend: ₹{Number(runState.actualSpentInr || 0).toFixed(4)}</div>
+                <div>Headroom: ₹{Number(runState.remainingHeadroomInr ?? 0).toFixed(4)}</div>
+              </div>
+            </div>
+          )}
+
+          {liveSummary && (
+            <div className="bg-emerald-950/30 border border-emerald-500/30 rounded-2xl p-4 space-y-2 text-xs font-mono">
+              <div className="flex items-center justify-between">
+                <span className="text-emerald-300 font-bold uppercase text-[11px]">
+                  Phase 3D.1 Completed Live Report ({liveSummary.runId})
+                </span>
+                <span className="text-[10px] text-emerald-400">
+                  Est. Spend: ₹{Number(liveSummary.spendAccounting?.estimatedSpendInr || 0).toFixed(4)} / ₹450.00 (Reconciled: pending invoice)
+                </span>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-slate-200">
+                <div>Executed: {liveSummary.totals?.totalExecutedCalls ?? 0} / {liveSummary.totals?.totalPlannedCalls ?? 60}</div>
+                <div>Clinically Scored: {liveSummary.totals?.totalClinicallyScored ?? 0}</div>
+                <div>Blocked/Skipped: {liveSummary.totals?.totalBlockedOrUnavailable ?? 0}</div>
+                <div>Probes Run: {liveSummary.connectivityProbesCount ?? 0}</div>
               </div>
             </div>
           )}
@@ -621,7 +785,7 @@ function Phase3dReadinessPanel() {
           <div className="text-[11px] text-slate-400 font-sans flex items-center gap-2">
             <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
             <span>
-              Live execution remains locked until Dr. Neeraj explicitly authorizes an option and budget cap. Safety-excluded pairs:
+              Zero production routing changes, zero Firestore writes, zero credit deductions. Safety-excluded pairs:
               {" "}
               <span className="font-mono text-slate-300">gpt-4o-mini @ mate_clinical_extract</span> and{" "}
               <span className="font-mono text-slate-300">claude-sonnet-4-6 @ advanced_documentation</span>.
