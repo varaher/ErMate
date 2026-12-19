@@ -33,6 +33,7 @@ import {
   AUTHORIZED_LIVE_CAP_INR,
   BenchmarkAlreadyRunningError,
   LiveBenchmarkAlreadyExecutedError,
+  LiveBenchmarkInterruptedError,
   launchAuthorizedLiveBenchmarkWorker,
   launchIsolatedBenchmarkWorker,
   type LiveWorkerLaunchOptions,
@@ -663,6 +664,14 @@ export interface AuthorizedLiveBenchmarkDeps {
   launchLiveFn?: (opts: LiveWorkerLaunchOptions) => Promise<WorkerLaunchResult>;
   lockPath?: string;
   liveReportPath?: string;
+  runStatePath?: string;
+  /** Test-only override to exercise handler logic; HTTP router always disables live execution post-Phase 3C.3. */
+  allowInTest?: boolean;
+}
+
+export function isPhase3cLiveExecutionEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (!isPhase3cDiagnosticEnabled(env)) return false;
+  return env.ENABLE_PHASE3C_LIVE_BENCHMARK === "true";
 }
 
 export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchmarkDeps = {}) {
@@ -673,6 +682,17 @@ export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchma
     // 1. Hard gate: disabled by default and never available in production
     if (!isPhase3cDiagnosticEnabled(env)) {
       return res.status(404).json({ error: "Not found" });
+    }
+
+    // 1b. Post-Phase 3C.3 lock-down: temporary live execution endpoint is permanently disabled
+    if (!deps.allowInTest && !isPhase3cLiveExecutionEnabled(env)) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.status(410).json({
+        success: false,
+        code: "LIVE_BENCHMARK_ENDPOINT_DISABLED",
+        error:
+          "Temporary Phase 3C.3 live benchmark execution access has been disabled following completion of the authorized run.",
+      });
     }
 
     // 2. Platform-admin-only verification
@@ -719,6 +739,7 @@ export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchma
         parentEnv: env,
         ...(deps.lockPath ? { lockPath: deps.lockPath } : {}),
         ...(deps.liveReportPath ? { liveReportPath: deps.liveReportPath } : {}),
+        ...(deps.runStatePath ? { runStatePath: deps.runStatePath } : {}),
       });
       return res.status(result.ok ? 200 : 500).json({
         success: result.ok,
@@ -733,6 +754,17 @@ export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchma
           "Executed ONE authorized Phase 3C.3 live benchmark inside an isolated child process with synthetic fixtures only. Report saved to benchmark-results/phase3c3-live-report.{json,md}.",
       });
     } catch (err: any) {
+      if (
+        err instanceof LiveBenchmarkInterruptedError ||
+        err?.code === "LIVE_BENCHMARK_INTERRUPTED"
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "LIVE_BENCHMARK_INTERRUPTED",
+          error:
+            "A prior paid benchmark run was interrupted before final report completion. Automatic re-execution is blocked pending explicit review.",
+        });
+      }
       if (
         err instanceof LiveBenchmarkAlreadyExecutedError ||
         err?.code === "LIVE_BENCHMARK_ALREADY_EXECUTED"
@@ -783,16 +815,15 @@ router.post(
   createIsolatedWorkerCheckHandler()
 );
 
-router.post(
-  "/authorized-live-benchmark",
-  (req, res, next) => {
-    if (!isPhase3cDiagnosticEnabled()) {
-      return res.status(404).json({ error: "Not found" });
-    }
-    return next();
-  },
-  requireAuth,
-  createAuthorizedLiveBenchmarkHandler()
-);
+// Permanently disabled post-Phase 3C.3: HTTP live execution cannot be triggered even in dev preview
+router.post("/authorized-live-benchmark", (_req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  return res.status(410).json({
+    success: false,
+    code: "LIVE_BENCHMARK_ENDPOINT_DISABLED",
+    error:
+      "Temporary Phase 3C.3 live benchmark execution endpoint has been permanently disabled following completion of the authorized run.",
+  });
+});
 
 export default router;

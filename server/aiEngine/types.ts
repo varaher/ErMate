@@ -180,6 +180,7 @@ export type AdapterErrorCode =
   | "INSUFFICIENT_CREDITS"
   | "BILLING_TRANSACTION_FAILED"
   | "CIRCUIT_OPEN"
+  | "ADAPTER_INCOMPATIBILITY"
   | "PROVIDER_ERROR";
 
 export interface AdapterCallParams {

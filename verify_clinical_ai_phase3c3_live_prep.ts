@@ -106,15 +106,25 @@ async function main() {
       assert.ok(args.every((a) => !a.includes("sk-") && !a.includes("AIza")));
     });
 
-    await test("3C3-02: POST /authorized-live-benchmark enforces 404/403/400/409/200 gates", async () => {
+    await test("3C3-02: POST /authorized-live-benchmark is disabled (410) by default and enforces 404/403/400/409/200 gates when explicitly enabled in tests", async () => {
       const enabledEnv = {
         NODE_ENV: "development",
         ENABLE_PHASE3C_DIAGNOSTIC: "true",
         ADMIN_UIDS: "owner-uid-test",
       };
 
-      // 404 disabled
-      const hOff = createAuthorizedLiveBenchmarkHandler({ env: {} });
+      // 410 permanently disabled by default without explicit live flag
+      const hDisabledDefault = createAuthorizedLiveBenchmarkHandler({ env: enabledEnv });
+      const rDisabledDefault = makeMockRes();
+      await hDisabledDefault(
+        { user: ADMIN_USER, body: { confirmLive: AUTHORIZED_CONFIRM_TOKEN, authorizedBudgetInr: 325 } } as any,
+        rDisabledDefault
+      );
+      assert.equal(rDisabledDefault.statusCode, 410);
+      assert.equal(rDisabledDefault.body.code, "LIVE_BENCHMARK_ENDPOINT_DISABLED");
+
+      // 404 diagnostic disabled
+      const hOff = createAuthorizedLiveBenchmarkHandler({ env: {}, allowInTest: true });
       const rOff = makeMockRes();
       await hOff({ user: ADMIN_USER, body: { confirmLive: AUTHORIZED_CONFIRM_TOKEN, authorizedBudgetInr: 325 } } as any, rOff);
       assert.equal(rOff.statusCode, 404);
@@ -122,6 +132,7 @@ async function main() {
       // 404 prod
       const hProd = createAuthorizedLiveBenchmarkHandler({
         env: { NODE_ENV: "production", ENABLE_PHASE3C_DIAGNOSTIC: "true" },
+        allowInTest: true,
       });
       const rProd = makeMockRes();
       await hProd({ user: ADMIN_USER, body: { confirmLive: AUTHORIZED_CONFIRM_TOKEN, authorizedBudgetInr: 325 } } as any, rProd);
@@ -130,6 +141,7 @@ async function main() {
       // 403 non-admin
       const hOk = createAuthorizedLiveBenchmarkHandler({
         env: enabledEnv,
+        allowInTest: true,
         launchLiveFn: async (opts) => {
           assert.equal(opts.authorizedBudgetInr, AUTHORIZED_LIVE_CAP_INR);
           assert.equal(opts.authorizationToken, AUTHORIZED_CONFIRM_TOKEN);
@@ -173,6 +185,7 @@ async function main() {
       // 409 already executed
       const hOnce = createAuthorizedLiveBenchmarkHandler({
         env: enabledEnv,
+        allowInTest: true,
         launchLiveFn: async () => {
           throw new LiveBenchmarkAlreadyExecutedError("/tmp/phase3c3-live-report.json");
         },
@@ -185,6 +198,7 @@ async function main() {
       // 409 busy lock
       const hBusy = createAuthorizedLiveBenchmarkHandler({
         env: enabledEnv,
+        allowInTest: true,
         launchLiveFn: async () => {
           throw new BenchmarkAlreadyRunningError({ pid: 123, mode: "isolated_worker_authorized_live" });
         },

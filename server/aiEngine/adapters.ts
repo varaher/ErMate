@@ -75,6 +75,41 @@ export function isPermanentQuotaOrBillingError(httpStatus?: number, message?: st
   );
 }
 
+const SAFE_ADAPTER_HINT_PATTERNS: Array<{ re: RegExp; tag: string }> = [
+  { re: /additionalProperties/i, tag: "additionalProperties" },
+  { re: /output_config/i, tag: "output_config" },
+  { re: /response_format/i, tag: "response_format" },
+  { re: /json_schema|schema/i, tag: "json_schema" },
+  { re: /grammar|too\s+large|too\s+many\s+states/i, tag: "schema_grammar_complexity" },
+  { re: /thinking_level|thinking_budget|thinking/i, tag: "thinking_config" },
+  { re: /max_output_tokens|max_tokens/i, tag: "max_output_tokens" },
+  { re: /temperature|top_p|top_k/i, tag: "sampling_param" },
+  { re: /anyOf|oneOf|allOf/i, tag: "schema_union" },
+  { re: /system_instruction/i, tag: "system_instruction" },
+  { re: /INVALID_ARGUMENT/i, tag: "INVALID_ARGUMENT" },
+  { re: /invalid_request_error/i, tag: "invalid_request_error" },
+];
+
+export function extractSafeAdapterHint(rawMessage: string): string {
+  const msg = String(rawMessage || "");
+  const matched: string[] = [];
+  for (const { re, tag } of SAFE_ADAPTER_HINT_PATTERNS) {
+    if (re.test(msg) && !matched.includes(tag)) {
+      matched.push(tag);
+    }
+  }
+  return matched.length > 0 ? matched.slice(0, 4).join(",") : "request_payload";
+}
+
+function extractNumericHttpStatus(err: any): number | undefined {
+  for (const candidate of [err?.status, err?.statusCode, err?.response?.status, err?.cause?.status]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 100 && candidate <= 599) {
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
 function classifyProviderException(
   err: any,
   provider: ClinicalAiProvider,
@@ -82,7 +117,7 @@ function classifyProviderException(
   externalSignal?: AbortSignal
 ): ProviderAdapterError {
   if (err instanceof ProviderAdapterError) return err;
-  const status = typeof err?.status === "number" ? err.status : undefined;
+  const status = extractNumericHttpStatus(err);
   const msg = String(err?.message || err || "Unknown error");
 
   if (externalSignal?.aborted && !/timeout|budget/i.test(String((externalSignal as any).reason || ""))) {
@@ -106,7 +141,7 @@ function classifyProviderException(
       retryable: true,
     });
   }
-  if (status === 401 || status === 403 || /invalid\s*api\s*key|authentication|unauthorized/i.test(msg)) {
+  if (status === 401 || status === 403 || /invalid\s*api\s*key|authentication|unauthorized|api\s*key\s*not\s*valid/i.test(msg)) {
     return new ProviderAdapterError({
       code: "AUTH_FAILED",
       provider,
@@ -139,13 +174,34 @@ function classifyProviderException(
       retryable: !permanent,
     });
   }
+  if (status === 400 || status === 422) {
+    const hint = extractSafeAdapterHint(msg);
+    return new ProviderAdapterError({
+      code: "ADAPTER_INCOMPATIBILITY",
+      provider,
+      model,
+      message: `Provider ${provider} rejected request payload with status ${status} (${hint}).`,
+      httpStatus: status,
+      retryable: false,
+    });
+  }
+  if (status === undefined) {
+    return new ProviderAdapterError({
+      code: "NETWORK_ERROR",
+      provider,
+      model,
+      message: `Provider ${provider} failed with status network.`,
+      httpStatus: undefined,
+      retryable: true,
+    });
+  }
   return new ProviderAdapterError({
     code: "PROVIDER_ERROR",
     provider,
     model,
-    message: `Provider ${provider} failed with status ${status ?? "network"}.`,
+    message: `Provider ${provider} failed with status ${status}.`,
     httpStatus: status,
-    retryable: true,
+    retryable: status >= 500,
   });
 }
 
@@ -252,10 +308,41 @@ function extractOpenAIResponsesText(res: any): { text: string; refused: boolean 
   return { text: typeof res?.output_text === "string" ? res.output_text : "", refused };
 }
 
-function extractGeminiInteractionText(res: any): { text: string; refused: boolean } {
+/**
+ * Resolves catalog model IDs to their canonical Google Interactions API wire alias.
+ * Keeps catalog ID `gemini-4-helium` stable in policies/reports while dispatching
+ * the documented Interactions API alias `gemini-helium`.
+ */
+export function resolveGoogleWireModelId(modelId: string): string {
+  if (modelId === "gemini-4-helium") return "gemini-helium";
+  return modelId;
+}
+
+export function extractGeminiInteractionText(res: any): { text: string; refused: boolean } {
   let refused = false;
   if (typeof res?.output_text === "string" && res.output_text.length > 0) {
     return { text: res.output_text, refused: false };
+  }
+  // Modern @google/genai Interactions API returns chronological `steps` (with `model_output` content blocks)
+  if (Array.isArray(res?.steps) && res.steps.length > 0) {
+    const parts: string[] = [];
+    for (const step of res.steps) {
+      if (step?.type === "refusal" || step?.finish_reason === "SAFETY") refused = true;
+      if (step?.type !== "model_output") continue;
+      if (typeof step?.text === "string") {
+        parts.push(step.text);
+      } else if (Array.isArray(step?.content)) {
+        for (const block of step.content) {
+          if (block?.type === "refusal" || block?.finish_reason === "SAFETY") refused = true;
+          if (block?.type === "text" && typeof block?.text === "string") {
+            parts.push(block.text);
+          }
+        }
+      }
+    }
+    if (parts.length > 0 || refused) {
+      return { text: parts.join(""), refused };
+    }
   }
   if (Array.isArray(res?.outputs)) {
     const parts: string[] = [];
@@ -396,7 +483,20 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
       messages,
       max_completion_tokens: maxOut,
       ...(params.model.supportsTemperature ? { temperature: params.temperature } : {}),
-      ...(params.jsonSchema ? { response_format: { type: "json_object" } } : {}),
+      ...(params.jsonSchema
+        ? params.model.supportsStructuredSchema
+          ? {
+              response_format: {
+                type: "json_schema",
+                json_schema: {
+                  name: params.schemaName || "ermate_output",
+                  schema: toProviderJsonSchema(params.jsonSchema, "openai"),
+                  strict: false,
+                },
+              },
+            }
+          : { response_format: { type: "json_object" } }
+        : {}),
     };
     const completion: any = await deadline.race(client.chat.completions.create(req, { signal: deadline.signal }));
     const latencyMs = Date.now() - started;
@@ -606,17 +706,25 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
   const deadline = createDeadlineContext(params.timeoutMs, params.signal, "google", params.model.id);
 
   try {
+    // Omit `httpOptions.retryOptions` on GoogleGenAI: in @google/genai, ApiClient.apiCall() executes
+    // fetch() directly with 0 SDK retries when retryOptions is undefined AND preserves real ApiError.status
+    // (whereas passing retryOptions:{attempts:1} wraps errors in pRetry.AbortError and destroys HTTP status).
     const ai = new GoogleGenAI({
       apiKey,
       httpOptions: {
         headers: { "User-Agent": "aistudio-build" },
-        retryOptions: { attempts: 1 },
       },
     });
 
     if (params.model.useInteractionsApi) {
+      const requestedMaxOut = Math.min(params.maxOutputTokens, params.model.maxOutputTokensCap);
+      // Gemini 4 counts thinking tokens inside max_output_tokens; tiny probe caps (<256) can trigger HTTP 400
+      // before reasoning finishes, so enforce a safe minimum floor while preserving clinical policy caps.
+      const effectiveMaxOut = requestedMaxOut < 256 ? Math.min(256, params.model.maxOutputTokensCap) : requestedMaxOut;
+      const wireModelId = resolveGoogleWireModelId(params.model.id);
+
       const req: any = {
-        model: params.model.id,
+        model: wireModelId,
         input: params.userPrompt,
         store: false,
         ...(params.systemPrompt ? { system_instruction: params.systemPrompt } : {}),
@@ -630,16 +738,19 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
             }
           : {}),
         generation_config: {
-          max_output_tokens: Math.min(params.maxOutputTokens, params.model.maxOutputTokensCap),
+          max_output_tokens: effectiveMaxOut,
           thinking_level: thinkingLevelForGemini4(params.effort || params.model.defaultEffort),
         },
       };
 
       const res: any = await deadline.race(
         ai.interactions.create(req, {
-          signal: deadline.signal,
-          maxRetries: 0,
-          headers: { "User-Agent": "aistudio-build" },
+          timeout: params.timeoutMs,
+          retries: { strategy: "none" },
+          fetchOptions: {
+            signal: deadline.signal,
+            headers: { "User-Agent": "aistudio-build" },
+          },
         } as any)
       );
       const latencyMs = Date.now() - started;
@@ -654,10 +765,10 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
           httpStatus: 200,
           retryable: true,
           usage: {
-            inputTokens: Number(gu.total_input_tokens || 0),
-            outputTokens: Number(gu.total_output_tokens || 0),
-            thoughtTokens: Number(gu.total_thought_tokens || 0),
-            cachedInputTokens: Number(gu.total_cached_tokens || 0),
+            inputTokens: Number(gu.total_input_tokens ?? gu.input_tokens ?? 0),
+            outputTokens: Number(gu.total_output_tokens ?? gu.output_tokens ?? 0),
+            thoughtTokens: Number(gu.total_thought_tokens ?? gu.thought_tokens ?? 0),
+            cachedInputTokens: Number(gu.total_cached_tokens ?? gu.cached_tokens ?? 0),
           },
         });
       }
@@ -708,10 +819,10 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       return {
         rawText,
         finishReason: res?.status || "completed",
-        inputTokens: Number(u.total_input_tokens || 0),
-        outputTokens: Number(u.total_output_tokens || 0),
-        thoughtTokens: Number(u.total_thought_tokens || 0),
-        cachedInputTokens: Number(u.total_cached_tokens || 0),
+        inputTokens: Number(u.total_input_tokens ?? u.input_tokens ?? 0),
+        outputTokens: Number(u.total_output_tokens ?? u.output_tokens ?? 0),
+        thoughtTokens: Number(u.total_thought_tokens ?? u.thought_tokens ?? 0),
+        cachedInputTokens: Number(u.total_cached_tokens ?? u.cached_tokens ?? 0),
         httpStatus: 200,
         latencyMs,
       };

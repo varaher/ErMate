@@ -192,10 +192,26 @@ export const HPI_CONCEPTS: Record<string, RegExp> = {
   dept_ent: /\b(ent department|otolaryngology)\b/i,
 };
 
-const NEGATION_START = /\b(no|not|nil|denies|denied|denying|without|absence of|negative for|never|free of|neither|nor)\b/gi;
+const NEGATION_START = /\b(no|not|nil|denies|denied|denying|without|absence of|negative for|never|free of|neither|nor|ruled out|rules out|absent)\b/gi;
 const CLAUSE_END = /[.;:!?]|\b(but|however|although|though|then|with|after|before|following|since|due to|because|and (?:had|has|have|was|is|were|developed|complained|complains|reports?|noticed|started))\b/i;
 
-/** Splits text into (negated parts, the rest). A negated part runs from a negation word to the end of its clause. */
+/** Post-concept negation tokens in prose (e.g., "fever: absent", "fever denied", "fever (-)", "fever - nil"). */
+const POST_NEGATION_RE =
+  /^\s*(?:[:\-–—]\s*(?:no|none|nil|absent|denied|negative|not\s+present|false|0|-\s*)\b|\(\s*-\s*\)|\b(?:absent|denied|negative|ruled\s+out|not\s+present|nil)\b)/i;
+
+const EXPLICIT_NEGATIVE_VALUE_RE =
+  /^(?:no|none|nil|absent|denied|denies|negative|not\s+present|not\s+reported|ruled\s+out|false|-|—)$/i;
+
+const EXPLICIT_POSITIVE_VALUE_RE =
+  /^(?:yes|present|positive|true|reported|confirmed|\+)$/i;
+
+const UNDOCUMENTED_VALUE_RE =
+  /^(?:|not\s+documented|not\s+mentioned|not\s+recorded|not\s+assessed|not\s+stated|unknown|unspecified|unclear|unrecorded|undocumented|n\/a|na|null)$/i;
+
+const NEGATIVE_CONTAINER_KEY_RE =
+  /^(?:pertinent_?negatives?|negative_?findings?|negatives?|denied_?symptoms?|absent_?symptoms?|symptoms?_?denied|no_?symptoms?|ruled_?out|absent_?findings?)$/i;
+
+/** Splits prose text into (negated parts, the rest). Handles both pre-concept and post-concept negations. */
 function splitNegated(text: string): { negated: string[]; rest: string } {
   const negated: string[] = [];
   let rest = "";
@@ -221,17 +237,194 @@ function splitNegated(text: string): { negated: string[]; rest: string } {
   return { negated, rest };
 }
 
-export function conceptMentions(text: string): { any: Set<string>; positive: Set<string>; negated: Set<string> } {
-  const { negated, rest } = splitNegated(text);
-  const any = new Set<string>(), positive = new Set<string>(), neg = new Set<string>();
-  for (const [id, re] of Object.entries(HPI_CONCEPTS)) {
-    const inRest = re.test(rest);
-    const inNeg = negated.some((n) => re.test(n));
-    if (inRest) positive.add(id);
-    if (inNeg) neg.add(id);
-    if (inRest || inNeg) any.add(id);
+function addProseMentions(
+  text: string,
+  target: { any: Set<string>; positive: Set<string>; negated: Set<string> },
+  forceNegated: boolean = false
+): void {
+  const cleaned = String(text || "");
+  if (!cleaned.trim()) return;
+
+  if (forceNegated) {
+    for (const [id, re] of Object.entries(HPI_CONCEPTS)) {
+      if (re.test(cleaned)) {
+        target.negated.add(id);
+        target.any.add(id);
+      }
+    }
+    return;
   }
-  return { any, positive, negated: neg };
+
+  // First pass: detect post-concept negations ("fever: absent", "fever denied", "fever (-)", "fever - nil")
+  // BEFORE splitNegated() consumes trailing words like "absent"/"denied"/"nil".
+  let remaining = cleaned;
+  for (const [id, re] of Object.entries(HPI_CONCEPTS)) {
+    const globalRe = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    let rebuilt = "";
+    let cursor = 0;
+    let match: RegExpExecArray | null;
+    while ((match = globalRe.exec(remaining)) !== null) {
+      const matchEnd = match.index + match[0].length;
+      const after = remaining.slice(matchEnd, matchEnd + 32);
+      const postMatch = after.match(POST_NEGATION_RE);
+      if (postMatch) {
+        target.negated.add(id);
+        target.any.add(id);
+        rebuilt += remaining.slice(cursor, match.index) + " ";
+        cursor = matchEnd + postMatch[0].length;
+        globalRe.lastIndex = cursor;
+      }
+    }
+    if (cursor > 0) {
+      rebuilt += remaining.slice(cursor);
+      remaining = rebuilt;
+    }
+  }
+
+  const { negated, rest } = splitNegated(remaining);
+  for (const [id, re] of Object.entries(HPI_CONCEPTS)) {
+    const inNeg = negated.some((n) => re.test(n));
+    const inPos = re.test(rest);
+    if (inNeg) {
+      target.negated.add(id);
+      target.any.add(id);
+    }
+    if (inPos) {
+      target.positive.add(id);
+      target.any.add(id);
+    }
+  }
+}
+
+function tryParseStructuredJson(text: string): unknown | undefined {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return undefined;
+  let candidate = trimmed;
+  const fence = trimmed.match(/^```(?:json)?\s*([\s\S]*?)```$/i);
+  if (fence) candidate = fence[1].trim();
+  if (!(candidate.startsWith("{") && candidate.endsWith("}")) && !(candidate.startsWith("[") && candidate.endsWith("]"))) {
+    return undefined;
+  }
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    return undefined;
+  }
+}
+
+function matchConceptsInKey(key: string): string[] {
+  const normalized = key.replace(/[_-]+/g, " ").trim();
+  const ids: string[] = [];
+  for (const [id, re] of Object.entries(HPI_CONCEPTS)) {
+    if (re.test(normalized)) ids.push(id);
+  }
+  return ids;
+}
+
+function collectJsonMentions(
+  node: unknown,
+  target: { any: Set<string>; positive: Set<string>; negated: Set<string> },
+  inNegativeContainer: boolean = false,
+  depth: number = 0
+): void {
+  if (depth > 12 || node === null || node === undefined) return;
+
+  if (typeof node === "string") {
+    const trimmed = node.trim();
+    if (!trimmed || UNDOCUMENTED_VALUE_RE.test(trimmed)) return;
+    addProseMentions(trimmed, target, inNegativeContainer);
+    return;
+  }
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectJsonMentions(item, target, inNegativeContainer, depth + 1);
+    }
+    return;
+  }
+
+  if (typeof node === "object") {
+    for (const [rawKey, val] of Object.entries(node as Record<string, unknown>)) {
+      const isNegContainer = inNegativeContainer || NEGATIVE_CONTAINER_KEY_RE.test(rawKey.trim());
+      const keyConceptIds = matchConceptsInKey(rawKey);
+
+      if (keyConceptIds.length > 0) {
+        // Explicit key named after a clinical concept (e.g. { "fever": "no" | "Denied" | false | null | "yes" | "2 days" })
+        if (val === null || val === undefined) {
+          // Undocumented — record neither positive nor negated
+          continue;
+        }
+        if (typeof val === "boolean") {
+          for (const id of keyConceptIds) {
+            if (val && !isNegContainer) target.positive.add(id);
+            else target.negated.add(id);
+            target.any.add(id);
+          }
+          continue;
+        }
+        if (typeof val === "string") {
+          const trimmedVal = val.trim();
+          if (UNDOCUMENTED_VALUE_RE.test(trimmedVal)) {
+            continue;
+          }
+          if (EXPLICIT_NEGATIVE_VALUE_RE.test(trimmedVal) || isNegContainer) {
+            for (const id of keyConceptIds) {
+              target.negated.add(id);
+              target.any.add(id);
+            }
+            continue;
+          }
+          if (EXPLICIT_POSITIVE_VALUE_RE.test(trimmedVal)) {
+            for (const id of keyConceptIds) {
+              target.positive.add(id);
+              target.any.add(id);
+            }
+            continue;
+          }
+          // Value is a prose phrase under a concept key (e.g. { "fever": "denies fever" } or { "fever": "high grade for 3 days" })
+          const sub = { any: new Set<string>(), positive: new Set<string>(), negated: new Set<string>() };
+          addProseMentions(trimmedVal, sub, false);
+          const startsNegated = /^\s*(?:no|not|nil|denies|denied|absent|negative|without)\b/i.test(trimmedVal);
+          for (const id of keyConceptIds) {
+            if (sub.negated.has(id) || (startsNegated && !sub.positive.has(id))) {
+              target.negated.add(id);
+            } else {
+              target.positive.add(id);
+            }
+            target.any.add(id);
+          }
+          for (const id of sub.positive) {
+            target.positive.add(id);
+            target.any.add(id);
+          }
+          for (const id of sub.negated) {
+            target.negated.add(id);
+            target.any.add(id);
+          }
+          continue;
+        }
+      }
+
+      collectJsonMentions(val, target, isNegContainer, depth + 1);
+    }
+  }
+}
+
+export function conceptMentions(text: string): { any: Set<string>; positive: Set<string>; negated: Set<string> } {
+  const target = {
+    any: new Set<string>(),
+    positive: new Set<string>(),
+    negated: new Set<string>(),
+  };
+
+  const parsedJson = tryParseStructuredJson(text);
+  if (parsedJson !== undefined) {
+    collectJsonMentions(parsedJson, target, false, 0);
+    return target;
+  }
+
+  addProseMentions(text, target, false);
+  return target;
 }
 
 /** Returns null when the HPI is faithful to the case, else a short reason. */
@@ -240,6 +433,11 @@ export function clinicalFactsProblem(hpi: string, caseText: string): string | nu
   const c = conceptMentions(caseText);
   for (const id of h.any) {
     if (!c.any.has(id)) return `adds "${id}" not in the case`;
+  }
+  for (const id of h.positive) {
+    if (h.negated.has(id) && !(c.positive.has(id) && c.negated.has(id))) {
+      return `contradicts itself on "${id}"`;
+    }
   }
   for (const id of h.positive) {
     if (c.negated.has(id) && !c.positive.has(id)) return `states "${id}" that the case records as absent`;

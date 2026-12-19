@@ -17,13 +17,24 @@
  */
 
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const DEFAULT_BENCHMARK_LOCK_PATH = join(tmpdir(), "ermate-phase3c-benchmark.lock");
 export const AUTHORIZED_LIVE_CAP_INR = 325;
 export const DEFAULT_LIVE_REPORT_PATH = resolve("benchmark-results/phase3c3-live-report.json");
+export const DEFAULT_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3c-run-state.json");
 export const AUTHORIZED_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED";
 
 const ALLOWED_BASE_ENV_KEYS = [
@@ -63,6 +74,22 @@ export class BenchmarkAlreadyRunningError extends Error {
   }
 }
 
+export interface LiveBenchmarkRunState {
+  runId: string;
+  status: "in_progress" | "interrupted" | "completed";
+  startedAt: string;
+  lastUpdatedAt: string;
+  completedAt?: string;
+  pid: number;
+  authorizedBudgetInr: number;
+  liveReportPath: string;
+  probesCompleted: number;
+  callsCompleted: number;
+  actualSpentInr: number;
+  remainingHeadroomInr: number;
+  lastEvent?: string;
+}
+
 export class LiveBenchmarkAlreadyExecutedError extends Error {
   readonly code = "LIVE_BENCHMARK_ALREADY_EXECUTED";
   readonly reportPath: string;
@@ -72,6 +99,43 @@ export class LiveBenchmarkAlreadyExecutedError extends Error {
     this.name = "LiveBenchmarkAlreadyExecutedError";
     this.reportPath = reportPath;
   }
+}
+
+export class LiveBenchmarkInterruptedError extends Error {
+  readonly code = "LIVE_BENCHMARK_INTERRUPTED";
+  readonly runStatePath: string;
+  readonly runState: LiveBenchmarkRunState;
+
+  constructor(runStatePath: string, runState: LiveBenchmarkRunState) {
+    super(
+      `A previous paid benchmark run (${runState.runId}) is marked "${runState.status}" with ₹${runState.actualSpentInr.toFixed(4)} estimated spend recorded across ${runState.probesCompleted} probe(s) and ${runState.callsCompleted} call(s). Automatic re-execution is blocked until explicitly reviewed.`
+    );
+    this.name = "LiveBenchmarkInterruptedError";
+    this.runStatePath = runStatePath;
+    this.runState = runState;
+  }
+}
+
+export function readLiveRunState(runStatePath: string = DEFAULT_LIVE_RUN_STATE_PATH): LiveBenchmarkRunState | null {
+  try {
+    if (!existsSync(runStatePath)) return null;
+    const raw = JSON.parse(readFileSync(runStatePath, "utf8"));
+    if (!raw || typeof raw !== "object" || typeof raw.status !== "string") return null;
+    return raw as LiveBenchmarkRunState;
+  } catch {
+    return null;
+  }
+}
+
+export function writeLiveRunStateAtomic(
+  runStatePath: string,
+  state: LiveBenchmarkRunState
+): void {
+  const absPath = resolve(runStatePath);
+  mkdirSync(dirname(absPath), { recursive: true });
+  const tmpPath = `${absPath}.${process.pid}.tmp`;
+  writeFileSync(tmpPath, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+  renameSync(tmpPath, absPath);
 }
 
 export function acquireBenchmarkLock(
@@ -223,6 +287,7 @@ export interface LiveWorkerLaunchOptions {
   timeoutMs?: number;
   lockPath?: string;
   liveReportPath?: string;
+  runStatePath?: string;
   outputDir?: string;
   reportPrefix?: string;
   runnerPath?: string;
@@ -251,6 +316,7 @@ export function buildLiveWorkerArgs(options: {
   maxRetriesPerCall?: number;
   outputDir?: string;
   reportPrefix?: string;
+  runStatePath?: string;
 }): string[] {
   if (options.authorizationToken !== AUTHORIZED_CONFIRM_TOKEN) {
     throw new Error("Invalid live benchmark authorization token.");
@@ -283,6 +349,9 @@ export function buildLiveWorkerArgs(options: {
   ];
   if (options.outputDir) {
     args.push(`--output-dir=${options.outputDir}`);
+  }
+  if (options.runStatePath) {
+    args.push(`--run-state-path=${options.runStatePath}`);
   }
   return args;
 }
@@ -455,22 +524,34 @@ export async function launchIsolatedBenchmarkWorker(
 
 /**
  * Launches ONE explicitly authorized live benchmark run inside an isolated child process.
- * Enforces single-flight atomic locking AND one-shot report existence guard.
+ * Enforces single-flight atomic locking, one-shot report existence guard, AND durable
+ * pre-call run-state persistence so interrupted/crashed paid runs block automatic re-execution
+ * even when no final report was written.
  */
 export async function launchAuthorizedLiveBenchmarkWorker(
   options: LiveWorkerLaunchOptions
 ): Promise<WorkerLaunchResult> {
+  const liveReportPath = resolve(options.liveReportPath || DEFAULT_LIVE_REPORT_PATH);
+  const runStatePath = resolve(options.runStatePath || DEFAULT_LIVE_RUN_STATE_PATH);
+
   const cliArgs = buildLiveWorkerArgs({
     authorizationToken: options.authorizationToken,
     authorizedBudgetInr: options.authorizedBudgetInr,
     maxRetriesPerCall: options.maxRetriesPerCall,
     outputDir: options.outputDir,
     reportPrefix: options.reportPrefix,
+    runStatePath,
   });
 
-  const liveReportPath = resolve(options.liveReportPath || DEFAULT_LIVE_REPORT_PATH);
   if (existsSync(liveReportPath)) {
     throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+  }
+  const priorState = readLiveRunState(runStatePath);
+  if (priorState) {
+    if (priorState.status === "completed") {
+      throw new LiveBenchmarkAlreadyExecutedError(priorState.liveReportPath || liveReportPath);
+    }
+    throw new LiveBenchmarkInterruptedError(runStatePath, priorState);
   }
 
   const lock = acquireBenchmarkLock("isolated_worker_authorized_live", options.lockPath);
@@ -478,18 +559,65 @@ export async function launchAuthorizedLiveBenchmarkWorker(
     if (existsSync(liveReportPath)) {
       throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
     }
+    const recheckedState = readLiveRunState(runStatePath);
+    if (recheckedState) {
+      if (recheckedState.status === "completed") {
+        throw new LiveBenchmarkAlreadyExecutedError(recheckedState.liveReportPath || liveReportPath);
+      }
+      throw new LiveBenchmarkInterruptedError(runStatePath, recheckedState);
+    }
+
+    const nowIso = new Date().toISOString();
+    const initialRunState: LiveBenchmarkRunState = {
+      runId: `live-${nowIso.replace(/[:.]/g, "-")}`,
+      status: "in_progress",
+      startedAt: nowIso,
+      lastUpdatedAt: nowIso,
+      pid: process.pid,
+      authorizedBudgetInr: options.authorizedBudgetInr,
+      liveReportPath,
+      probesCompleted: 0,
+      callsCompleted: 0,
+      actualSpentInr: 0,
+      remainingHeadroomInr: options.authorizedBudgetInr,
+      lastEvent: "launcher_pre_spawn",
+    };
+    // Persist durable in_progress state BEFORE spawning worker so any mid-run crash blocks auto re-run
+    writeLiveRunStateAtomic(runStatePath, initialRunState);
+
     const timeoutMs = Math.max(10_000, Math.min(900_000, options.timeoutMs ?? 600_000));
     const runnerPath = resolve(options.runnerPath || "clinical_ai_benchmark_runner.ts");
     const tsxCliPath = resolve("node_modules/tsx/dist/cli.mjs");
     const childEnv = buildIsolatedWorkerEnv(options.parentEnv || process.env);
     const workerArgs = [tsxCliPath, runnerPath, ...cliArgs];
 
-    return await runSpawnedWorker({
+    const result = await runSpawnedWorker({
       workerArgs,
       childEnv,
       timeoutMs,
       maxCaptureBytes: 256 * 1024,
     });
+
+    const latestState = readLiveRunState(runStatePath) || initialRunState;
+    if (!result.ok && latestState.status !== "completed") {
+      writeLiveRunStateAtomic(runStatePath, {
+        ...latestState,
+        status: "interrupted",
+        lastUpdatedAt: new Date().toISOString(),
+        lastEvent: result.timedOut ? "worker_timed_out" : `worker_exited_${result.exitCode ?? "null"}`,
+      });
+    } else if (result.ok && latestState.status !== "completed") {
+      writeLiveRunStateAtomic(runStatePath, {
+        ...latestState,
+        status: "completed",
+        lastUpdatedAt: new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+        actualSpentInr: result.summary?.spendAccounting?.estimatedSpendInr ?? latestState.actualSpentInr,
+        lastEvent: "worker_completed",
+      });
+    }
+
+    return result;
   } finally {
     lock.release();
   }

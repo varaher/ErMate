@@ -623,15 +623,141 @@ export function validateAgainstJsonSchema(
   return errors;
 }
 
-// ── Provider-Compatible Schema Projection (Part E) ──────────────────────────
+// ── Provider-Compatible Schema Projection (Part E / Phase 3C.4) ────────────
+
+const OPEN_CLINICAL_OBJECT_SHAPES: Record<string, Record<string, any>> = {
+  primarySurvey: {
+    airway: STRING_OR_NULL,
+    breathing: STRING_OR_NULL,
+    circulation: STRING_OR_NULL,
+    disability: STRING_OR_NULL,
+    exposure: STRING_OR_NULL,
+    summary: STRING_OR_NULL,
+  },
+  abcde: {
+    airway: STRING_OR_NULL,
+    breathing: STRING_OR_NULL,
+    circulation: STRING_OR_NULL,
+    disability: STRING_OR_NULL,
+    exposure: STRING_OR_NULL,
+    summary: STRING_OR_NULL,
+  },
+  secondarySurvey: {
+    general: STRING_OR_NULL,
+    respiratory: STRING_OR_NULL,
+    cardiovascular: STRING_OR_NULL,
+    abdomen: STRING_OR_NULL,
+    cns: STRING_OR_NULL,
+    extremities: STRING_OR_NULL,
+    summary: STRING_OR_NULL,
+  },
+  secondaryAssessment: {
+    general: STRING_OR_NULL,
+    respiratory: STRING_OR_NULL,
+    cardiovascular: STRING_OR_NULL,
+    abdomen: STRING_OR_NULL,
+    cns: STRING_OR_NULL,
+    extremities: STRING_OR_NULL,
+    summary: STRING_OR_NULL,
+  },
+  sampleHistory: {
+    signsSymptoms: STRING_OR_NULL,
+    allergies: STRING_OR_NULL,
+    medications: STRING_OR_NULL,
+    pastHistory: STRING_OR_NULL,
+    lastMeal: STRING_OR_NULL,
+    events: STRING_OR_NULL,
+  },
+  investigations: {
+    labs: STRING_OR_NULL,
+    imaging: STRING_OR_NULL,
+    microbiology: STRING_OR_NULL,
+    pending: STRING_OR_NULL,
+    summary: STRING_OR_NULL,
+  },
+  defaultItem: {
+    name: STRING_OR_NULL,
+    description: STRING_OR_NULL,
+    status: STRING_OR_NULL,
+    notes: STRING_OR_NULL,
+  },
+};
+
+const ANTHROPIC_STRIPPED_KEYWORDS = new Set([
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "pattern",
+  "format",
+  "uniqueItems",
+  "$schema",
+  "$id",
+]);
+
+function resolveOpenObjectProperties(keyName?: string): Record<string, any> {
+  if (keyName && OPEN_CLINICAL_OBJECT_SHAPES[keyName]) {
+    return OPEN_CLINICAL_OBJECT_SHAPES[keyName];
+  }
+  return OPEN_CLINICAL_OBJECT_SHAPES.defaultItem;
+}
+
+/**
+ * Selects a single canonical branch from a runtime `anyOf` union when projecting
+ * to constrained-decoding providers (Anthropic grammar compiler / Gemini FSA)
+ * so the wire schema stays compact, strictly valid, and 100% accepted by our
+ * internal runtime validator.
+ */
+function pickCanonicalUnionBranch(branches: any[], keyName?: string): { branch: any; nullable: boolean } {
+  const nullable = branches.some((b: any) => b?.type === "null" || (Array.isArray(b?.type) && b.type.includes("null")));
+  const nonNull = branches.filter((b: any) => b && b.type !== "null");
+  if (nonNull.length === 0) return { branch: { type: "string" }, nullable: true };
+  if (nonNull.length === 1) return { branch: nonNull[0], nullable };
+
+  // Prefer structured object branch when present with explicit properties (e.g., DRUG_OBJECT_SCHEMA, LAB_OBJECT_SCHEMA, VITALS_OBJECT_SCHEMA)
+  const structuredObj = nonNull.find(
+    (b: any) =>
+      (b?.type === "object" || (Array.isArray(b?.type) && b.type.includes("object"))) &&
+      b?.properties &&
+      Object.keys(b.properties).length > 0
+  );
+  if (structuredObj) return { branch: structuredObj, nullable };
+
+  // For array-vs-string fields like treatmentGiven, medicationsOrdered, investigations, differentials, pendingTasks,
+  // prefer the array branch when the key is plural / list-oriented; otherwise prefer string.
+  const arrayBranch = nonNull.find(
+    (b: any) => b?.type === "array" || (Array.isArray(b?.type) && b.type.includes("array"))
+  );
+  const stringBranch = nonNull.find(
+    (b: any) => b?.type === "string" || (Array.isArray(b?.type) && b.type.includes("string"))
+  );
+
+  if (
+    arrayBranch &&
+    keyName &&
+    /^(?:treatmentGiven|medicationsOrdered|investigations|investigationsSent|procedures|infusions|pendingTasks|differentials)$/i.test(
+      keyName
+    )
+  ) {
+    return { branch: arrayBranch, nullable };
+  }
+  if (stringBranch) return { branch: stringBranch, nullable };
+  return { branch: nonNull[0], nullable };
+}
 
 /**
  * Projects an internal JSON Schema into a provider-compatible schema:
- * - Google Interactions API: single lowercase `type` strings (no `["string","null"]` unions),
- *   no `additionalProperties`, every `"object"` has non-empty `properties` (otherwise falls back to `type: "string"`),
- *   `anyOf` cleaned cleanly.
- * - Anthropic `output_config.format.schema`: standard JSON Schema draft-2020-12 without unsupported constraints.
- * - OpenAI Responses API `text.format.schema`: standard JSON Schema object root.
+ * - Google Interactions API: single lowercase `type` strings (no `["string","null"]` unions,
+ *   no `anyOf` grammar blowups), no `additionalProperties`, every `"object"` has concrete non-empty `properties`.
+ * - Anthropic `output_config.format.schema`: strict JSON Schema with `additionalProperties: false`
+ *   on EVERY object node, concrete `properties` on every object, clean `anyOf` for nullable objects/enums,
+ *   stripped unsupported keywords (`minLength`/`minimum`/etc.), and compact branch count.
+ * - OpenAI Responses API & Chat Completions `json_schema`: standard JSON Schema object root.
  */
 export function toProviderJsonSchema(
   schema: Record<string, any>,
@@ -646,7 +772,7 @@ export function toProviderJsonSchema(
   if (provider === "anthropic") {
     return projectForAnthropic(schema, depth);
   }
-  // OpenAI Responses API supports standard JSON Schema directly
+  // OpenAI Responses API & Chat Completions support standard JSON Schema directly
   return cloneCleanSchema(schema, depth);
 }
 
@@ -661,32 +787,178 @@ function cloneCleanSchema(node: any, depth: number): any {
   return out;
 }
 
-function projectForAnthropic(node: any, depth: number): any {
-  if (!node || typeof node !== "object" || depth > 16) return node;
-  if (Array.isArray(node)) return node.map((x) => projectForAnthropic(x, depth + 1));
+function projectForAnthropic(node: any, depth: number, keyName?: string): any {
+  if (!node || typeof node !== "object" || depth > 16) return { type: "string" };
 
+  // Handle `anyOf` unions compactly so Anthropic's constrained-decoding grammar never explodes
+  if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+    const { branch, nullable } = pickCanonicalUnionBranch(node.anyOf, keyName);
+    const projected = projectForAnthropic(branch, depth + 1, keyName);
+    if (!nullable) return projected;
+    if (projected.anyOf) {
+      const hasNull = projected.anyOf.some((b: any) => b?.type === "null");
+      return hasNull ? projected : { anyOf: [...projected.anyOf, { type: "null" }] };
+    }
+    if (typeof projected.type === "string" && projected.type !== "object" && !projected.enum) {
+      return { ...projected, type: [projected.type, "null"] };
+    }
+    if (Array.isArray(projected.type) && !projected.type.includes("object") && !projected.enum) {
+      return projected.type.includes("null") ? projected : { ...projected, type: [...projected.type, "null"] };
+    }
+    return { anyOf: [projected, { type: "null" }] };
+  }
+
+  const rawTypes = Array.isArray(node.type)
+    ? node.type.filter((t: any) => typeof t === "string")
+    : typeof node.type === "string"
+      ? [node.type]
+      : [];
+  const hasNull = rawTypes.includes("null");
+  const nonNullTypes = rawTypes.filter((t: string) => t !== "null");
+
+  // Multi-type containing "object" (e.g. ["object", "null"] or ["object", "string", "null"])
+  // MUST be represented via `anyOf` with a strict object branch (`additionalProperties: false`).
+  if (nonNullTypes.includes("object")) {
+    const rawProps =
+      node.properties && typeof node.properties === "object" && Object.keys(node.properties).length > 0
+        ? node.properties
+        : resolveOpenObjectProperties(keyName);
+    const properties: Record<string, any> = {};
+    for (const [propKey, propSchema] of Object.entries(rawProps)) {
+      properties[propKey] = projectForAnthropic(propSchema, depth + 1, propKey);
+    }
+    const objBranch: Record<string, any> = {
+      type: "object",
+      properties,
+      additionalProperties: false,
+    };
+    if (Array.isArray(node.required) && node.required.length > 0) {
+      const req = node.required.filter((r: string) => r in properties);
+      if (req.length > 0) objBranch.required = req;
+    }
+
+    if (!hasNull && nonNullTypes.length === 1) {
+      return objBranch;
+    }
+    const variants: any[] = [objBranch];
+    for (const extraType of nonNullTypes) {
+      if (extraType === "object") continue;
+      if (extraType === "array") {
+        variants.push({
+          type: "array",
+          items: node.items ? projectForAnthropic(node.items, depth + 1, keyName) : { type: "string" },
+        });
+      } else {
+        variants.push({ type: extraType });
+      }
+    }
+    if (hasNull) variants.push({ type: "null" });
+    return { anyOf: variants };
+  }
+
+  // Array node (optionally nullable)
+  if (nonNullTypes.includes("array")) {
+    const items = node.items ? projectForAnthropic(node.items, depth + 1, keyName) : { type: "string" };
+    const arrBranch: Record<string, any> = { type: "array", items };
+    return hasNull ? { anyOf: [arrBranch, { type: "null" }] } : arrBranch;
+  }
+
+  // Enum node: keep enum values clean and split null into anyOf
+  if (Array.isArray(node.enum)) {
+    const nonNullEnum = node.enum.filter((v: any) => v !== null && v !== undefined);
+    const baseType = nonNullTypes[0] || "string";
+    const enumBranch: Record<string, any> = { type: baseType, enum: nonNullEnum };
+    if (hasNull || node.enum.includes(null)) {
+      return { anyOf: [enumBranch, { type: "null" }] };
+    }
+    return enumBranch;
+  }
+
+  // Primitive scalar (or union of scalars such as number | string | null)
   const out: Record<string, any> = {};
+  if (nonNullTypes.length > 0) {
+    // Prefer single primitive or [primitive, "null"] for compact Anthropic grammar
+    const primaryScalar =
+      nonNullTypes.includes("string") && nonNullTypes.includes("number")
+        ? ["number", "string"]
+        : [nonNullTypes[0]];
+    const finalTypes = hasNull ? [...primaryScalar, "null"] : primaryScalar;
+    out.type = finalTypes.length === 1 ? finalTypes[0] : finalTypes;
+  } else if (hasNull) {
+    out.type = "null";
+  } else {
+    out.type = "string";
+  }
+
   for (const [k, v] of Object.entries(node)) {
-    if (v === undefined) continue;
-    // Anthropic structured outputs prefer explicit additionalProperties: false on strict object schemas
-    // and disallow minLength/minimum on some older parsers, so keep structural keywords clean.
-    if (k === "minLength" || k === "minItems" || k === "minimum" || k === "maximum") continue;
-    out[k] = projectForAnthropic(v, depth + 1);
+    if (v === undefined || k === "type" || k === "additionalProperties" || ANTHROPIC_STRIPPED_KEYWORDS.has(k)) continue;
+    if (k === "description" && typeof v === "string") out[k] = v;
   }
   return out;
 }
 
-function projectForGoogle(node: any, depth: number): any {
+/**
+ * Audits a projected JSON Schema for strict Anthropic `output_config.format.schema` compliance.
+ * Returns an empty array when compliant, or explicit path-scoped violation messages.
+ */
+export function auditAnthropicSchemaCompliance(node: any, path: string = "$"): string[] {
+  const violations: string[] = [];
+  if (!node || typeof node !== "object") return violations;
+  if (Array.isArray(node)) {
+    node.forEach((item, idx) => violations.push(...auditAnthropicSchemaCompliance(item, `${path}[${idx}]`)));
+    return violations;
+  }
+
+  for (const kw of ANTHROPIC_STRIPPED_KEYWORDS) {
+    if (kw in node) {
+      violations.push(`${path}: unsupported Anthropic schema keyword "${kw}".`);
+    }
+  }
+
+  const types = Array.isArray(node.type) ? node.type : typeof node.type === "string" ? [node.type] : [];
+  if (Array.isArray(node.type) && types.includes("object")) {
+    violations.push(`${path}: multi-type array containing "object" must use anyOf instead of type: ${JSON.stringify(node.type)}.`);
+  }
+  if (node.type === "object") {
+    if (node.additionalProperties !== false) {
+      violations.push(`${path}: object schema must explicitly set additionalProperties: false.`);
+    }
+    if (!node.properties || typeof node.properties !== "object" || Object.keys(node.properties).length === 0) {
+      violations.push(`${path}: object schema must define non-empty properties.`);
+    }
+    if (Array.isArray(node.required) && node.properties) {
+      for (const reqKey of node.required) {
+        if (!(reqKey in node.properties)) {
+          violations.push(`${path}: required key "${reqKey}" is missing from properties.`);
+        }
+      }
+    }
+  }
+  if (node.anyOf && ("type" in node || "properties" in node || "additionalProperties" in node)) {
+    violations.push(`${path}: anyOf node must not mix sibling type/properties/additionalProperties.`);
+  }
+  if (node.properties && typeof node.properties === "object") {
+    for (const [k, v] of Object.entries(node.properties)) {
+      violations.push(...auditAnthropicSchemaCompliance(v, `${path}.${k}`));
+    }
+  }
+  if (node.items) {
+    violations.push(...auditAnthropicSchemaCompliance(node.items, `${path}[]`));
+  }
+  if (Array.isArray(node.anyOf)) {
+    node.anyOf.forEach((b: any, idx: number) =>
+      violations.push(...auditAnthropicSchemaCompliance(b, `${path}.anyOf[${idx}]`))
+    );
+  }
+  return violations;
+}
+
+function projectForGoogle(node: any, depth: number, keyName?: string): any {
   if (!node || typeof node !== "object" || depth > 16) return { type: "string" };
 
-  if (Array.isArray(node.anyOf)) {
-    const nonNull = node.anyOf.filter((b: any) => b?.type !== "null");
-    if (nonNull.length === 1) {
-      return projectForGoogle(nonNull[0], depth + 1);
-    }
-    return {
-      anyOf: nonNull.map((b: any) => projectForGoogle(b, depth + 1)),
-    };
+  if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+    const { branch } = pickCanonicalUnionBranch(node.anyOf, keyName);
+    return projectForGoogle(branch, depth + 1, keyName);
   }
 
   let primaryType: string = "string";
@@ -698,24 +970,18 @@ function projectForGoogle(node: any, depth: number): any {
   }
 
   if (primaryType === "object") {
-    const rawProps = node.properties && typeof node.properties === "object" ? node.properties : {};
-    const propEntries = Object.entries(rawProps);
-    // Gemini Interactions API requires every object schema to have non-empty properties
-    if (propEntries.length === 0) {
-      return {
-        type: "object",
-        properties: {
-          summary: { type: "string" },
-        },
-      };
-    }
+    const rawProps =
+      node.properties && typeof node.properties === "object" && Object.keys(node.properties).length > 0
+        ? node.properties
+        : resolveOpenObjectProperties(keyName);
     const properties: Record<string, any> = {};
-    for (const [k, v] of propEntries) {
-      properties[k] = projectForGoogle(v, depth + 1);
+    for (const [k, v] of Object.entries(rawProps)) {
+      properties[k] = projectForGoogle(v, depth + 1, k);
     }
     const out: Record<string, any> = { type: "object", properties };
     if (Array.isArray(node.required) && node.required.length > 0) {
-      out.required = node.required.filter((r: string) => r in properties);
+      const req = node.required.filter((r: string) => r in properties);
+      if (req.length > 0) out.required = req;
     }
     return out;
   }
@@ -723,7 +989,7 @@ function projectForGoogle(node: any, depth: number): any {
   if (primaryType === "array") {
     return {
       type: "array",
-      items: node.items ? projectForGoogle(node.items, depth + 1) : { type: "string" },
+      items: node.items ? projectForGoogle(node.items, depth + 1, keyName) : { type: "string" },
     };
   }
 
@@ -736,3 +1002,64 @@ function projectForGoogle(node: any, depth: number): any {
   }
   return out;
 }
+
+/**
+ * Generates a concise, provider-neutral JSON schema contract block from ErMate's
+ * authoritative TaskSchemaSpec so BOTH baseline (GPT-4o / Claude 4.x) and candidate
+ * (GPT-6 / Claude 5.5 / Gemini 4) models receive identical required top-level keys,
+ * empty-array instructions (`[]` for undocumented required arrays), and nullability rules.
+ */
+export function buildSchemaPromptContract(taskId: ClinicalAiTaskId): string {
+  const spec = getTaskSchema(taskId);
+  if (!spec) return "";
+
+  const props = spec.jsonSchema?.properties && typeof spec.jsonSchema.properties === "object"
+    ? spec.jsonSchema.properties
+    : {};
+  const requiredKeys = spec.requiredTopLevelKeys || [];
+  const requiredArrayKeys = requiredKeys.filter((k) => {
+    const p = props[k];
+    return p?.type === "array" || (Array.isArray(p?.type) && p.type.includes("array"));
+  });
+
+  const topLevelKeys = Object.keys(props);
+  const lines: string[] = [
+    `OUTPUT FORMAT CONTRACT (${spec.schemaName}):`,
+    "- Return ONLY a single valid JSON object (no markdown fences, no commentary, no extra prose).",
+    `- Required top-level keys (MUST ALWAYS be present): ${requiredKeys.join(", ")}.`,
+    `- Allowed canonical top-level keys: ${topLevelKeys.join(", ")}. Use ONLY these exact camelCase keys.`,
+  ];
+
+  if (requiredArrayKeys.length > 0) {
+    lines.push(
+      `- Undocumented required array fields (${requiredArrayKeys.join(", ")}) MUST still be emitted as empty arrays [] — NEVER omit a required array key and NEVER fabricate items to fill it.`
+    );
+  }
+  lines.push(
+    "- Return null for missing scalar/object facts (never invent values or write placeholders like 'N/A' or '[Insert]')."
+  );
+  lines.push(
+    "- Never output literal 'SBAR' or 'Situation/Background/Assessment/Recommendation' labels."
+  );
+
+  if (taskId === "case_sheet_extract" || taskId === "case_sheet_extract_complex" || taskId === "mate_clinical_extract") {
+    lines.push(
+      "- Field guidance: demographics { age, ageUnit ('years'|'months'|'days'|'weeks'), ageMonths, ageDays, sex, weightKg }; vitals { hr, bp, rr, spo2, o2Delivery, temp, grbs, gcs }; allergies (string|null); drugs (ONLY medications explicitly confirmed as GIVEN/administered, each { drugName, dose, route, status: 'given' }); orderedMedications (ordered/pending/held medications, NOT placed in drugs); labs (each { name, value, unit, status } — mark pending labs status:'pending' with value:null); pendingInvestigations; primarySurvey; secondarySurvey (keep undocumented exam domains null, never invent 'normal'); plan (string[])."
+    );
+  } else if (taskId === "discharge_summary" || taskId === "advanced_documentation") {
+    lines.push(
+      "- Field guidance: vitalsOnArrival { hr, bp, rr, spo2, o2Delivery, temp }; presentingComplaints (string or string[]); courseInHospital (string); investigations (array of { name, value, unit, status } preserving exact units and marking pending tests status:'pending'); treatmentGiven (ONLY confirmed given treatments, NEVER held/withheld drugs); diagnosisAtDischarge (string[]); dischargeMedications (ONLY confirmed take-home meds — NEVER ER IV infusions or held drugs); disposition (string); vitalsAtDischarge { hr, bp, rr, spo2, o2Delivery, temp }."
+    );
+  } else if (taskId === "handover_parse") {
+    lines.push(
+      "- Field guidance: patients is an array with ONE object per eligible patient, each having { bedNo, ageSex, allergies, diagnosis, summary, vitals: { hr, bp, rr, spo2, o2Delivery, temp }, investigations, treatmentGiven, medicationsOrdered, infusions, pendingTasks, disposition }. Strictly isolate each patient's vitals, labs, drugs, and pending tasks — ZERO cross-patient contamination."
+    );
+  } else if (taskId === "mate_interpret") {
+    lines.push(
+      "- Field guidance: { conversationalReply, patientReference: { type: 'BED'|'DISPLAY_ID'|'CURRENT'|'RECENT'|'LIST_INDEX'|'NONE', value } | null, tasks: [{ type, accessMode, sourceText, section, targetTab, relativeIndex, reminderMinutes, dependsOnPreviousTask }], needsClarification (boolean), clarificationQuestion (string|null), confidence: 'HIGH'|'MEDIUM'|'LOW' }. If patient target is ambiguous for a WRITE action, set needsClarification: true, provide clarificationQuestion, and do NOT guess a bed or patient ID."
+    );
+  }
+
+  return lines.join("\n");
+}
+
