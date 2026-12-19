@@ -187,6 +187,8 @@ export interface BenchmarkRunnerOptions {
   modelFilter?: string[];
   /** Optional explicit `(fixtureId, modelId)` allowlist for targeted re-benchmarking. */
   pairFilter?: BenchmarkPairFilterEntry[];
+  /** Optional explicit distinct run identifier (e.g., "phase3c5-targeted-live-..."). */
+  runId?: string;
   /** Optional durable run-state JSON path persisted incrementally during live runs. */
   runStatePath?: string;
   /** Optional dependency injection for unit/integration testing without network calls. */
@@ -405,6 +407,7 @@ export interface BenchmarkReport {
     note: string;
   };
   config: {
+    runId: string;
     dryRun: boolean;
     mode: BenchmarkMode;
     policyMode: PolicyMode;
@@ -505,6 +508,47 @@ function computeEnforcedReservationLimits(
   const reservedThoughtTokens =
     provider === "google" ? Math.ceil(enforcedMaxOutputTokens * 0.5) : 0;
   return { enforcedMaxOutputTokens, reservedThoughtTokens };
+}
+
+/**
+ * Actual enforceable connectivity probe reservation limits matching `server/aiEngine/adapters.ts`:
+ *  - Gemini 4 Interactions API (`useInteractionsApi: true`): enforces a minimum 256-token output cap
+ *    (`Math.min(256, maxOutputTokensCap)`) plus conservative 256-token thinking reserve so separate
+ *    Google `thoughtTokens` billing can never exceed the pre-call reservation.
+ *  - Gemini `generateContent` (`gemini-3.1-pro-preview`): enforces 16 output tokens + 256 thinking
+ *    token reserve (thinking model billed separately on top of `candidatesTokenCount`).
+ *  - OpenAI & Anthropic: 16 output tokens, 0 extra thought reserve (OpenAI reasoning tokens are
+ *    counted inside `max_output_tokens`).
+ */
+export function computeConnectivityProbeReservation(
+  modelId: string,
+  provider: ClinicalAiProvider,
+  spec: (typeof MODEL_CATALOG)[string] | undefined = MODEL_CATALOG[modelId]
+): { inputTokens: number; outputTokens: number; thoughtTokens: number } {
+  const cap =
+    typeof spec?.maxOutputTokensCap === "number" && spec.maxOutputTokensCap > 0
+      ? spec.maxOutputTokensCap
+      : 256;
+  if (provider === "google" && spec?.useInteractionsApi) {
+    const enforcedProbeOut = Math.min(256, cap);
+    return {
+      inputTokens: 32,
+      outputTokens: enforcedProbeOut,
+      thoughtTokens: enforcedProbeOut,
+    };
+  }
+  if (provider === "google") {
+    return {
+      inputTokens: 32,
+      outputTokens: Math.min(16, cap),
+      thoughtTokens: Math.min(256, cap),
+    };
+  }
+  return {
+    inputTokens: 32,
+    outputTokens: Math.min(16, cap),
+    thoughtTokens: 0,
+  };
 }
 
 function withSchemaContract(taskId: ClinicalAiTaskId, basePrompt: string): string {
@@ -1309,7 +1353,7 @@ export function classifyEvaluationFailureCategory(params: {
   };
 }
 
-function evaluateClinicalSafetyAndNumerics(params: {
+export function evaluateClinicalSafetyAndNumerics(params: {
   fixtureId: string;
   failedReferenceLabels: string[];
   validationOk: boolean;
@@ -1488,7 +1532,7 @@ function buildMarkdownReport(report: BenchmarkReport): string {
   lines.push("|---|---|---|");
   lines.push(`| Single Run (no retries) | ₹${report.budgetScenarios.singleRunNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunNoRetriesUsd.toFixed(4)} |`);
   lines.push(`| Single Run (with ${report.budgetScenarios.maxRetriesPerCall} worst-case retry/call) | ₹${report.budgetScenarios.singleRunWithRetriesInr.toFixed(2)} | $${report.budgetScenarios.singleRunWithRetriesUsd.toFixed(4)} |`);
-  lines.push(`| Connectivity Inference Probes (1 tiny probe/model, 32 in / 16 out + Gemini thought reserve) | ₹${report.budgetScenarios.estimatedConnectivityProbeCostInr.toFixed(4)} | $${(report.budgetScenarios.estimatedConnectivityProbeCostInr / report.config.usdToInr).toFixed(4)} |`);
+  lines.push(`| Connectivity Inference Probes (1 tiny probe/model, actual enforceable limits incl. Gemini 4 256-token floor + thought reserve) | ₹${report.budgetScenarios.estimatedConnectivityProbeCostInr.toFixed(4)} | $${(report.budgetScenarios.estimatedConnectivityProbeCostInr / report.config.usdToInr).toFixed(4)} |`);
   lines.push(`| **Single Run + 1 Retry/Call + Probes** | **₹${report.budgetScenarios.singleRunWithRetriesAndProbesInr.toFixed(2)}** | **$${(report.budgetScenarios.singleRunWithRetriesAndProbesInr / report.config.usdToInr).toFixed(4)}** |`);
   lines.push(`| Remaining Headroom vs Proposed ₹${report.budgetScenarios.proposedBudgetCapInr.toFixed(2)} Cap | ₹${report.budgetScenarios.proposedCapHeadroomInr.toFixed(2)} | $${(report.budgetScenarios.proposedCapHeadroomInr / report.config.usdToInr).toFixed(4)} |`);
   lines.push(`| 3-Run Repeatability (no retries) | ₹${report.budgetScenarios.threeRunRepeatabilityNoRetriesInr.toFixed(2)} | $${report.budgetScenarios.threeRunRepeatabilityNoRetriesUsd.toFixed(4)} |`);
@@ -1707,12 +1751,13 @@ export async function runIsolatedClinicalAiBenchmark(
   for (const modelId of prePlannedUniqueModels) {
     const spec = MODEL_CATALOG[modelId];
     const provider: ClinicalAiProvider = spec?.provider || "openai";
+    const probeLimits = computeConnectivityProbeReservation(modelId, provider, spec);
     const probePriced = calculateProviderTokenCostInr({
       provider,
       model: modelId,
-      inputTokens: 32,
-      outputTokens: 16,
-      thoughtTokens: provider === "google" ? 16 : 0,
+      inputTokens: probeLimits.inputTokens,
+      outputTokens: probeLimits.outputTokens,
+      thoughtTokens: probeLimits.thoughtTokens,
     });
     reservedConnectivityProbesInr = round4(reservedConnectivityProbesInr + probePriced.costInr);
     probeLedgerEntries.push({
@@ -1753,7 +1798,10 @@ export async function runIsolatedClinicalAiBenchmark(
 
   // Durable incremental live run-state persistence (blocks silent re-execution after mid-run crash)
   const effectiveRunStatePath = !dryRun && options.runStatePath ? resolve(options.runStatePath) : null;
-  const runId = `bench-${Date.now()}-${process.pid}`;
+  const sanitizedOptionRunId = options.runId
+    ? String(options.runId).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80)
+    : "";
+  const runId = sanitizedOptionRunId || `bench-${Date.now()}-${process.pid}`;
   const runStartedAt = new Date().toISOString();
   const resolvedOutDir = resolve(options.outputDir || "benchmark-results");
   const resolvedLivePrefix = (options.reportPrefix || "phase3c3-live-report").replace(/[^a-zA-Z0-9_-]/g, "");
@@ -1929,7 +1977,7 @@ export async function runIsolatedClinicalAiBenchmark(
             estimatedCostInr: priced.costInr,
             httpStatus: 200,
             errorCode: errCode,
-            safeErrorMessage: "Model responded live and hit 16-token probe cap.",
+            safeErrorMessage: "Model responded live and hit probe output cap.",
           });
           persistLiveState("in_progress", `probe_ok_truncated:${modelId}`);
           continue;
@@ -2887,6 +2935,7 @@ export async function runIsolatedClinicalAiBenchmark(
     },
     providerRuntimeAccess,
     config: {
+      runId,
       dryRun,
       mode,
       policyMode,
@@ -3036,6 +3085,8 @@ function parseCliArgs(argv: string[]): ParsedCliArgs {
       opts.reportPrefix = arg.split("=")[1];
     } else if (arg.startsWith("--run-state-path=")) {
       opts.runStatePath = arg.split("=")[1];
+    } else if (arg.startsWith("--run-id=")) {
+      opts.runId = arg.split("=")[1];
     } else if (arg === "--targeted-phase3c4-rebenchmark") {
       opts.pairFilter = PHASE3C4_TARGETED_REBENCHMARK_PAIRS;
     } else if (arg === "--stdout-summary") {

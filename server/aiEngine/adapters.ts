@@ -519,6 +519,12 @@ export async function callOpenAIAdapter(params: AdapterCallParams): Promise<Adap
         message: "OpenAI completion truncated at token limit.",
         httpStatus: 200,
         retryable: true,
+        usage: {
+          inputTokens: Number(completion?.usage?.prompt_tokens || 0),
+          outputTokens: Number(completion?.usage?.completion_tokens || 0),
+          thoughtTokens: Number(completion?.usage?.completion_tokens_details?.reasoning_tokens || 0),
+          cachedInputTokens: Number(completion?.usage?.prompt_tokens_details?.cached_tokens || 0),
+        },
       });
     }
     const rawText = String(choice?.message?.content || "");
@@ -856,6 +862,7 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       });
     }
     if (candidate?.finishReason === "MAX_TOKENS") {
+      const gu = res?.usageMetadata || {};
       throw new ProviderAdapterError({
         code: "TRUNCATED_OUTPUT",
         provider: "google",
@@ -863,6 +870,12 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
         message: "Gemini output truncated at MAX_TOKENS.",
         httpStatus: 200,
         retryable: true,
+        usage: {
+          inputTokens: Number(gu.promptTokenCount || 0),
+          outputTokens: Number(gu.candidatesTokenCount || 0),
+          thoughtTokens: Number(gu.thoughtsTokenCount || 0),
+          cachedInputTokens: Number(gu.cachedContentTokenCount || 0),
+        },
       });
     }
     const rawText = String(res?.text || "");
