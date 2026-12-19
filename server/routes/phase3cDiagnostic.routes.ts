@@ -31,12 +31,18 @@ import {
 import {
   AUTHORIZED_CONFIRM_TOKEN,
   AUTHORIZED_LIVE_CAP_INR,
+  PHASE3C5_AUTHORIZED_LIVE_CAP_INR,
+  PHASE3C5_CONFIRM_TOKEN,
   BenchmarkAlreadyRunningError,
   LiveBenchmarkAlreadyExecutedError,
   LiveBenchmarkInterruptedError,
   launchAuthorizedLiveBenchmarkWorker,
   launchIsolatedBenchmarkWorker,
+  readPhase3c5LiveStatus,
+  startAuthorizedPhase3c5LiveBenchmarkBackground,
   type LiveWorkerLaunchOptions,
+  type Phase3c5BackgroundStartOptions,
+  type Phase3c5BackgroundStartResult,
   type WorkerLaunchOptions,
   type WorkerLaunchResult,
 } from "../aiEngine/isolatedBenchmarkLauncher.ts";
@@ -790,6 +796,147 @@ export function createAuthorizedLiveBenchmarkHandler(deps: AuthorizedLiveBenchma
   };
 }
 
+export interface Phase3c5LiveBenchmarkDeps {
+  env?: NodeJS.ProcessEnv;
+  startLiveFn?: (opts: Phase3c5BackgroundStartOptions) => Phase3c5BackgroundStartResult;
+  readStatusFn?: typeof readPhase3c5LiveStatus;
+  lockPath?: string;
+  liveReportPath?: string;
+  runStatePath?: string;
+}
+
+export function createPhase3c5LiveBenchmarkStartHandler(deps: Phase3c5LiveBenchmarkDeps = {}) {
+  const env = deps.env || process.env;
+  const startLiveFn = deps.startLiveFn || startAuthorizedPhase3c5LiveBenchmarkBackground;
+
+  return async (req: AuthRequest, res: Response) => {
+    if (!isPhase3cDiagnosticEnabled(env)) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    if (!req.user || !isVerifiedPlatformAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: "Verified platform admin access required.",
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    if (body.confirmLive !== PHASE3C5_CONFIRM_TOKEN) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_AUTHORIZATION_TOKEN",
+        error: "Explicit Phase 3C.5 live benchmark confirmation token is required.",
+      });
+    }
+    if (body.authorizedBudgetInr !== PHASE3C5_AUTHORIZED_LIVE_CAP_INR) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_AUTHORIZED_BUDGET",
+        error: `Authorized Phase 3C.5 budget must equal exactly ₹${PHASE3C5_AUTHORIZED_LIVE_CAP_INR}.`,
+      });
+    }
+    const maxRetriesPerCall =
+      body.maxRetriesPerCall === undefined ? 1 : Number(body.maxRetriesPerCall);
+    if (!Number.isInteger(maxRetriesPerCall) || (maxRetriesPerCall !== 0 && maxRetriesPerCall !== 1)) {
+      return res.status(400).json({
+        success: false,
+        code: "INVALID_RETRY_LIMIT",
+        error: "maxRetriesPerCall must be 0 or 1.",
+      });
+    }
+
+    try {
+      const started = startLiveFn({
+        authorizationToken: PHASE3C5_CONFIRM_TOKEN,
+        authorizedBudgetInr: PHASE3C5_AUTHORIZED_LIVE_CAP_INR,
+        maxRetriesPerCall,
+        parentEnv: env,
+        ...(deps.lockPath ? { lockPath: deps.lockPath } : {}),
+        ...(deps.liveReportPath ? { liveReportPath: deps.liveReportPath } : {}),
+        ...(deps.runStatePath ? { runStatePath: deps.runStatePath } : {}),
+      });
+      return res.status(202).json({
+        success: true,
+        accepted: true,
+        startedAt: new Date().toISOString(),
+        runId: started.runId,
+        authorizedCapInr: PHASE3C5_AUTHORIZED_LIVE_CAP_INR,
+        plannedCalls: started.plannedCalls,
+        isolatedProcess: true,
+        firestoreWritesMade: 0,
+        creditsCharged: 0,
+        note:
+          "Started ONE authorized Phase 3C.5 targeted live benchmark (39 evaluations, ₹280 cap) in an isolated child process. Poll GET /api/internal/phase3c/phase3c5-status for live progress; do NOT re-click.",
+      });
+    } catch (err: any) {
+      if (
+        err instanceof LiveBenchmarkInterruptedError ||
+        err?.code === "LIVE_BENCHMARK_INTERRUPTED"
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "LIVE_BENCHMARK_INTERRUPTED",
+          error:
+            "A Phase 3C.5 live run is already in progress or was interrupted before completion. Duplicate execution is blocked.",
+        });
+      }
+      if (
+        err instanceof LiveBenchmarkAlreadyExecutedError ||
+        err?.code === "LIVE_BENCHMARK_ALREADY_EXECUTED"
+      ) {
+        return res.status(409).json({
+          success: false,
+          code: "LIVE_BENCHMARK_ALREADY_EXECUTED",
+          error: "The authorized one-shot Phase 3C.5 live benchmark has already been executed.",
+        });
+      }
+      if (err instanceof BenchmarkAlreadyRunningError || err?.code === "BENCHMARK_ALREADY_RUNNING") {
+        return res.status(409).json({
+          success: false,
+          code: "BENCHMARK_ALREADY_RUNNING",
+          error: "Another benchmark execution is already running.",
+        });
+      }
+      return res.status(500).json({
+        success: false,
+        error: "Failed to launch authorized Phase 3C.5 live benchmark worker.",
+      });
+    }
+  };
+}
+
+export function createPhase3c5StatusHandler(deps: Phase3c5LiveBenchmarkDeps = {}) {
+  const env = deps.env || process.env;
+  const readStatusFn = deps.readStatusFn || readPhase3c5LiveStatus;
+
+  return async (req: AuthRequest, res: Response) => {
+    if (!isPhase3cDiagnosticEnabled(env)) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    if (!req.user || !isVerifiedPlatformAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        error: "Verified platform admin access required.",
+      });
+    }
+
+    res.setHeader("Cache-Control", "no-store");
+    const status = readStatusFn({
+      ...(deps.lockPath ? { lockPath: deps.lockPath } : {}),
+      ...(deps.liveReportPath ? { liveReportPath: deps.liveReportPath } : {}),
+      ...(deps.runStatePath ? { runStatePath: deps.runStatePath } : {}),
+    });
+    return res.json({
+      success: true,
+      checkedAt: new Date().toISOString(),
+      readOnly: true,
+      ...status,
+    });
+  };
+}
+
 // Disabled-by-default gate runs BEFORE requireAuth so disabled/prod environments reveal zero auth surface
 router.get(
   "/provider-check",
@@ -825,5 +972,30 @@ router.post("/authorized-live-benchmark", (_req, res) => {
       "Temporary Phase 3C.3 live benchmark execution endpoint has been permanently disabled following completion of the authorized run.",
   });
 });
+
+// Temporary dev-preview-only Phase 3C.5 one-shot targeted live benchmark trigger (HTTP 202 async) & status poller
+router.post(
+  "/phase3c5-targeted-live-benchmark",
+  (req, res, next) => {
+    if (!isPhase3cDiagnosticEnabled()) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    return next();
+  },
+  requireAuth,
+  createPhase3c5LiveBenchmarkStartHandler()
+);
+
+router.get(
+  "/phase3c5-status",
+  (req, res, next) => {
+    if (!isPhase3cDiagnosticEnabled()) {
+      return res.status(404).json({ error: "Not found" });
+    }
+    return next();
+  },
+  requireAuth,
+  createPhase3c5StatusHandler()
+);
 
 export default router;

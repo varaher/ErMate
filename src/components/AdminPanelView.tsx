@@ -296,7 +296,73 @@ function Phase3cPreviewDiagnosticCard() {
     workerData: any;
   } | null>(null);
 
+  const [p3c5ConfirmOpen, setP3c5ConfirmOpen] = useState(false);
+  const [p3c5Starting, setP3c5Starting] = useState(false);
+  const [p3c5Error, setP3c5Error] = useState<string | null>(null);
+  const [p3c5Status, setP3c5Status] = useState<any>(null);
+
+  const pollPhase3c5Status = async () => {
+    try {
+      const res = await authenticatedFetch("/api/internal/phase3c/phase3c5-status", {
+        method: "GET",
+      });
+      if (res.status === 404) return null;
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
+        setP3c5Status(data);
+        return data;
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+    return null;
+  };
+
+  useEffect(() => {
+    if (!isDevPreviewHost) return;
+    pollPhase3c5Status();
+  }, [isDevPreviewHost]);
+
+  useEffect(() => {
+    if (!isDevPreviewHost) return;
+    const active =
+      p3c5Status?.runState?.status === "in_progress" || p3c5Status?.lockActive === true;
+    if (!active) return;
+    const id = window.setInterval(() => {
+      pollPhase3c5Status();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [isDevPreviewHost, p3c5Status?.runState?.status, p3c5Status?.lockActive]);
+
   if (!isDevPreviewHost) return null;
+
+  const startPhase3c5LiveRun = async () => {
+    setP3c5Starting(true);
+    setP3c5Error(null);
+    try {
+      const res = await authenticatedFetch("/api/internal/phase3c/phase3c5-targeted-live-benchmark", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          confirmLive: "DR_NEERAJ_AUTHORIZED_PHASE3C5",
+          authorizedBudgetInr: 280,
+          maxRetriesPerCall: 1,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 202 && data?.accepted) {
+        setP3c5ConfirmOpen(false);
+        await pollPhase3c5Status();
+      } else {
+        setP3c5Error(data?.error || `Phase 3C.5 start rejected (HTTP ${res.status}).`);
+        await pollPhase3c5Status();
+      }
+    } catch (err: any) {
+      setP3c5Error(err?.message || "Failed to start Phase 3C.5 live benchmark.");
+    } finally {
+      setP3c5Starting(false);
+    }
+  };
 
   const runDiagnostic = async () => {
     setRunning(true);
@@ -395,6 +461,14 @@ function Phase3cPreviewDiagnosticCard() {
 
   const sanitized = buildSanitizedSummary();
   const workerSummary = sanitized?.isolatedWorker?.summary;
+  const p3c5RunState = p3c5Status?.runState || null;
+  const p3c5Locked = Boolean(
+    p3c5Status?.reportExists ||
+      p3c5Status?.lockActive ||
+      p3c5RunState?.status === "in_progress" ||
+      p3c5RunState?.status === "completed" ||
+      p3c5RunState?.status === "interrupted"
+  );
 
   return (
     <div className="bg-slate-900 border border-emerald-500/30 rounded-3xl p-6 text-white space-y-4">
@@ -405,10 +479,10 @@ function Phase3cPreviewDiagnosticCard() {
           </div>
           <div>
             <h2 className="text-sm font-black uppercase font-mono tracking-wider text-emerald-300">
-              Phase 3C Dev Preview Diagnostic (Read-Only Dry-Run Only)
+              Phase 3C Dev Preview Diagnostic & Phase 3C.5 Targeted Live Runner
             </h2>
             <p className="text-xs text-slate-400">
-              Platform-admin dev preview only. Read-only model-list and dry-run worker check with zero paid calls. Live benchmark HTTP execution is permanently disabled.
+              Platform-admin dev preview only. Phase 3C.3 live endpoint stays permanently 410 disabled. Phase 3C.5 launches one isolated 39-call run (₹280 cap) asynchronously with durable state.
             </p>
           </div>
         </div>
@@ -420,8 +494,26 @@ function Phase3cPreviewDiagnosticCard() {
             className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${running ? "animate-spin" : ""}`} />
-            {running ? "Running Check..." : "Run Provider & Worker Check"}
+            {running ? "Running Check..." : "Run Dry-Run Check"}
           </button>
+          <button
+            type="button"
+            onClick={() => pollPhase3c5Status()}
+            className="px-3 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
+          >
+            Refresh 3C.5 Status
+          </button>
+          {!p3c5Locked && (
+            <button
+              type="button"
+              onClick={() => setP3c5ConfirmOpen((v) => !v)}
+              disabled={p3c5Starting}
+              className="inline-flex items-center gap-2 px-4 py-2.5 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
+            >
+              <Zap className="w-3.5 h-3.5" />
+              Phase 3C.5 Live Run (₹280 Cap)
+            </button>
+          )}
           {sanitized && (
             <button
               type="button"
@@ -433,6 +525,57 @@ function Phase3cPreviewDiagnosticCard() {
           )}
         </div>
       </div>
+
+      {p3c5ConfirmOpen && !p3c5Locked && (
+        <div className="p-4 bg-amber-500/10 border border-amber-500/40 rounded-2xl space-y-3">
+          <div className="text-xs font-mono text-amber-200">
+            <strong>Confirm ONE Authorized Phase 3C.5 Targeted Live Re-Benchmark:</strong> 39 evaluations (20 Case Sheet, 4 Discharge, 5 Handover, 10 MATE), max 1 retry/call, hard cumulative cap <strong>₹280.00</strong> (recalculated worst-case incl. corrected Gemini 4 256-token probe floor + thinking reserve: ₹270.01, headroom ₹9.99). Runs asynchronously in an isolated child process with synthetic fixtures only and zero Firestore/credit writes.
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={startPhase3c5LiveRun}
+              disabled={p3c5Starting}
+              className="px-4 py-2 bg-amber-600 hover:bg-amber-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer"
+            >
+              {p3c5Starting ? "Starting Isolated Worker..." : "Confirm & Start Phase 3C.5 (HTTP 202)"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setP3c5ConfirmOpen(false)}
+              className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-mono rounded-xl cursor-pointer"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {p3c5Error && (
+        <div className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono rounded-xl">
+          {p3c5Error}
+        </div>
+      )}
+
+      {(p3c5RunState || p3c5Status?.reportExists) && (
+        <div className="p-4 bg-slate-950 border border-slate-800 rounded-2xl space-y-2 text-xs font-mono">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-amber-300 font-bold">
+              Phase 3C.5 Durable State: {p3c5RunState?.status || (p3c5Status?.reportExists ? "completed" : "unknown")}
+            </span>
+            <span className="text-slate-400">runId: {p3c5RunState?.runId || p3c5Status?.sanitizedReportSummary?.runId || "n/a"}</span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+            <div>Probes: <span className="text-white">{p3c5RunState?.probesCompleted ?? p3c5Status?.sanitizedReportSummary?.connectivityProbesCount ?? 0}</span></div>
+            <div>Calls: <span className="text-white">{p3c5RunState?.callsCompleted ?? p3c5Status?.sanitizedReportSummary?.totals?.totalExecutedCalls ?? 0} / 39</span></div>
+            <div>Est. Spend: <span className="text-emerald-400">₹{Number(p3c5RunState?.actualSpentInr ?? p3c5Status?.sanitizedReportSummary?.totals?.actualExpenditureInr ?? 0).toFixed(4)}</span></div>
+            <div>Cap / Report: <span className="text-white">₹280 / {p3c5Status?.reportExists ? "READY" : "pending"}</span></div>
+          </div>
+          {p3c5RunState?.lastEvent && (
+            <div className="text-[10px] text-slate-400">Last event: {p3c5RunState.lastEvent} ({p3c5RunState.lastUpdatedAt})</div>
+          )}
+        </div>
+      )}
 
       {errorMsg && (
         <div className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono rounded-xl">

@@ -37,6 +37,12 @@ export const DEFAULT_LIVE_REPORT_PATH = resolve("benchmark-results/phase3c3-live
 export const DEFAULT_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3c-run-state.json");
 export const AUTHORIZED_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED";
 
+export const PHASE3C5_AUTHORIZED_LIVE_CAP_INR = 280;
+export const PHASE3C5_LIVE_REPORT_PATH = resolve("benchmark-results/phase3c5-live-report.json");
+export const PHASE3C5_LIVE_RUN_STATE_PATH = resolve("benchmark-results/phase3c5-run-state.json");
+export const PHASE3C5_CONFIRM_TOKEN = "DR_NEERAJ_AUTHORIZED_PHASE3C5";
+export const PHASE3C5_REPORT_PREFIX = "phase3c5-live-report";
+
 const ALLOWED_BASE_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -290,6 +296,8 @@ export interface LiveWorkerLaunchOptions {
   runStatePath?: string;
   outputDir?: string;
   reportPrefix?: string;
+  runId?: string;
+  targetedPhase3c4Rebenchmark?: boolean;
   runnerPath?: string;
   parentEnv?: NodeJS.ProcessEnv;
 }
@@ -313,22 +321,29 @@ export function buildWorkerArgs(mode: "dry_run"): string[] {
 export function buildLiveWorkerArgs(options: {
   authorizationToken: string;
   authorizedBudgetInr: number;
+  maxAllowedCapInr?: number;
   maxRetriesPerCall?: number;
   outputDir?: string;
   reportPrefix?: string;
   runStatePath?: string;
+  runId?: string;
+  targetedPhase3c4Rebenchmark?: boolean;
 }): string[] {
-  if (options.authorizationToken !== AUTHORIZED_CONFIRM_TOKEN) {
+  const isValidToken =
+    options.authorizationToken === AUTHORIZED_CONFIRM_TOKEN ||
+    options.authorizationToken === PHASE3C5_CONFIRM_TOKEN;
+  if (!isValidToken) {
     throw new Error("Invalid live benchmark authorization token.");
   }
+  const effectiveCap = options.maxAllowedCapInr ?? AUTHORIZED_LIVE_CAP_INR;
   if (
     typeof options.authorizedBudgetInr !== "number" ||
     !Number.isFinite(options.authorizedBudgetInr) ||
     options.authorizedBudgetInr <= 0 ||
-    options.authorizedBudgetInr > AUTHORIZED_LIVE_CAP_INR
+    options.authorizedBudgetInr > effectiveCap
   ) {
     throw new Error(
-      `Authorized live benchmark budget must be a positive number <= ₹${AUTHORIZED_LIVE_CAP_INR}.`
+      `Authorized live benchmark budget must be a positive number <= ₹${effectiveCap}.`
     );
   }
   const retries = options.maxRetriesPerCall ?? 1;
@@ -347,6 +362,15 @@ export function buildLiveWorkerArgs(options: {
     "--stdout-summary",
     "--lock-managed-by-parent",
   ];
+  if (options.targetedPhase3c4Rebenchmark) {
+    args.push("--targeted-phase3c4-rebenchmark");
+  }
+  if (options.runId) {
+    const safeRunId = options.runId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+    if (safeRunId) {
+      args.push(`--run-id=${safeRunId}`);
+    }
+  }
   if (options.outputDir) {
     args.push(`--output-dir=${options.outputDir}`);
   }
@@ -621,6 +645,265 @@ export async function launchAuthorizedLiveBenchmarkWorker(
   } finally {
     lock.release();
   }
+}
+
+export interface Phase3c5BackgroundStartOptions {
+  authorizationToken: string;
+  authorizedBudgetInr: number;
+  maxRetriesPerCall?: number;
+  timeoutMs?: number;
+  lockPath?: string;
+  liveReportPath?: string;
+  runStatePath?: string;
+  outputDir?: string;
+  runnerPath?: string;
+  parentEnv?: NodeJS.ProcessEnv;
+}
+
+export interface Phase3c5BackgroundStartResult {
+  started: true;
+  runId: string;
+  authorizedBudgetInr: number;
+  plannedCalls: 39;
+  liveReportPath: string;
+  runStatePath: string;
+  childPid: number | null;
+  isolatedProcess: true;
+  parentEnvMutated: false;
+  secretsPassedInCliArgs: false;
+}
+
+/**
+ * Starts ONE explicitly authorized Phase 3C.5 targeted live benchmark (39 evaluations, ₹280 cap)
+ * in an isolated child process and returns immediately (HTTP 202 friendly) so browser disconnects
+ * or proxy timeouts NEVER trigger retries or duplicate execution.
+ *
+ * Uses distinct Phase 3C.5 runId, report path, and durable run-state path — NEVER resets or
+ * bypasses Phase 3C.3 execution protection (`phase3c3-live-report.json` / `phase3c-run-state.json`).
+ */
+export function startAuthorizedPhase3c5LiveBenchmarkBackground(
+  options: Phase3c5BackgroundStartOptions
+): Phase3c5BackgroundStartResult {
+  if (options.authorizationToken !== PHASE3C5_CONFIRM_TOKEN) {
+    throw new Error("Invalid Phase 3C.5 live benchmark authorization token.");
+  }
+  if (options.authorizedBudgetInr !== PHASE3C5_AUTHORIZED_LIVE_CAP_INR) {
+    throw new Error(
+      `Phase 3C.5 authorized budget must equal exactly ₹${PHASE3C5_AUTHORIZED_LIVE_CAP_INR}.`
+    );
+  }
+
+  const liveReportPath = resolve(options.liveReportPath || PHASE3C5_LIVE_REPORT_PATH);
+  const runStatePath = resolve(options.runStatePath || PHASE3C5_LIVE_RUN_STATE_PATH);
+
+  // Guard: never allow Phase 3C.5 to touch or overwrite Phase 3C.3 historical artifacts
+  if (
+    liveReportPath === DEFAULT_LIVE_REPORT_PATH ||
+    runStatePath === DEFAULT_LIVE_RUN_STATE_PATH
+  ) {
+    throw new Error("REFUSED: Phase 3C.5 must use distinct report and run-state paths separate from Phase 3C.3.");
+  }
+
+  if (existsSync(liveReportPath)) {
+    throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+  }
+  const priorState = readLiveRunState(runStatePath);
+  if (priorState) {
+    if (priorState.status === "completed") {
+      throw new LiveBenchmarkAlreadyExecutedError(priorState.liveReportPath || liveReportPath);
+    }
+    throw new LiveBenchmarkInterruptedError(runStatePath, priorState);
+  }
+
+  const nowIso = new Date().toISOString();
+  const runId = `phase3c5-targeted-live-${nowIso.replace(/[:.]/g, "-")}`;
+  const cliArgs = buildLiveWorkerArgs({
+    authorizationToken: options.authorizationToken,
+    authorizedBudgetInr: options.authorizedBudgetInr,
+    maxAllowedCapInr: PHASE3C5_AUTHORIZED_LIVE_CAP_INR,
+    maxRetriesPerCall: options.maxRetriesPerCall ?? 1,
+    outputDir: options.outputDir || dirname(liveReportPath),
+    reportPrefix: PHASE3C5_REPORT_PREFIX,
+    runStatePath,
+    runId,
+    targetedPhase3c4Rebenchmark: true,
+  });
+
+  const lock = acquireBenchmarkLock("isolated_worker_phase3c5_live", options.lockPath);
+  let handedOffToChild = false;
+  try {
+    if (existsSync(liveReportPath)) {
+      throw new LiveBenchmarkAlreadyExecutedError(liveReportPath);
+    }
+    const recheckedState = readLiveRunState(runStatePath);
+    if (recheckedState) {
+      if (recheckedState.status === "completed") {
+        throw new LiveBenchmarkAlreadyExecutedError(recheckedState.liveReportPath || liveReportPath);
+      }
+      throw new LiveBenchmarkInterruptedError(runStatePath, recheckedState);
+    }
+
+    const initialRunState: LiveBenchmarkRunState = {
+      runId,
+      status: "in_progress",
+      startedAt: nowIso,
+      lastUpdatedAt: nowIso,
+      pid: process.pid,
+      authorizedBudgetInr: options.authorizedBudgetInr,
+      liveReportPath,
+      probesCompleted: 0,
+      callsCompleted: 0,
+      actualSpentInr: 0,
+      remainingHeadroomInr: options.authorizedBudgetInr,
+      lastEvent: "phase3c5_launcher_pre_spawn",
+    };
+    writeLiveRunStateAtomic(runStatePath, initialRunState);
+
+    const timeoutMs = Math.max(15_000, Math.min(1_200_000, options.timeoutMs ?? 900_000));
+    const runnerPath = resolve(options.runnerPath || "clinical_ai_benchmark_runner.ts");
+    const tsxCliPath = resolve("node_modules/tsx/dist/cli.mjs");
+    const childEnv = buildIsolatedWorkerEnv(options.parentEnv || process.env);
+    const workerArgs = [tsxCliPath, runnerPath, ...cliArgs];
+
+    const child = spawn(process.execPath, workerArgs, {
+      env: childEnv,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    handedOffToChild = true;
+
+    let stdout = "";
+    const maxCaptureBytes = 256 * 1024;
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore kill error
+      }
+    }, timeoutMs);
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (stdout.length < maxCaptureBytes) {
+        stdout += chunk.toString("utf8");
+      }
+    });
+    // Drain stderr so child never blocks on a full pipe buffer (never logged raw)
+    child.stderr.on("data", () => {});
+
+    const finalize = (exitCode: number | null, errEvent?: string) => {
+      clearTimeout(timer);
+      try {
+        const parsedSummary = parseSanitizedSummary(stdout);
+        const ok = !errEvent && exitCode === 0 && !timedOut && parsedSummary !== null;
+        const latest = readLiveRunState(runStatePath) || initialRunState;
+        if (!ok && latest.status !== "completed") {
+          writeLiveRunStateAtomic(runStatePath, {
+            ...latest,
+            status: "interrupted",
+            lastUpdatedAt: new Date().toISOString(),
+            lastEvent:
+              errEvent ||
+              (timedOut ? "phase3c5_worker_timed_out" : `phase3c5_worker_exited_${exitCode ?? "null"}`),
+          });
+        } else if (ok && latest.status !== "completed") {
+          writeLiveRunStateAtomic(runStatePath, {
+            ...latest,
+            status: "completed",
+            lastUpdatedAt: new Date().toISOString(),
+            completedAt: new Date().toISOString(),
+            actualSpentInr: parsedSummary?.spendAccounting?.estimatedSpendInr ?? latest.actualSpentInr,
+            lastEvent: "phase3c5_worker_completed",
+          });
+        }
+      } finally {
+        lock.release();
+      }
+    };
+
+    child.on("error", () => finalize(null, "phase3c5_worker_spawn_error"));
+    child.on("close", (code) => finalize(code));
+
+    return {
+      started: true,
+      runId,
+      authorizedBudgetInr: options.authorizedBudgetInr,
+      plannedCalls: 39,
+      liveReportPath,
+      runStatePath,
+      childPid: typeof child.pid === "number" ? child.pid : null,
+      isolatedProcess: true,
+      parentEnvMutated: false,
+      secretsPassedInCliArgs: false,
+    };
+  } finally {
+    if (!handedOffToChild) {
+      lock.release();
+    }
+  }
+}
+
+export function readPhase3c5LiveStatus(options: {
+  liveReportPath?: string;
+  runStatePath?: string;
+  lockPath?: string;
+} = {}): {
+  runState: LiveBenchmarkRunState | null;
+  reportExists: boolean;
+  lockActive: boolean;
+  sanitizedReportSummary: {
+    runId?: string;
+    generatedAt?: string;
+    totals?: any;
+    spendAccounting?: any;
+    budgetLedgerSummary?: any;
+    connectivityProbesCount?: number;
+    sectionSummary?: any[];
+  } | null;
+} {
+  const liveReportPath = resolve(options.liveReportPath || PHASE3C5_LIVE_REPORT_PATH);
+  const runStatePath = resolve(options.runStatePath || PHASE3C5_LIVE_RUN_STATE_PATH);
+  const lockPath = options.lockPath || DEFAULT_BENCHMARK_LOCK_PATH;
+  const runState = readLiveRunState(runStatePath);
+  const reportExists = existsSync(liveReportPath);
+  const lockActive = existsSync(lockPath);
+  let sanitizedReportSummary: any = null;
+  if (reportExists) {
+    try {
+      const rep = JSON.parse(readFileSync(liveReportPath, "utf8"));
+      sanitizedReportSummary = {
+        runId: rep?.config?.runId,
+        generatedAt: rep?.generatedAt,
+        totals: rep?.totals,
+        spendAccounting: rep?.spendAccounting,
+        budgetLedgerSummary: {
+          authorizedCapInr: rep?.budgetLedger?.authorizedCapInr,
+          reservedConnectivityProbesInr: rep?.budgetLedger?.reservedConnectivityProbesInr,
+          actualSpentInr: rep?.budgetLedger?.actualSpentInr,
+          remainingHeadroomInr: rep?.budgetLedger?.remainingHeadroomInr,
+        },
+        connectivityProbesCount: Array.isArray(rep?.connectivityProbes) ? rep.connectivityProbes.length : 0,
+        sectionSummary: Array.isArray(rep?.sectionSummary)
+          ? rep.sectionSummary.map((s: any) => ({
+              section: s.section,
+              label: s.label,
+              plannedCalls: s.plannedCalls,
+              executedCalls: s.executedCalls,
+              clinicallyScored: s.clinicallyScored,
+              blockedOrUnavailable: s.blockedOrUnavailable,
+              safetyDisqualifiedCount: s.safetyDisqualifiedCount,
+              actualInr: s.actualInr,
+              failureCategoryCounts: s.failureCategoryCounts,
+            }))
+          : [],
+      };
+    } catch {
+      sanitizedReportSummary = null;
+    }
+  }
+  return { runState, reportExists, lockActive, sanitizedReportSummary };
 }
 
 export const BENCHMARK_SUMMARY_MARKERS = {
