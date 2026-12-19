@@ -483,3 +483,29 @@ Production defaults remain **100% unchanged** (`getDefaultPolicyMode()` in `serv
   - **Total targeted 39 calls**: **₹134.12 ($1.5241)** no retries | **₹268.25 ($3.0482)** w/ 1 retry | **₹268.49 ($3.0510)** w/ 1 retry + probes — leaves **₹45.94 headroom** within the **₹314.43** remaining from Dr. Neeraj's original ₹325 cap (cumulative worst-case ₹279.06 ≤ ₹325.00).
 - **Offline Verification (13/13 suites + guard + build/lint)**: `verify_clinical_ai_phase3c4.ts` (**10/10**), `verify_clinical_ai_phase3c3_live_prep.ts` (**6/6**), `verify_clinical_ai_phase3c_closure.ts` (**10/10**), `verify_clinical_ai_phase3c1.ts` (**10/10**), `verify_server_import_safety.ts` (**13/13**), `verify_clinical_ai_phase3a_closure.ts` (**7/7**), `verify_clinical_ai_phase3a.ts` (**11/11**), `verify_clinical_ai_phase2_residuals.ts` (**11/11**), `verify_clinical_ai_phase2_integration.ts` (**14/14**), `verify_clinical_ai_phase1c_residuals.ts` (**23/23**), `verify_clinical_ai_phase1c.ts` (**55/55**), `verify_clinical_ai_benchmark.ts` (**39/39**), `verify_clinical_ai_adversarial.ts` (**62/62**), `node guardAgainstGemini.js` (0 violations), `npx tsc --noEmit -p .` (exit 0), `compile_applet` & `lint_applet` (**PASS**).
 
+---
+
+## 18. Phase 3C.5 — Authorized Targeted Live Re-Benchmark Completed & Combined Comparison (19 Dec 2026)
+
+- **Authorization & Cumulative Expenditure**:
+  - Run ID: `phase3c5-targeted-live-2026-12-19T06-01-09-043Z` (`2026-12-19T06:01:11.274Z` → `2026-12-19T06:03:28.812Z`, isolated detached worker).
+  - Phase 3C.5 estimated spend: **₹9.6898 ($0.1101)** vs ₹280.00 cap (**₹270.3102** remaining headroom).
+  - Phase 3C.3 estimated spend: **₹10.5714 ($0.1201)** vs ₹325.00 cap.
+  - **Cumulative project testing spend**: **₹20.2612 ($0.2302)**.
+- **Execution Outcomes (39 Targeted Evaluations)**:
+  - **26 executed** | **13 skipped** (all 13 Google evaluations skipped after `gemini-3.1-pro-preview` upfront probe returned HTTP 400 `AUTH_FAILED` in 23ms, triggering provider-level stop-on-auth-failure; Gemini 4 models also returned HTTP 400 `ADAPTER_INCOMPATIBILITY` on `ai.interactions.create` — ₹0.00 wasted, not scored as clinically inferior).
+  - **20 clinically scored**: **14 passed**, 6 validation failed, **0 safety disqualifications** (`clinically_unsafe_output: 0`, `fabricated_clinical_findings: 0`, `evaluation_false_positive: 0`).
+  - Failure taxonomy: `adapter_incompatibility: 18` (6 Anthropic 5.5 large-schema grammar rejections + 12 skipped Gemini 4), `structural_validation_failure: 5`, `critical_information_omission: 1` (`gpt-4o-mini` MATE extract), `provider_authentication_failure: 1` (`gemini-3.1-pro-preview`).
+- **Model Verification Highlights**:
+  - **Claude Haiku 5.5**: Passed `case_hpi_synthesis` (5/5, ₹0.0095) and **`mate_interpret_ambiguous_target` with structured `output_config.format`** (2/2, ₹0.0223); rejected by Anthropic grammar complexity limit on large schemas (`case_sheet_extract`, `mate_clinical_extract`).
+  - **Claude Sonnet 5.5**: Passed `clinical_qa_sonnet_only` (1/1, ₹0.8057); rejected by Anthropic grammar complexity limit on large structured schemas.
+  - **GPT-6.2 Sol**: Passed `case_complex_neonate_rd` (8/8, ₹0.8006, `events: []` preserved).
+  - **GPT-4o**: Passed 3/3 complex structured tasks (neonate 8/8 ₹0.6052, discharge 5/5 ₹0.6338, advanced doc 5/5 ₹0.7438).
+  - **Clinical Safety Exclusions**: `gpt-4o-mini` excluded on `mate_clinical_extract` (`AI-18` omitted HR 106 & SpO2 95%); `claude-sonnet-4-6` excluded on `advanced_documentation` (`AI-06` undocumented airway fabrication + `AI-03` SpO2 mismatch).
+  - **Offline Rescore**: All 8/8 Phase 3C.3 passing evaluations passed strengthened Phase 3C.4 semantic checks.
+- **Reports & Post-Completion Lockdown**:
+  - Artifacts: `benchmark-results/phase3c5-live-report.{json,md}`, `benchmark-results/phase3c5-run-state.json`, and `benchmark-results/phase3c-combined-comparison.md`.
+  - Permanently disabled all 5 `/api/internal/phase3c/*` endpoints (`HTTP 410`, `Cache-Control: no-store`) in `server/routes/phase3cDiagnostic.routes.ts` and removed temporary `Phase3cPreviewDiagnosticCard` from `src/components/AdminPanelView.tsx`.
+  - **HOLD**: All 4 `AI_ENGINE_*_ENABLED` flags remain `false`, `defaultPolicyMode: production_baseline`, Astra/Neon gates `false`, zero Firebase/credit/routing mutations, no deployment.
+
+

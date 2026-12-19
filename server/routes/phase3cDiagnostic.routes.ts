@@ -21,7 +21,7 @@
  */
 
 import { Router, type Response } from "express";
-import { requireAuth, type AuthRequest } from "../../src/middleware/auth.ts";
+import { type AuthRequest } from "../../src/middleware/auth.ts";
 import { isVerifiedPlatformAdmin } from "../services/platformAdmin.ts";
 import {
   getDefaultPolicyMode,
@@ -937,65 +937,57 @@ export function createPhase3c5StatusHandler(deps: Phase3c5LiveBenchmarkDeps = {}
   };
 }
 
-// Disabled-by-default gate runs BEFORE requireAuth so disabled/prod environments reveal zero auth surface
+// Permanently disabled post-Phase 3C.5: all temporary diagnostic and live execution HTTP routes
+// return HTTP 410 regardless of ENABLE_PHASE3C_DIAGNOSTIC environment configuration.
+// Exported handler factory functions above remain intact solely for offline security unit tests.
+const disablePhase3cEndpoint =
+  (code: string, message: string) => (_req: unknown, res: Response) => {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(410).json({
+      success: false,
+      code,
+      error: message,
+    });
+  };
+
 router.get(
   "/provider-check",
-  (req, res, next) => {
-    if (!isPhase3cDiagnosticEnabled()) {
-      return res.status(404).json({ error: "Not found" });
-    }
-    return next();
-  },
-  requireAuth,
-  createPhase3cDiagnosticHandler()
+  disablePhase3cEndpoint(
+    "PHASE3C_DIAGNOSTIC_DISABLED",
+    "Temporary Phase 3C provider connectivity diagnostic endpoint has been permanently disabled after Phase 3C.5 completion."
+  )
 );
 
 router.post(
   "/isolated-worker-check",
-  (req, res, next) => {
-    if (!isPhase3cDiagnosticEnabled()) {
-      return res.status(404).json({ error: "Not found" });
-    }
-    return next();
-  },
-  requireAuth,
-  createIsolatedWorkerCheckHandler()
+  disablePhase3cEndpoint(
+    "PHASE3C_DIAGNOSTIC_DISABLED",
+    "Temporary Phase 3C isolated worker diagnostic endpoint has been permanently disabled after Phase 3C.5 completion."
+  )
 );
 
-// Permanently disabled post-Phase 3C.3: HTTP live execution cannot be triggered even in dev preview
-router.post("/authorized-live-benchmark", (_req, res) => {
-  res.setHeader("Cache-Control", "no-store");
-  return res.status(410).json({
-    success: false,
-    code: "LIVE_BENCHMARK_ENDPOINT_DISABLED",
-    error:
-      "Temporary Phase 3C.3 live benchmark execution endpoint has been permanently disabled following completion of the authorized run.",
-  });
-});
+router.post(
+  "/authorized-live-benchmark",
+  disablePhase3cEndpoint(
+    "LIVE_BENCHMARK_ENDPOINT_DISABLED",
+    "Temporary Phase 3C.3 live benchmark execution endpoint has been permanently disabled following completion of the authorized run."
+  )
+);
 
-// Temporary dev-preview-only Phase 3C.5 one-shot targeted live benchmark trigger (HTTP 202 async) & status poller
 router.post(
   "/phase3c5-targeted-live-benchmark",
-  (req, res, next) => {
-    if (!isPhase3cDiagnosticEnabled()) {
-      return res.status(404).json({ error: "Not found" });
-    }
-    return next();
-  },
-  requireAuth,
-  createPhase3c5LiveBenchmarkStartHandler()
+  disablePhase3cEndpoint(
+    "LIVE_BENCHMARK_ENDPOINT_DISABLED",
+    "Temporary Phase 3C.5 targeted live benchmark execution endpoint has been permanently disabled following completion of the authorized run."
+  )
 );
 
 router.get(
   "/phase3c5-status",
-  (req, res, next) => {
-    if (!isPhase3cDiagnosticEnabled()) {
-      return res.status(404).json({ error: "Not found" });
-    }
-    return next();
-  },
-  requireAuth,
-  createPhase3c5StatusHandler()
+  disablePhase3cEndpoint(
+    "PHASE3C_DIAGNOSTIC_DISABLED",
+    "Temporary Phase 3C.5 status polling endpoint has been permanently disabled following completion of the authorized run."
+  )
 );
 
 export default router;

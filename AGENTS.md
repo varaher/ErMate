@@ -45,6 +45,25 @@
 
 ## Implementation Log & Recent Changes
 
+### [2026-12-19] — ErMate: Clinical AI Engine Phase 3C.5 — Authorized Targeted Live Re-Benchmark Completed & Combined Comparison
+- **Execution Summary (`runId: phase3c5-targeted-live-2026-12-19T06-01-09-043Z`, `2026-12-19T06:01:11Z` → `06:03:28Z`)**:
+  - Completed isolated targeted run under Dr. Neeraj's ₹280.00 authorization (**₹9.6898 / $0.1101** actual estimated spend; **₹270.3102** headroom).
+  - **Cumulative project testing spend**: Phase 3C.3 **₹10.5714** + Phase 3C.5 **₹9.6898** = **₹20.2612 ($0.2302)**.
+  - **Totals**: 39 planned | **26 executed** | **13 skipped** (`google` provider permanently skipped after `gemini-3.1-pro-preview` upfront probe returned HTTP 400 `AUTH_FAILED` in 23ms, alongside Gemini 4 Interactions HTTP 400 `ADAPTER_INCOMPATIBILITY`; zero wasted inference spend, none scored as clinically inferior) | **20 clinically scored** (**14 passed**, 6 validation failed, **0 safety disqualifications**) | 19 non-clinical errors (6 Anthropic 5.5 HTTP 400 `schema_grammar_complexity` + 13 skipped Google).
+  - **Offline Phase 3C.3 Rescore**: All **8/8** previously passing Phase 3C.3 evaluations (`gpt-6-luna` ×5, `gpt-6.2-sol` ×2, `gpt-6.3-astra` ×1, `claude-sonnet-4-6` Q&A ×1) passed under the strengthened Phase 3C.4 semantic checks.
+- **Key Model-Specific Findings**:
+  - **GPT-4o**: 3/3 (100%) on complex neonate (8/8, ₹0.6052), discharge (5/5, ₹0.6338), and advanced doc (5/5, ₹0.7438) under OpenAI `json_schema`.
+  - **GPT-6.2 Sol**: Fixed & passed 8/8 on `case_complex_neonate_rd` (₹0.8006, `events: []` preserved).
+  - **GPT-4o-mini**: 3/4 passed; **EXCLUDED from `mate_clinical_extract`** due to genuine `critical_information_omission` (`AI-18` caught omitted HR 106 & SpO2 95%).
+  - **Claude Haiku 5.5**: Passed `case_hpi_synthesis` 5/5 (₹0.0095) and **`mate_interpret_ambiguous_target` with `output_config.format` JSON schema** 2/2 (₹0.0223); HTTP 400 `schema_grammar_complexity` on large `case_sheet_extract` / `mate_clinical_extract` schemas.
+  - **Claude Sonnet 5.5**: Passed `clinical_qa_sonnet_only` 1/1 (₹0.8057); HTTP 400 `schema_grammar_complexity` on large structured schemas.
+  - **Claude Sonnet 4.6**: Passed complex neonate (8/8) & MATE interpret (2/2); **EXCLUDED from `advanced_documentation`** due to `AI-06` undocumented normal airway fabrication (`"Patent"`) + `AI-03` SpO2 mismatch; prompt-only JSON drift on discharge & handover.
+  - **HPI Negation**: 4/4 executed models passed 5/5 (100%) with zero false positives.
+- **Reports & Post-Completion Lockdown**:
+  - Generated & preserved `benchmark-results/phase3c5-live-report.{json,md}`, `benchmark-results/phase3c5-run-state.json`, and `benchmark-results/phase3c-combined-comparison.md`.
+  - Permanently disabled all 5 temporary HTTP routes under `/api/internal/phase3c/*` (`410` + `Cache-Control: no-store`) in `server/routes/phase3cDiagnostic.routes.ts` and removed the temporary `Phase3cPreviewDiagnosticCard` from `src/components/AdminPanelView.tsx`.
+  - **HOLD**: All 4 `AI_ENGINE_*_ENABLED` flags remain `false`, `defaultPolicyMode: production_baseline`, Astra/Neon gates `false`, zero Firebase/credit/routing changes, no deploy.
+
 ### [2026-12-18] — ErMate: Clinical AI Engine Phase 3C.4 — Post-Benchmark Adapter & Clinical Evaluation Corrections
 - **Preserved Historical Evidence**: Original Phase 3C.3 live benchmark reports (`benchmark-results/phase3c3-live-report.{json,md}` and `benchmark-results/benchmark-single_model-2026-12-19T04-29-52-526Z.{json,md}`, 47 planned / 25 scored / 22 errors / ₹10.5714 spent) preserved untouched. Zero paid inference calls executed in Phase 3C.4.
 - **Step 1 — Anthropic 5.5 Structured Output Adapter (`server/aiEngine/schemas.ts`, `server/aiEngine/adapters.ts`)**:
