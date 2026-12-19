@@ -10,6 +10,7 @@ import { db, auth } from "../firebase";
 import { UserProfile, ClinicalCase, ApiLogItem } from "../types";
 import { SelfLearningRulesPanel } from "./SelfLearningRulesPanel";
 import { getPublicAppUrl } from "../utils/publicUrl";
+import { authenticatedFetch } from "../services/authenticatedFetch";
 
 interface AdminPanelViewProps {
   currentProfile: UserProfile;
@@ -263,6 +264,9 @@ function AdminPanelInner(_props: AdminPanelViewProps) {
         </div>
       </div>
 
+      {/* Temporary Dev-Preview-Only Phase 3C Read-Only Connectivity Diagnostic */}
+      <Phase3cPreviewDiagnosticCard />
+
       {/* Platform Admin Department / HOD Invitation Issuer */}
       <PlatformAdminInviteSection />
 
@@ -271,6 +275,212 @@ function AdminPanelInner(_props: AdminPanelViewProps) {
 
       {/* Self-Learning Architecture & Learned Rules Engine */}
       <SelfLearningRulesPanel />
+    </div>
+  );
+}
+
+function Phase3cPreviewDiagnosticCard() {
+  const isDevPreviewHost =
+    typeof window !== "undefined" &&
+    (/^ais-dev-/.test(window.location.hostname) ||
+      window.location.hostname === "localhost" ||
+      window.location.hostname === "127.0.0.1");
+
+  const [running, setRunning] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [result, setResult] = useState<{
+    providerStatus: number;
+    workerStatus: number;
+    providerData: any;
+    workerData: any;
+  } | null>(null);
+
+  if (!isDevPreviewHost) return null;
+
+  const runDiagnostic = async () => {
+    setRunning(true);
+    setErrorMsg(null);
+    setCopied(false);
+    try {
+      const providerRes = await authenticatedFetch("/api/internal/phase3c/provider-check", {
+        method: "GET",
+      });
+      const providerData = await providerRes.json().catch(() => ({}));
+
+      if (providerRes.status === 404) {
+        setErrorMsg("Diagnostic endpoints returned 404 (ENABLE_PHASE3C_DIAGNOSTIC is disabled on the server).");
+        setResult(null);
+        return;
+      }
+
+      const workerRes = await authenticatedFetch("/api/internal/phase3c/isolated-worker-check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      const workerData = await workerRes.json().catch(() => ({}));
+
+      setResult({
+        providerStatus: providerRes.status,
+        workerStatus: workerRes.status,
+        providerData,
+        workerData,
+      });
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Diagnostic check failed.");
+    } finally {
+      setRunning(false);
+    }
+  };
+
+  const buildSanitizedSummary = () => {
+    if (!result) return null;
+    const p = result.providerData || {};
+    const w = result.workerData || {};
+    return {
+      checkedAt: p.checkedAt || w.checkedAt || new Date().toISOString(),
+      providerHttpStatus: result.providerStatus,
+      workerHttpStatus: result.workerStatus,
+      paidInferenceCallsMade: (p.paidInferenceCallsMade || 0) + (w.paidInferenceCallsMade || 0),
+      credentialPresence: p.credentialPresence || null,
+      gates: p.gates || null,
+      providers: {
+        openai: p.providers?.openai
+          ? {
+              httpStatus: p.providers.openai.httpStatus,
+              authenticationStatus: p.providers.openai.authenticationStatus,
+              totalModelsListed: p.providers.openai.totalModelsListed,
+              errorSummary: p.providers.openai.errorSummary,
+              discoveredMatchingIds: p.providers.openai.discoveredMatchingIds,
+              models: p.providers.openai.models,
+            }
+          : null,
+        anthropic: p.providers?.anthropic
+          ? {
+              httpStatus: p.providers.anthropic.httpStatus,
+              authenticationStatus: p.providers.anthropic.authenticationStatus,
+              totalModelsListed: p.providers.anthropic.totalModelsListed,
+              errorSummary: p.providers.anthropic.errorSummary,
+              discoveredMatchingIds: p.providers.anthropic.discoveredMatchingIds,
+              models: p.providers.anthropic.models,
+            }
+          : null,
+        google: p.providers?.google
+          ? {
+              httpStatus: p.providers.google.httpStatus,
+              authenticationStatus: p.providers.google.authenticationStatus,
+              totalModelsListed: p.providers.google.totalModelsListed,
+              errorSummary: p.providers.google.errorSummary,
+              discoveredMatchingIds: p.providers.google.discoveredMatchingIds,
+              models: p.providers.google.models,
+            }
+          : null,
+      },
+      isolatedWorker: {
+        success: Boolean(w.success),
+        errorSummary: w.worker?.errorSummary || w.error || null,
+        summary: w.worker?.summary || null,
+      },
+    };
+  };
+
+  const handleCopySanitized = () => {
+    const sanitized = buildSanitizedSummary();
+    if (!sanitized) return;
+    navigator.clipboard.writeText(JSON.stringify(sanitized, null, 2));
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  const sanitized = buildSanitizedSummary();
+  const workerSummary = sanitized?.isolatedWorker?.summary;
+
+  return (
+    <div className="bg-slate-900 border border-emerald-500/30 rounded-3xl p-6 text-white space-y-4">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
+        <div className="flex items-center gap-3">
+          <div className="p-2 bg-emerald-500/15 text-emerald-400 rounded-2xl border border-emerald-500/30">
+            <Cpu className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-sm font-black uppercase font-mono tracking-wider text-emerald-300">
+              Phase 3C Dev Preview Diagnostic (Read-Only)
+            </h2>
+            <p className="text-xs text-slate-400">
+              Platform-admin dev preview check only. Runs read-only model-list checks and dry-run isolated worker check with zero paid inference calls.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={runDiagnostic}
+            disabled={running}
+            className="inline-flex items-center gap-2 px-4 py-2.5 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 text-white text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${running ? "animate-spin" : ""}`} />
+            {running ? "Running Check..." : "Run Provider & Worker Check"}
+          </button>
+          {sanitized && (
+            <button
+              type="button"
+              onClick={handleCopySanitized}
+              className="px-3 py-2.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-bold font-mono rounded-xl cursor-pointer transition-all"
+            >
+              {copied ? "Copied JSON" : "Copy Sanitized JSON"}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div className="p-3 bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs font-mono rounded-xl">
+          {errorMsg}
+        </div>
+      )}
+
+      {sanitized && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+              <div className="text-slate-400 text-[10px]">Worker Keys</div>
+              <div className="mt-1 space-y-0.5">
+                <div>OpenAI: <span className={workerSummary?.providerRuntimeAccess?.openaiKeyPresent ? "text-emerald-400" : "text-rose-400"}>{String(workerSummary?.providerRuntimeAccess?.openaiKeyPresent ?? "n/a")}</span></div>
+                <div>Anthropic: <span className={workerSummary?.providerRuntimeAccess?.anthropicKeyPresent ? "text-emerald-400" : "text-rose-400"}>{String(workerSummary?.providerRuntimeAccess?.anthropicKeyPresent ?? "n/a")}</span></div>
+                <div>Gemini: <span className={workerSummary?.providerRuntimeAccess?.geminiKeyPresent ? "text-emerald-400" : "text-rose-400"}>{String(workerSummary?.providerRuntimeAccess?.geminiKeyPresent ?? "n/a")}</span></div>
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+              <div className="text-slate-400 text-[10px]">Worker Dry-Run</div>
+              <div className="mt-1 space-y-0.5">
+                <div>dryRun: <span className="text-emerald-400">{String(workerSummary?.dryRun ?? "n/a")}</span></div>
+                <div>planned: <span className="text-white">{String(workerSummary?.totals?.totalPlannedCalls ?? "n/a")}</span></div>
+                <div>executed: <span className="text-white">{String(workerSummary?.totals?.totalExecutedCalls ?? "n/a")}</span></div>
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+              <div className="text-slate-400 text-[10px]">Spend & Cap</div>
+              <div className="mt-1 space-y-0.5">
+                <div>actualInr: <span className="text-emerald-400">₹{String(workerSummary?.totals?.actualExpenditureInr ?? 0)}</span></div>
+                <div>capInr: <span className="text-white">₹{String(workerSummary?.budgetLedger?.authorizedCapInr ?? "n/a")}</span></div>
+                <div>paidCalls: <span className="text-emerald-400">{sanitized.paidInferenceCallsMade}</span></div>
+              </div>
+            </div>
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+              <div className="text-slate-400 text-[10px]">HTTP Statuses</div>
+              <div className="mt-1 space-y-0.5">
+                <div>provider-check: <span className="text-white">{sanitized.providerHttpStatus}</span></div>
+                <div>worker-check: <span className="text-white">{sanitized.workerHttpStatus}</span></div>
+              </div>
+            </div>
+          </div>
+
+          <pre className="bg-slate-950 border border-slate-800 rounded-2xl p-4 text-[11px] font-mono text-slate-200 overflow-x-auto max-h-96 overflow-y-auto">
+            {JSON.stringify(sanitized, null, 2)}
+          </pre>
+        </div>
+      )}
     </div>
   );
 }
