@@ -381,7 +381,7 @@ h1,h2,h3{font-family:'Space Grotesk',Inter,sans-serif}
 </div>
 <script>
 (function(){
-  var APP_URL='/app/';if("serviceWorker" in navigator){navigator.serviceWorker.register("/sw.js",{scope:"/"}).catch(function(){});}            // <- path where the app itself opens
+  var APP_URL='/app/';var isDevPreview=/^ais-dev-/.test(location.hostname)||location.hostname==='localhost'||location.hostname==='127.0.0.1';if("serviceWorker" in navigator){if(isDevPreview){navigator.serviceWorker.getRegistrations().then(function(regs){regs.forEach(function(r){r.unregister();});}).catch(function(){});}else{navigator.serviceWorker.register("/sw.js",{scope:"/"}).catch(function(){});}}            // <- path where the app itself opens
   var deferred=null;
   var ua=navigator.userAgent||'';
   var isIOS=/iPhone|iPad|iPod/.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);

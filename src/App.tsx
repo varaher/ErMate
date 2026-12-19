@@ -7285,13 +7285,26 @@ setTeamRosterSyncMessage(null);
     const currentTheme = isDarkMode ? "dark" : "emerald";
     return (
       <div className={`min-h-screen ${isDarkMode ? 'bg-slate-50 dark:bg-slate-900' : 'bg-emerald-50/20'} flex flex-col justify-center relative overflow-hidden transition-colors duration-200`}>
-        {loginScreenMode === "signup" ? (
-          <SignUpView
-            theme={currentTheme}
-            initialHospital={initialHospital}
-            initialRole={initialRole}
-            inviteToken={activeInviteToken}
-           onSignUp={() => {
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex flex-col items-center justify-center bg-slate-950 text-white font-sans">
+              <div className="flex flex-col items-center gap-3">
+                <div className="w-9 h-9 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin" />
+                <div className="flex items-center gap-2 text-xs font-mono text-slate-400">
+                  <Activity className="w-4 h-4 text-emerald-400 animate-pulse" />
+                  <span>Loading sign-in screen...</span>
+                </div>
+              </div>
+            </div>
+          }
+        >
+          {loginScreenMode === "signup" ? (
+            <SignUpView
+              theme={currentTheme}
+              initialHospital={initialHospital}
+              initialRole={initialRole}
+              inviteToken={activeInviteToken}
+             onSignUp={() => {
   // Firebase Auth/onAuthStateChanged is the
   // only source of truth for session state.
   //
@@ -7299,25 +7312,26 @@ setTeamRosterSyncMessage(null);
   setActiveTab("dashboard");
   setLoginScreenMode("login");
 }}
-            onBackToLogin={() => setLoginScreenMode("login")}
-          />
-        ) : loginScreenMode === "forgot_password" ? (
-          <ForgotPasswordView
-            theme={currentTheme}
-            onBackToLogin={() => setLoginScreenMode("login")}
-          />
-        ) : (
-          <MockLoginView
-            theme={currentTheme}
-            onLogin={(loggedInProfile) => {
-              setProfile(loggedInProfile);
-              setIsLoggedIn(true);
-              setActiveTab("dashboard");
-            }}
-            onSignUpClick={() => setLoginScreenMode("signup")}
-            onForgotPasswordClick={() => setLoginScreenMode("forgot_password")}
-          />
-        )}
+              onBackToLogin={() => setLoginScreenMode("login")}
+            />
+          ) : loginScreenMode === "forgot_password" ? (
+            <ForgotPasswordView
+              theme={currentTheme}
+              onBackToLogin={() => setLoginScreenMode("login")}
+            />
+          ) : (
+            <MockLoginView
+              theme={currentTheme}
+              onLogin={(loggedInProfile) => {
+                setProfile(loggedInProfile);
+                setIsLoggedIn(true);
+                setActiveTab("dashboard");
+              }}
+              onSignUpClick={() => setLoginScreenMode("signup")}
+              onForgotPasswordClick={() => setLoginScreenMode("forgot_password")}
+            />
+          )}
+        </Suspense>
       </div>
     );
   }

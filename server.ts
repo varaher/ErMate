@@ -4198,6 +4198,22 @@ async function startServer() {
         res.status(200).set({ "Content-Type": "text/html", "Cache-Control": "no-cache" }).end(await vite.transformIndexHtml(req.originalUrl, html));
       } catch (e) { next(e); }
     });
+    // In development preview, never serve the production Workbox service worker;
+    // return a self-unregistering cleanup worker that clears stale static/precache
+    // caches ONLY (never touches IndexedDB, localStorage, Firebase Auth, or user data).
+    app.get("/sw.js", (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Service-Worker-Allowed", "/");
+      res.status(200).send(
+        `self.addEventListener("install",function(){self.skipWaiting();});\n` +
+        `self.addEventListener("activate",function(e){e.waitUntil((async function(){` +
+        `try{var ks=await caches.keys();await Promise.all(ks.filter(function(k){return /^(?:workbox-|ermate-cache-|static-cache)/.test(k);}).map(function(k){return caches.delete(k);}));}catch(_){}` +
+        `try{await self.registration.unregister();}catch(_){}` +
+        `try{var cs=await self.clients.matchAll({type:"window"});cs.forEach(function(c){c.navigate(c.url);});}catch(_){}` +
+        `})());});\n`
+      );
+    });
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
