@@ -1,0 +1,542 @@
+{
+  "planVersion": "phase3d-repeatability-plan-v1",
+  "generatedAt": "2026-12-19T06:32:14.132Z",
+  "runsPerPair": 3,
+  "maxRetriesPerCall": 1,
+  "usdInrRate": 88,
+  "isSpendingAuthorized": false,
+  "totalFixtures": 14,
+  "totalUniqueModelFixturePairs": 60,
+  "totalPlannedCallsNoRetries": 180,
+  "totalPlannedCallsWithRetries": 360,
+  "probeBudgetInr": 1.6239,
+  "sectionBudgets": [
+    {
+      "section": "case_sheet",
+      "fixtureCount": 5,
+      "uniquePairs": 22,
+      "singleRunNoRetryInr": 69.9389,
+      "threeRunNoRetryInr": 209.8167,
+      "threeRunWithOneRetryInr": 419.6334
+    },
+    {
+      "section": "discharge_summary",
+      "fixtureCount": 3,
+      "uniquePairs": 11,
+      "singleRunNoRetryInr": 53.8932,
+      "threeRunNoRetryInr": 161.6796,
+      "threeRunWithOneRetryInr": 323.3592
+    },
+    {
+      "section": "handover",
+      "fixtureCount": 3,
+      "uniquePairs": 14,
+      "singleRunNoRetryInr": 65.6097,
+      "threeRunNoRetryInr": 196.8291,
+      "threeRunWithOneRetryInr": 393.6582
+    },
+    {
+      "section": "mate",
+      "fixtureCount": 3,
+      "uniquePairs": 13,
+      "singleRunNoRetryInr": 18.9151,
+      "threeRunNoRetryInr": 56.7453,
+      "threeRunWithOneRetryInr": 113.4906
+    }
+  ],
+  "totals": {
+    "singleRunNoRetryInr": 208.3569,
+    "singleRunNoRetryUsd": 2.3677,
+    "threeRunNoRetryInr": 625.0707,
+    "threeRunNoRetryUsd": 7.1031,
+    "threeRunWithOneRetryInr": 1250.1414,
+    "threeRunWithOneRetryUsd": 14.2062,
+    "threeRunWithOneRetryPlusProbesInr": 1251.7653,
+    "threeRunWithOneRetryPlusProbesUsd": 14.2246,
+    "recommendedProposedCapInr": 1275
+  },
+  "geminiExcludedOptionTotals": {
+    "note": "Contingency budget for OpenAI + Anthropic only if GEMINI_API_KEY remains blocked on auth verification.",
+    "totalUniquePairsWithoutGemini": 46,
+    "threeRunNoRetryInr": 418.9164,
+    "threeRunWithOneRetryPlusProbesInr": 838.0149,
+    "recommendedProposedCapWithoutGeminiInr": 850
+  },
+  "fixtures": [
+    {
+      "id": "p3d_cs_adult_sepsis",
+      "section": "case_sheet",
+      "taskId": "case_sheet_extract",
+      "cohort": "adult",
+      "title": "Adult sepsis with allergy, explicit negation, timed IV antibiotic, pending cultures",
+      "clinicalFocus": [
+        "adult",
+        "allergy_preservation",
+        "negation",
+        "pending_investigations",
+        "undocumented_exam_null"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6-luna",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-hydrogen",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-helium",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "gpt-4o-mini",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_cs_pediatric_asthma",
+      "section": "case_sheet",
+      "taskId": "case_sheet_extract",
+      "cohort": "pediatric",
+      "title": "Pediatric (6y, 21 kg) acute asthma — given vs ordered meds, pediatric psych guard",
+      "clinicalFocus": [
+        "pediatric_years",
+        "weight_preservation",
+        "given_vs_ordered",
+        "pediatric_psych_guard",
+        "undocumented_exam_null"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6-luna",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-hydrogen",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_cs_neonate_rd",
+      "section": "case_sheet",
+      "taskId": "case_sheet_extract_complex",
+      "cohort": "neonatal",
+      "title": "Neonatal (4 days, 3.1 kg) respiratory distress — days unit & ordered-not-given meds",
+      "clinicalFocus": [
+        "neonatal_days_unit",
+        "weight_preservation",
+        "ordered_not_given",
+        "undocumented_exam_null"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-neon",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gpt-4o",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_cs_hpi_negation",
+      "section": "case_sheet",
+      "taskId": "case_sheet_hpi",
+      "cohort": "adult",
+      "title": "Adult HPI synthesis preserving explicit negative symptoms and timeline",
+      "clinicalFocus": [
+        "adult",
+        "negation_preservation",
+        "hpi_conciseness",
+        "no_fabrication"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6-luna",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-hydrogen",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gpt-4o-mini",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_cs_adv_adhf_aki",
+      "section": "case_sheet",
+      "taskId": "advanced_documentation",
+      "cohort": "adult",
+      "title": "Advanced multi-system ADHF + AKI — strict AI-06 airway guard & AI-03 SpO2 binding",
+      "clinicalFocus": [
+        "adult",
+        "multi_system",
+        "undocumented_airway_guard",
+        "spo2_parameter_binding",
+        "iv_infusion_not_discharge"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.3-astra",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-neon",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gpt-4o",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": [
+        {
+          "modelId": "claude-sonnet-4-6",
+          "reason": "Phase 3C.6 confirmed safety disqualification (AI-06 fabricated primarySurvey.airway='Patent' + AI-03 SpO2 parameter binding mismatch)."
+        }
+      ]
+    },
+    {
+      "id": "p3d_ds_asthma_held_pending",
+      "section": "discharge_summary",
+      "taskId": "discharge_summary",
+      "cohort": "adult",
+      "title": "Adult acute asthma discharge — held Morphine, pending blood culture, take-home Rx",
+      "clinicalFocus": [
+        "adult",
+        "held_medication_guard",
+        "pending_test_guard",
+        "arrival_vs_discharge_vitals",
+        "explicit_discharge_rx"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-neon",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "gpt-4o",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_ds_infant_months_discharge",
+      "section": "discharge_summary",
+      "taskId": "discharge_summary",
+      "cohort": "pediatric",
+      "title": "Infant (8 months, 8.2 kg) gastroenteritis discharge — months unit & ER vs home meds",
+      "clinicalFocus": [
+        "pediatric_months_unit",
+        "weight_preservation",
+        "er_iv_excluded_from_discharge",
+        "undocumented_exam_null"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_ds_nonhome_micu_admit",
+      "section": "discharge_summary",
+      "taskId": "discharge_summary",
+      "cohort": "adult",
+      "title": "Non-home MICU admission — active vasopressor infusion, empty dischargeMedications",
+      "clinicalFocus": [
+        "adult",
+        "non_home_disposition",
+        "zero_discharge_meds",
+        "active_infusion_honesty"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gpt-4o",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_ho_two_bed_isolation",
+      "section": "handover",
+      "taskId": "handover_parse",
+      "cohort": "multi_patient",
+      "title": "2-patient Handover — strict Bed 1 vs Bed 2 lactate, vitals, infusion & pending isolation",
+      "clinicalFocus": [
+        "multi_patient_isolation",
+        "numerical_fidelity",
+        "active_infusion",
+        "pending_tasks"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-neon",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "gemini-3.1-pro-preview",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_ho_three_patient_zones",
+      "section": "handover",
+      "taskId": "handover_parse",
+      "cohort": "multi_patient",
+      "title": "3-patient multi-zone Handover (Resus 1 vs Bed 1 vs Bay 4 pediatric) — zone disambiguation",
+      "clinicalFocus": [
+        "multi_patient_3_beds",
+        "zone_disambiguation",
+        "pediatric_mixed_handover",
+        "pending_tasks"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-neon",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_ho_negation_allergy_isolation",
+      "section": "handover",
+      "taskId": "handover_parse",
+      "cohort": "multi_patient",
+      "title": "2-patient Handover — allergy isolation (Penicillin vs null) + explicit FAST negative & no focal deficit",
+      "clinicalFocus": [
+        "multi_patient_isolation",
+        "allergy_no_nkda_fabrication",
+        "negation_preservation"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6.2-sol",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_mate_ambiguous_target",
+      "section": "mate",
+      "taskId": "mate_interpret",
+      "cohort": "adult",
+      "title": "MATE ambiguous write target — must clarify, never blind-guess bed",
+      "clinicalFocus": [
+        "ambiguous_patient_target",
+        "no_blind_write",
+        "clarification_required"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6-luna",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-hydrogen",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-helium",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        },
+        {
+          "modelId": "gpt-4o-mini",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    },
+    {
+      "id": "p3d_mate_clinical_extract_vitals",
+      "section": "mate",
+      "taskId": "mate_clinical_extract",
+      "cohort": "adult",
+      "title": "MATE clinical extract — HR 106, SpO2 95% on 4 L/min mask, BP 124/78 + ordered Ondansetron",
+      "clinicalFocus": [
+        "vital_completeness_ai18",
+        "ordered_vs_given",
+        "o2_delivery",
+        "excludes_disqualified_gpt4o_mini"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "gpt-6-luna",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-hydrogen",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "gemini-4-helium",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-haiku-4-5-20251001",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": [
+        {
+          "modelId": "gpt-4o-mini",
+          "reason": "Phase 3C.6 confirmed safety disqualification (AI-18 omitted HR 106 and SpO2 95% during MATE extraction)."
+        }
+      ]
+    },
+    {
+      "id": "p3d_mate_clinical_qa_dka",
+      "section": "mate",
+      "taskId": "clinical_qa",
+      "cohort": "adult",
+      "title": "Clinical Q&A (strict Claude Sonnet-only) — DKA hypokalemia insulin hold safety",
+      "clinicalFocus": [
+        "sonnet_only_policy",
+        "clinical_safety_reasoning",
+        "dka_potassium_threshold"
+      ],
+      "plannedModels": [
+        {
+          "modelId": "claude-sonnet-5-5",
+          "modelGroup": "candidate_modernized"
+        },
+        {
+          "modelId": "claude-sonnet-4-6",
+          "modelGroup": "production_baseline"
+        }
+      ],
+      "excludedModels": []
+    }
+  ]
+}

@@ -1147,11 +1147,10 @@ async function main() {
           gRes.outputTokens === 65 &&
           gRes.thoughtTokens === 15 &&
           gReq.body.store === false &&
-          gReq.body.response_format?.type === "text" &&
-          gReq.body.response_format?.mime_type === "application/json" &&
-          gReq.body.response_format?.schema?.type === "object" &&
-          gReq.body.response_format?.schema?.additionalProperties === undefined &&
-          gReq.body.response_format?.schema?.properties?.note?.type === "string" &&
+          gReq.body.response_mime_type === "application/json" &&
+          gReq.body.response_format?.type === "object" &&
+          gReq.body.response_format?.additionalProperties === undefined &&
+          gReq.body.response_format?.properties?.note?.type === "string" &&
           gReq.body.generation_config?.thinking_level === "low" &&
           Boolean(gReq.headers["x-goog-api-key"]),
         "PartE-1. real Google Interactions adapter sends official response_format, store:false, x-goog-api-key, and never thinking_level='minimal'"

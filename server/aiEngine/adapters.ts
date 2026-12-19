@@ -88,6 +88,14 @@ const SAFE_ADAPTER_HINT_PATTERNS: Array<{ re: RegExp; tag: string }> = [
   { re: /system_instruction/i, tag: "system_instruction" },
   { re: /INVALID_ARGUMENT/i, tag: "INVALID_ARGUMENT" },
   { re: /invalid_request_error/i, tag: "invalid_request_error" },
+  { re: /invalid_argument/i, tag: "invalid_argument" },
+  { re: /response_format/i, tag: "response_format" },
+  { re: /response_mime_type/i, tag: "response_mime_type" },
+  { re: /thinking_level/i, tag: "thinking_level" },
+  { re: /max_output_tokens|maxOutputTokens/i, tag: "max_output_tokens" },
+  { re: /unknown\s+name|unknown\s+field|unrecognized\s+field/i, tag: "unknown_field" },
+  { re: /store\b/i, tag: "store_flag" },
+  { re: /unsupported/i, tag: "unsupported_param" },
 ];
 
 export function extractSafeAdapterHint(rawMessage: string): string {
@@ -102,7 +110,14 @@ export function extractSafeAdapterHint(rawMessage: string): string {
 }
 
 function extractNumericHttpStatus(err: any): number | undefined {
-  for (const candidate of [err?.status, err?.statusCode, err?.response?.status, err?.cause?.status]) {
+  for (const candidate of [
+    err?.status,
+    err?.statusCode,
+    err?.rawResponse?.status,
+    err?.response?.status,
+    err?.cause?.status,
+    err?.cause?.statusCode,
+  ]) {
     if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 100 && candidate <= 599) {
       return candidate;
     }
@@ -110,7 +125,41 @@ function extractNumericHttpStatus(err: any): number | undefined {
   return undefined;
 }
 
-function classifyProviderException(
+/**
+ * Safely collects diagnostic text from provider SDK error objects (including Speakeasy
+ * BadRequestError `err.body` / `err.error` and `@google/genai` `ApiError.message`) for
+ * internal error classification ONLY. Never returned verbatim to callers or logs.
+ */
+function collectProviderErrorText(err: any): string {
+  const parts: string[] = [];
+  if (typeof err?.message === "string" && err.message) parts.push(err.message);
+  if (typeof err?.body === "string" && err.body) {
+    parts.push(err.body);
+  } else if (err?.body && typeof err.body === "object") {
+    try {
+      parts.push(JSON.stringify(err.body));
+    } catch {
+      // ignore non-serializable body
+    }
+  }
+  if (typeof err?.error === "string" && err.error) {
+    parts.push(err.error);
+  } else if (err?.error && typeof err.error === "object") {
+    try {
+      parts.push(JSON.stringify(err.error));
+    } catch {
+      // ignore non-serializable error
+    }
+  }
+  if (typeof err?.cause?.message === "string" && err.cause.message) parts.push(err.cause.message);
+  if (parts.length === 0) parts.push(String(err || "Unknown error"));
+  return parts.join(" | ");
+}
+
+const CONFIRMED_AUTH_ERROR_RE =
+  /api_key_invalid|api\s*key\s*not\s*valid|invalid\s*api\s*key|invalid\s*x-api-key|unauthenticated|permission_denied|authentication(?:_error|\s+failed|\s+rejected)?|unauthorized/i;
+
+export function classifyProviderException(
   err: any,
   provider: ClinicalAiProvider,
   model: string,
@@ -118,7 +167,7 @@ function classifyProviderException(
 ): ProviderAdapterError {
   if (err instanceof ProviderAdapterError) return err;
   const status = extractNumericHttpStatus(err);
-  const msg = String(err?.message || err || "Unknown error");
+  const msg = collectProviderErrorText(err);
 
   if (externalSignal?.aborted && !/timeout|budget/i.test(String((externalSignal as any).reason || ""))) {
     return new ProviderAdapterError({
@@ -141,7 +190,7 @@ function classifyProviderException(
       retryable: true,
     });
   }
-  if (status === 401 || status === 403 || /invalid\s*api\s*key|authentication|unauthorized|api\s*key\s*not\s*valid/i.test(msg)) {
+  if (status === 401 || status === 403 || CONFIRMED_AUTH_ERROR_RE.test(msg)) {
     return new ProviderAdapterError({
       code: "AUTH_FAILED",
       provider,
@@ -736,11 +785,8 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
         ...(params.systemPrompt ? { system_instruction: params.systemPrompt } : {}),
         ...(params.jsonSchema
           ? {
-              response_format: {
-                type: "text",
-                mime_type: "application/json",
-                schema: toProviderJsonSchema(params.jsonSchema, "google"),
-              },
+              response_mime_type: "application/json",
+              response_format: toProviderJsonSchema(params.jsonSchema, "google"),
             }
           : {}),
         generation_config: {
@@ -755,7 +801,6 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
           retries: { strategy: "none" },
           fetchOptions: {
             signal: deadline.signal,
-            headers: { "User-Agent": "aistudio-build" },
           },
         } as any)
       );
@@ -839,7 +884,12 @@ export async function callGoogleAdapter(params: AdapterCallParams): Promise<Adap
       maxOutputTokens: Math.min(params.maxOutputTokens, params.model.maxOutputTokensCap),
       ...(params.systemPrompt ? { systemInstruction: params.systemPrompt } : {}),
       ...(params.model.supportsTemperature ? { temperature: params.temperature } : {}),
-      ...(params.jsonSchema ? { responseMimeType: "application/json" } : {}),
+      ...(params.jsonSchema
+        ? {
+            responseMimeType: "application/json",
+            responseJsonSchema: toProviderJsonSchema(params.jsonSchema, "google"),
+          }
+        : {}),
       abortSignal: deadline.signal,
     };
     const res: any = await deadline.race(

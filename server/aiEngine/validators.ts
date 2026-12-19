@@ -796,13 +796,13 @@ function clauseHasAffirmativeAdmin(clause: string): boolean {
   // Mask out every negated/prospective administration phrase BEFORE checking for positive verbs!
   const masked = clause
     .replace(
-      /\b(?:not|never|wasn't|were\s+not|was\s+not|not\s+yet|to\s+be|may\s+be|should\s+be|will\s+be|planned\s+to\s+be|ordered\s+to\s+be|if\s+needed\s+to\s+be)\s+(?:given|administered|infused|pushed|injected|started|received|nebuli[sz]ed|loaded)\b/gi,
+      /\b(?:not|never|wasn't|were\s+not|was\s+not|not\s+yet|to\s+be|may\s+be|should\s+be|will\s+be|planned\s+to\s+be|ordered\s+to\s+be|if\s+needed\s+to\s+be)\s+(?:given|administered|infused|infusing|pushed|injected|started|commenced|running|received|nebuli[sz]ed|loaded)\b/gi,
       "[NEGATED_ADMIN]"
     )
     .replace(/\b(?:ordered|planned|pending|held|with-?held|cancel(?:l)?ed|stopped|refused|declined)\b/gi, "[NON_ADMIN]");
 
   if (masked.includes("[NEGATED_ADMIN]")) return false;
-  return /\b(?:given|administered|infused|pushed|injected|started|received|nebuli[sz]ed|bolus\s+given|loaded\s+with)\b/i.test(
+  return /\b(?:given|administered|infused|infusing|pushed|injected|started|commenced|running|received|nebuli[sz]ed|bolus\s+given|loaded\s+with)\b/i.test(
     masked
   );
 }
@@ -1719,6 +1719,286 @@ export function checkClinicalExtractionCompleteness(
   return { missingFacts, errors };
 }
 
+// ── Phase 3C.6: Strictly Lossless Pre-Validation Structural Normalizers ───────
+// Resolves verified benign structural variants emitted by legacy Claude models
+// (e.g. structured symptom/medication objects, numeric bedNo, array allergies,
+// lab alias `test` -> `name`) and empty-string wire placeholders ("") -> null
+// WITHOUT ever fabricating missing findings or silently discarding invalid data.
+
+function emptyStringToNullInPlace(obj: any, keys: readonly string[]): void {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+  for (const k of keys) {
+    if (typeof obj[k] === "string" && obj[k].trim() === "") {
+      obj[k] = null;
+    }
+  }
+}
+
+function normalizeLabArrayLossless(arr: any, normalizations: string[], pathLabel: string): void {
+  if (!Array.isArray(arr)) return;
+  for (let i = 0; i < arr.length; i++) {
+    const item = arr[i];
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const hasName = typeof item.name === "string" && item.name.trim().length > 0;
+    if (!hasName) {
+      for (const alias of ["test", "testName", "labName", "investigation"]) {
+        if (typeof item[alias] === "string" && item[alias].trim().length > 0) {
+          item.name = item[alias].trim();
+          delete item[alias];
+          normalizations.push(`${pathLabel}[${i}].${alias}->name`);
+          break;
+        }
+      }
+    }
+    emptyStringToNullInPlace(item, ["result", "value", "unit", "status", "timestamp"]);
+  }
+}
+
+function normalizeDrugArrayLossless(arr: any): void {
+  if (!Array.isArray(arr)) return;
+  for (const item of arr) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    emptyStringToNullInPlace(item, [
+      "dose",
+      "route",
+      "frequency",
+      "time",
+      "timeGiven",
+      "instruction",
+      "status",
+      "duration",
+      "indication",
+    ]);
+  }
+}
+
+function formatStructuredSymptomLossless(item: any): string | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const rawLabel = item.symptom ?? item.name ?? item.description;
+  if (typeof rawLabel !== "string" || !rawLabel.trim()) return null;
+  const label = rawLabel.trim();
+  const qualifiers: string[] = [];
+  for (const qk of ["severity", "duration", "onset", "character", "location", "details", "notes"]) {
+    if (typeof item[qk] === "string" && item[qk].trim()) {
+      qualifiers.push(item[qk].trim());
+    }
+  }
+  return qualifiers.length > 0 ? `${label} (${qualifiers.join(", ")})` : label;
+}
+
+function formatStructuredDischargeMedLossless(item: any): string | null {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+  const rawDrug = item.drug ?? item.drugName ?? item.name ?? item.medication;
+  if (typeof rawDrug !== "string" || !rawDrug.trim()) return null;
+  const parts: string[] = [rawDrug.trim()];
+  for (const k of ["dose", "route", "frequency", "duration", "instruction", "instructions", "notes"]) {
+    if (typeof item[k] === "string" && item[k].trim()) {
+      parts.push(item[k].trim());
+    }
+  }
+  return parts.join(" ");
+}
+
+export function normalizeCaseSheetOutputLossless(parsed: any): {
+  normalized: any;
+  normalizations: string[];
+} {
+  const normalizations: string[] = [];
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { normalized: parsed, normalizations };
+  }
+  const cloned = JSON.parse(JSON.stringify(parsed));
+
+  emptyStringToNullInPlace(cloned, [
+    "chiefComplaint",
+    "presentingComplaint",
+    "hpi",
+    "allergies",
+    "pastHistory",
+    "disposition",
+    "diagnosis",
+    "provisionalDiagnosis",
+  ]);
+  emptyStringToNullInPlace(cloned.demographics, ["ageUnit", "sex"]);
+  emptyStringToNullInPlace(cloned.vitals, [
+    "hr",
+    "bp",
+    "rr",
+    "spo2",
+    "o2Delivery",
+    "temp",
+    "grbs",
+    "gcs",
+    "observedAt",
+  ]);
+  emptyStringToNullInPlace(cloned.primarySurvey, [
+    "airway",
+    "breathing",
+    "circulation",
+    "disability",
+    "exposure",
+  ]);
+  emptyStringToNullInPlace(cloned.secondarySurvey, [
+    "general",
+    "cvs",
+    "rs",
+    "abdomen",
+    "cns",
+    "psychologicalAssessment",
+  ]);
+
+  // Losslessly flatten structured symptom objects (e.g. Claude Haiku 4.5 `{ symptom, duration }`) -> string
+  if (Array.isArray(cloned.symptoms)) {
+    for (let i = 0; i < cloned.symptoms.length; i++) {
+      const s = cloned.symptoms[i];
+      if (s && typeof s === "object" && !Array.isArray(s)) {
+        const formatted = formatStructuredSymptomLossless(s);
+        if (formatted) {
+          cloned.symptoms[i] = formatted;
+          normalizations.push(`symptoms[${i}]:object->string`);
+        }
+        // Invalid/empty objects are intentionally left unnormalized so schema validation rejects them
+      }
+    }
+  }
+
+  normalizeLabArrayLossless(cloned.labs, normalizations, "labs");
+  normalizeDrugArrayLossless(cloned.drugs);
+  normalizeDrugArrayLossless(cloned.orderedMedications);
+
+  return { normalized: cloned, normalizations };
+}
+
+export function normalizeDischargeSummaryOutputLossless(parsed: any): {
+  normalized: any;
+  normalizations: string[];
+} {
+  const normalizations: string[] = [];
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { normalized: parsed, normalizations };
+  }
+  const cloned = JSON.parse(JSON.stringify(parsed));
+
+  emptyStringToNullInPlace(cloned, [
+    "ageUnit",
+    "gender",
+    "allergy",
+    "allergies",
+    "hpi",
+    "pastHistory",
+    "familyGynaeHistory",
+    "lmp",
+    "generalAndSystemicExam",
+    "investigationsSummary",
+    "treatmentSummary",
+    "conditionAtDischarge",
+    "followUpAdvice",
+    "returnPrecautions",
+  ]);
+  emptyStringToNullInPlace(cloned.vitalsOnArrival, ["hr", "bp", "rr", "spo2", "o2Delivery", "temp"]);
+  emptyStringToNullInPlace(cloned.vitalsAtDischarge, ["hr", "bp", "rr", "spo2", "o2Delivery", "temp"]);
+  emptyStringToNullInPlace(cloned.primarySurvey, [
+    "airway",
+    "breathing",
+    "circulation",
+    "disability",
+    "exposure",
+  ]);
+
+  // Losslessly flatten structured discharge medication objects (e.g. Claude Sonnet 4.6) -> string
+  if (Array.isArray(cloned.dischargeMedications)) {
+    for (let i = 0; i < cloned.dischargeMedications.length; i++) {
+      const item = cloned.dischargeMedications[i];
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const formatted = formatStructuredDischargeMedLossless(item);
+        if (formatted) {
+          cloned.dischargeMedications[i] = formatted;
+          normalizations.push(`dischargeMedications[${i}]:object->string`);
+        }
+        // Unrecognized/empty objects remain untouched so schema validation rejects them
+      }
+    }
+  }
+
+  normalizeLabArrayLossless(cloned.investigations, normalizations, "investigations");
+  normalizeDrugArrayLossless(cloned.treatmentGiven);
+
+  return { normalized: cloned, normalizations };
+}
+
+export function normalizeHandoverOutputLossless(
+  taskId: "handover_parse" | "handover_compile" | "handover_refine",
+  parsed: any
+): { normalized: any; normalizations: string[] } {
+  const normalizations: string[] = [];
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { normalized: parsed, normalizations };
+  }
+  const cloned = JSON.parse(JSON.stringify(parsed));
+  emptyStringToNullInPlace(cloned, ["shiftSummary"]);
+
+  const listKey = taskId === "handover_parse" ? "patients" : "rows";
+  if (Array.isArray(cloned[listKey])) {
+    for (let i = 0; i < cloned[listKey].length; i++) {
+      const row = cloned[listKey][i];
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+
+      // Lossless numeric bedNo -> string (e.g. Claude Haiku 4.5 `bedNo: 1` -> `"1"`)
+      if (typeof row.bedNo === "number" && Number.isFinite(row.bedNo)) {
+        row.bedNo = String(row.bedNo);
+        normalizations.push(`${listKey}[${i}].bedNo:number->string`);
+      }
+
+      // Lossless array allergies -> null (when empty []) or comma-joined string (never fabricates NKDA!)
+      if (Array.isArray(row.allergies)) {
+        if (row.allergies.length === 0) {
+          row.allergies = null;
+          normalizations.push(`${listKey}[${i}].allergies:emptyArray->null`);
+        } else if (row.allergies.every((a: any) => typeof a === "string" && a.trim().length > 0)) {
+          row.allergies = row.allergies.map((a: string) => a.trim()).join(", ");
+          normalizations.push(`${listKey}[${i}].allergies:stringArray->string`);
+        }
+        // Arrays containing non-strings/empty values stay untouched so schema validation rejects them
+      }
+
+      emptyStringToNullInPlace(row, [
+        "id",
+        "ageSex",
+        "triage",
+        "triageCategory",
+        "allergies",
+        "diagnosis",
+        "provisionalDiagnosis",
+        "summary",
+        "clinicalSummary",
+        "o2Delivery",
+        "progressNotes",
+        "disposition",
+      ]);
+      emptyStringToNullInPlace(row.vitals, [
+        "hr",
+        "bp",
+        "rr",
+        "spo2",
+        "o2Delivery",
+        "temp",
+        "grbs",
+        "gcs",
+        "painScore",
+        "timestamp",
+      ]);
+
+      normalizeLabArrayLossless(row.investigations, normalizations, `${listKey}[${i}].investigations`);
+      normalizeLabArrayLossless(row.labs, normalizations, `${listKey}[${i}].labs`);
+      normalizeDrugArrayLossless(row.treatmentGiven);
+      normalizeDrugArrayLossless(row.medicationsOrdered);
+      normalizeDrugArrayLossless(row.infusions);
+    }
+  }
+
+  return { normalized: cloned, normalizations };
+}
+
 // ── Task 1: Case Sheet & MATE Clinical Extraction Validator ─────────────────
 
 export function validateCaseSheetExtractionOutput(
@@ -1730,6 +2010,9 @@ export function validateCaseSheetExtractionOutput(
   const warnings: string[] = [];
   const sourceCorrections: string[] = [];
   const schema = getTaskSchema("case_sheet_extract")!;
+
+  const { normalized } = normalizeCaseSheetOutputLossless(parsed);
+  parsed = normalized;
 
   // AI-02: Complete runtime JSON schema validation
   errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
@@ -1853,6 +2136,9 @@ export function validateDischargeSummaryOutput(
   const errors: string[] = [];
   const warnings: string[] = [];
   const schema = getTaskSchema("discharge_summary")!;
+
+  const { normalized } = normalizeDischargeSummaryOutputLossless(parsed);
+  parsed = normalized;
 
   // AI-02: Complete runtime schema validation
   errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));
@@ -2348,6 +2634,9 @@ export function validateHandoverOutput(
   const errors: string[] = [];
   const warnings: string[] = [];
   const schema = getTaskSchema(taskId)!;
+
+  const { normalized } = normalizeHandoverOutputLossless(taskId, parsed);
+  parsed = normalized;
 
   // AI-12 & AI-02: Strict runtime JSON schema validation (catches patients as string, primitive array items, malformed nested structures)
   errors.push(...validateAgainstJsonSchema(parsed, schema.jsonSchema, "$"));

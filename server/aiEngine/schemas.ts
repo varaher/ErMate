@@ -770,7 +770,7 @@ export function toProviderJsonSchema(
     return projectForGoogle(schema, depth);
   }
   if (provider === "anthropic") {
-    return projectForAnthropic(schema, depth);
+    return projectForAnthropic(schema, depth).schema;
   }
   // OpenAI Responses API & Chat Completions support standard JSON Schema directly
   return cloneCleanSchema(schema, depth);
@@ -787,25 +787,223 @@ function cloneCleanSchema(node: any, depth: number): any {
   return out;
 }
 
-function projectForAnthropic(node: any, depth: number, keyName?: string): any {
-  if (!node || typeof node !== "object" || depth > 16) return { type: "string" };
+export interface AnthropicSchemaComplexityMetrics {
+  optionalParameters: number;
+  unionParameters: number;
+  objectCount: number;
+  totalProperties: number;
+  maxDepth: number;
+  byteLength: number;
+}
 
-  // Handle `anyOf` unions compactly so Anthropic's constrained-decoding grammar never explodes
+/**
+ * Official Anthropic Structured Outputs (`output_config.format`) compiled-grammar limits.
+ * Keeping projected wire schemas strictly within these caps prevents HTTP 400
+ * "Schema is too complex for compilation" errors on Claude Haiku 5.5 and Sonnet 5.5
+ * without weakening ErMate's full canonical runtime validation (`validateAgainstJsonSchema`).
+ */
+export const ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS = {
+  maxOptionalParameters: 24,
+  maxUnionParameters: 16,
+  maxDepth: 12,
+  maxBytes: 12000,
+} as const;
+
+/**
+ * Redundant alias/legacy keys pruned ONLY from the Anthropic constrained-decoding wire projection.
+ * Every pruned alias has an active canonical primary key retained in the projection, and ALL
+ * canonical + alias keys remain fully accepted by runtime `TASK_SCHEMAS` & `validateAgainstJsonSchema`.
+ */
+const ANTHROPIC_WIRE_PRUNED_TOP_KEYS = new Set([
+  "presentingComplaint", // canonical: chiefComplaint
+  "provisionalDiagnosis", // canonical: diagnosis
+  "allergy", // canonical: allergies
+  "triageCategory", // canonical: triage
+  "clinicalSummary", // canonical: summary
+  "vitalsHistory", // canonical: vitals
+  "arrivalVitals", // canonical: vitals / vitalsOnArrival
+  "investigationsSent", // canonical: investigations
+  "secondaryAssessment", // canonical: secondarySurvey
+  "abcde", // canonical: primarySurvey
+  "sourceCaseId",
+  "sourceRevision",
+  "bystander",
+  "familyGynaeHistory",
+  "lmp",
+  "treatmentSummary", // canonical: treatmentGiven + courseInHospital
+  "investigationsSummary", // canonical: investigations + courseInHospital
+  "sampleHistory", // canonical: symptoms + allergies + pastHistory + events
+  "ageMonths", // canonical: age + ageUnit='months'
+  "ageDays", // canonical: age + ageUnit='days'
+  "psychologicalAssessment", // omitted unless explicitly documented; prevents adult psych leak in pediatrics
+]);
+
+const ANTHROPIC_WIRE_PRUNED_NESTED_KEYS = new Set([
+  "name_alias",
+  "indication",
+  "duration",
+  "orderTime",
+  "resultTime",
+  "referenceRange",
+  "flag",
+  "isAbnormal",
+  "bpSys",
+  "bpDia",
+  "sbp",
+  "dbp",
+  "gcsTotal",
+  "o2delivery",
+]);
+
+/**
+ * Object sub-trees that MUST remain optional in the Anthropic wire schema so Claude is never
+ * forced to emit an undocumented exam/survey/vitals/demographics section (mitigates AI-06 fabrication).
+ */
+const ANTHROPIC_OPTIONAL_OBJECT_KEYS = new Set([
+  "demographics",
+  "vitals",
+  "primarySurvey",
+  "secondarySurvey",
+  "vitalsOnArrival",
+  "vitalsAtDischarge",
+  "patientReference",
+]);
+
+/**
+ * Individual exam/survey fields kept optional inside primarySurvey & secondarySurvey so omitted
+ * assessments are simply left out rather than filled with invented "Patent"/"Normal" values.
+ */
+const ANTHROPIC_OPTIONAL_EXAM_KEYS = new Set([
+  "airway",
+  "breathing",
+  "circulation",
+  "disability",
+  "exposure",
+  "general",
+  "cvs",
+  "rs",
+  "abdomen",
+  "cns",
+]);
+
+/**
+ * Purely numeric optional scalar fields (kept as optional `number` — 0 unions, 1 optional slot each).
+ */
+const ANTHROPIC_OPTIONAL_NUMERIC_KEYS = new Set([
+  "age",
+  "weightKg",
+  "relativeIndex",
+  "reminderMinutes",
+]);
+
+/**
+ * Optional scalar keys inside MATE task/interpret envelopes.
+ */
+const ANTHROPIC_OPTIONAL_SCALAR_KEYS = new Set([
+  "clarificationQuestion",
+  "section",
+  "targetTab",
+  "dependsOnPreviousTask",
+]);
+
+function projectAnthropicScalar(
+  node: any,
+  keyName?: string
+): { schema: Record<string, any>; keepOptional: boolean } {
+  const rawTypes = Array.isArray(node.type)
+    ? node.type.filter((t: any) => typeof t === "string")
+    : typeof node.type === "string"
+      ? [node.type]
+      : [];
+  const nonNullTypes = rawTypes.filter((t: string) => t !== "null");
+
+  // Enum node: keep single non-null string enum (or required string with empty-string allowance if nullable)
+  if (Array.isArray(node.enum)) {
+    const nonNullEnum = node.enum.filter((v: any) => v !== null && v !== undefined);
+    const hasNull = rawTypes.includes("null") || node.enum.includes(null);
+    const baseType = nonNullTypes[0] || "string";
+    if (baseType === "string" && nonNullEnum.length > 0 && nonNullEnum.length <= 16) {
+      if (hasNull) {
+        // Optional single-type enum avoids union explosion while keeping enum strictness
+        return {
+          schema: { type: "string", enum: nonNullEnum },
+          keepOptional: true,
+        };
+      }
+      return {
+        schema: { type: "string", enum: nonNullEnum },
+        keepOptional: false,
+      };
+    }
+  }
+
+  // Pure numeric optional fields (age, weightKg, relativeIndex, reminderMinutes)
+  if (
+    keyName &&
+    ANTHROPIC_OPTIONAL_NUMERIC_KEYS.has(keyName) &&
+    nonNullTypes.includes("number") &&
+    !nonNullTypes.includes("string")
+  ) {
+    return { schema: { type: "number" }, keepOptional: true };
+  }
+
+  // Boolean fields (e.g. needsClarification, dependsOnPreviousTask)
+  if (nonNullTypes.includes("boolean") && nonNullTypes.length === 1) {
+    const isOpt = Boolean(keyName && ANTHROPIC_OPTIONAL_SCALAR_KEYS.has(keyName));
+    return { schema: { type: "boolean" }, keepOptional: isOpt };
+  }
+
+  // Integer / pure number required fields
+  if ((nonNullTypes.includes("integer") || nonNullTypes.includes("number")) && !nonNullTypes.includes("string")) {
+    const t = nonNullTypes.includes("integer") ? "integer" : "number";
+    return { schema: { type: t }, keepOptional: rawTypes.includes("null") };
+  }
+
+  // Optional exam fields or explicit optional MATE scalar fields -> single string, omitted if undocumented
+  if (
+    keyName &&
+    (ANTHROPIC_OPTIONAL_EXAM_KEYS.has(keyName) || ANTHROPIC_OPTIONAL_SCALAR_KEYS.has(keyName))
+  ) {
+    return {
+      schema: { type: "string" },
+      keepOptional: true,
+    };
+  }
+
+  // All other scalar / NUM_OR_STR_OR_NULL fields -> single required string ("" when undocumented).
+  // Pre-validation lossless normalizers convert whitespace-only "" -> null on nullable fields before
+  // canonical schema & clinical safety validation run. This eliminates 60–90 union branches per schema.
+  const out: Record<string, any> = { type: "string" };
+  return { schema: out, keepOptional: false };
+}
+
+function projectForAnthropic(
+  node: any,
+  depth: number,
+  keyName?: string,
+  parentKey?: string
+): { schema: Record<string, any>; keepOptional: boolean } {
+  if (!node || typeof node !== "object" || depth > 10) {
+    return { schema: { type: "string" }, keepOptional: false };
+  }
+
+  // Collapse anyOf unions to their canonical primary branch (0 union branches in Anthropic wire grammar)
   if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+    // Special case: primarySurvey sub-fields (airway/breathing/circulation/disability/exposure) accept
+    // string | object | null in canonical schema; projecting as optional single string prevents
+    // nested object grammar explosion AND avoids nudging fabrication of undocumented assessments.
+    if (parentKey === "primarySurvey" && keyName && ANTHROPIC_OPTIONAL_EXAM_KEYS.has(keyName)) {
+      return {
+        schema: { type: "string" },
+        keepOptional: true,
+      };
+    }
     const { branch, nullable } = pickCanonicalUnionBranch(node.anyOf, keyName);
-    const projected = projectForAnthropic(branch, depth + 1, keyName);
-    if (!nullable) return projected;
-    if (projected.anyOf) {
-      const hasNull = projected.anyOf.some((b: any) => b?.type === "null");
-      return hasNull ? projected : { anyOf: [...projected.anyOf, { type: "null" }] };
-    }
-    if (typeof projected.type === "string" && projected.type !== "object" && !projected.enum) {
-      return { ...projected, type: [projected.type, "null"] };
-    }
-    if (Array.isArray(projected.type) && !projected.type.includes("object") && !projected.enum) {
-      return projected.type.includes("null") ? projected : { ...projected, type: [...projected.type, "null"] };
-    }
-    return { anyOf: [projected, { type: "null" }] };
+    const projected = projectForAnthropic(branch, depth + 1, keyName, parentKey);
+    const keepOptional =
+      projected.keepOptional ||
+      Boolean(nullable && keyName && (ANTHROPIC_OPTIONAL_OBJECT_KEYS.has(keyName) || ANTHROPIC_OPTIONAL_EXAM_KEYS.has(keyName)));
+    return { schema: projected.schema, keepOptional };
   }
 
   const rawTypes = Array.isArray(node.type)
@@ -816,140 +1014,229 @@ function projectForAnthropic(node: any, depth: number, keyName?: string): any {
   const hasNull = rawTypes.includes("null");
   const nonNullTypes = rawTypes.filter((t: string) => t !== "null");
 
-  // Multi-type containing "object" (e.g. ["object", "null"] or ["object", "string", "null"])
-  // MUST be represented via `anyOf` with a strict object branch (`additionalProperties: false`).
+  // Special case: presentingComplaints / dischargeMedications (string | string[] | null) -> required string[]
+  if (
+    nonNullTypes.includes("array") &&
+    nonNullTypes.includes("string") &&
+    keyName &&
+    /^(?:presentingComplaints|dischargeMedications|pendingTasks|investigations)$/i.test(keyName)
+  ) {
+    const items = node.items
+      ? projectForAnthropic(node.items, depth + 1, keyName, keyName).schema
+      : { type: "string" };
+    return {
+      schema: { type: "array", items },
+      keepOptional: false,
+    };
+  }
+
+  // PrimarySurvey fields that allow ["object", "string", "null"] -> optional single string
+  if (parentKey === "primarySurvey" && keyName && ANTHROPIC_OPTIONAL_EXAM_KEYS.has(keyName)) {
+    return {
+      schema: { type: "string" },
+      keepOptional: true,
+    };
+  }
+
+  // Object node -> strict object with additionalProperties: false, pruned aliases, bounded optionals
   if (nonNullTypes.includes("object")) {
     const rawProps =
       node.properties && typeof node.properties === "object" && Object.keys(node.properties).length > 0
         ? node.properties
         : resolveOpenObjectProperties(keyName);
     const properties: Record<string, any> = {};
+    const required: string[] = [];
+    const canonicalRequired = new Set(Array.isArray(node.required) ? node.required : []);
+    const isDrugObj = Boolean(
+      keyName && /^(?:drugs|orderedMedications|treatmentGiven|medicationsOrdered|infusions)$/i.test(keyName)
+    );
+    const hasDrugName = isDrugObj && "drugName" in rawProps;
+    const isEntityRoot = depth <= 1 || parentKey === "patients" || parentKey === "rows";
+
     for (const [propKey, propSchema] of Object.entries(rawProps)) {
-      properties[propKey] = projectForAnthropic(propSchema, depth + 1, propKey);
+      if (isEntityRoot && ANTHROPIC_WIRE_PRUNED_TOP_KEYS.has(propKey)) continue;
+      if (depth > 1 && ANTHROPIC_WIRE_PRUNED_NESTED_KEYS.has(propKey)) continue;
+      if (hasDrugName && propKey === "name") continue; // redundant alias for drugName
+
+      const projectedProp = projectForAnthropic(propSchema, depth + 1, propKey, keyName);
+      properties[propKey] = projectedProp.schema;
+
+      // Mark required unless explicitly kept optional (exam domains, optional sub-objects, numeric optionals, MATE optionals)
+      if (canonicalRequired.has(propKey) || !projectedProp.keepOptional) {
+        required.push(propKey);
+      }
     }
-    const objBranch: Record<string, any> = {
+
+    const objSchema: Record<string, any> = {
       type: "object",
       properties,
       additionalProperties: false,
     };
-    if (Array.isArray(node.required) && node.required.length > 0) {
-      const req = node.required.filter((r: string) => r in properties);
-      if (req.length > 0) objBranch.required = req;
+    if (required.length > 0) {
+      objSchema.required = required;
     }
 
-    if (!hasNull && nonNullTypes.length === 1) {
-      return objBranch;
-    }
-    const variants: any[] = [objBranch];
-    for (const extraType of nonNullTypes) {
-      if (extraType === "object") continue;
-      if (extraType === "array") {
-        variants.push({
-          type: "array",
-          items: node.items ? projectForAnthropic(node.items, depth + 1, keyName) : { type: "string" },
-        });
-      } else {
-        variants.push({ type: extraType });
-      }
-    }
-    if (hasNull) variants.push({ type: "null" });
-    return { anyOf: variants };
+    const keepObjOptional = Boolean(
+      depth > 0 &&
+        keyName &&
+        (ANTHROPIC_OPTIONAL_OBJECT_KEYS.has(keyName) || (hasNull && depth === 1 && !/^(?:patients|rows|tasks)$/i.test(keyName)))
+    );
+    return { schema: objSchema, keepOptional: keepObjOptional };
   }
 
-  // Array node (optionally nullable)
+  // Array node -> single required array ([] when empty, 0 unions, 0 optional params)
   if (nonNullTypes.includes("array")) {
-    const items = node.items ? projectForAnthropic(node.items, depth + 1, keyName) : { type: "string" };
-    const arrBranch: Record<string, any> = { type: "array", items };
-    return hasNull ? { anyOf: [arrBranch, { type: "null" }] } : arrBranch;
+    const items = node.items
+      ? projectForAnthropic(node.items, depth + 1, keyName, keyName).schema
+      : { type: "string" };
+    return {
+      schema: { type: "array", items },
+      keepOptional: false,
+    };
   }
 
-  // Enum node: keep enum values clean and split null into anyOf
-  if (Array.isArray(node.enum)) {
-    const nonNullEnum = node.enum.filter((v: any) => v !== null && v !== undefined);
-    const baseType = nonNullTypes[0] || "string";
-    const enumBranch: Record<string, any> = { type: baseType, enum: nonNullEnum };
-    if (hasNull || node.enum.includes(null)) {
-      return { anyOf: [enumBranch, { type: "null" }] };
-    }
-    return enumBranch;
-  }
-
-  // Primitive scalar (or union of scalars such as number | string | null)
-  const out: Record<string, any> = {};
-  if (nonNullTypes.length > 0) {
-    // Prefer single primitive or [primitive, "null"] for compact Anthropic grammar
-    const primaryScalar =
-      nonNullTypes.includes("string") && nonNullTypes.includes("number")
-        ? ["number", "string"]
-        : [nonNullTypes[0]];
-    const finalTypes = hasNull ? [...primaryScalar, "null"] : primaryScalar;
-    out.type = finalTypes.length === 1 ? finalTypes[0] : finalTypes;
-  } else if (hasNull) {
-    out.type = "null";
-  } else {
-    out.type = "string";
-  }
-
-  for (const [k, v] of Object.entries(node)) {
-    if (v === undefined || k === "type" || k === "additionalProperties" || ANTHROPIC_STRIPPED_KEYWORDS.has(k)) continue;
-    if (k === "description" && typeof v === "string") out[k] = v;
-  }
-  return out;
+  return projectAnthropicScalar(node, keyName);
 }
 
 /**
- * Audits a projected JSON Schema for strict Anthropic `output_config.format.schema` compliance.
+ * Measures compiled-grammar complexity metrics for an Anthropic `output_config.format.schema`.
+ */
+export function measureAnthropicSchemaComplexity(schema: any): AnthropicSchemaComplexityMetrics {
+  let optionalParameters = 0;
+  let unionParameters = 0;
+  let objectCount = 0;
+  let totalProperties = 0;
+  let maxDepth = 0;
+
+  const walk = (node: any, depth: number) => {
+    if (!node || typeof node !== "object") return;
+    if (depth > maxDepth) maxDepth = depth;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (Array.isArray(node.anyOf) && node.anyOf.length > 0) {
+      unionParameters += 1;
+      for (const b of node.anyOf) walk(b, depth + 1);
+      return;
+    }
+    if (Array.isArray(node.type) && node.type.length > 1) {
+      unionParameters += 1;
+    }
+    if (node.type === "object") {
+      objectCount += 1;
+      const props = node.properties && typeof node.properties === "object" ? node.properties : {};
+      const reqSet = new Set(Array.isArray(node.required) ? node.required : []);
+      const propKeys = Object.keys(props);
+      totalProperties += propKeys.length;
+      for (const k of propKeys) {
+        if (!reqSet.has(k)) optionalParameters += 1;
+        walk(props[k], depth + 1);
+      }
+    }
+    if (node.items) {
+      walk(node.items, depth + 1);
+    }
+  };
+
+  walk(schema, 0);
+  const byteLength = Buffer.byteLength(JSON.stringify(schema ?? {}), "utf8");
+  return {
+    optionalParameters,
+    unionParameters,
+    objectCount,
+    totalProperties,
+    maxDepth,
+    byteLength,
+  };
+}
+
+/**
+ * Audits a projected JSON Schema for strict Anthropic `output_config.format.schema` compliance
+ * AND compiled-grammar complexity budgets (`optionalParameters <= 24`, `unionParameters <= 16`).
  * Returns an empty array when compliant, or explicit path-scoped violation messages.
  */
 export function auditAnthropicSchemaCompliance(node: any, path: string = "$"): string[] {
   const violations: string[] = [];
   if (!node || typeof node !== "object") return violations;
-  if (Array.isArray(node)) {
-    node.forEach((item, idx) => violations.push(...auditAnthropicSchemaCompliance(item, `${path}[${idx}]`)));
-    return violations;
-  }
 
-  for (const kw of ANTHROPIC_STRIPPED_KEYWORDS) {
-    if (kw in node) {
-      violations.push(`${path}: unsupported Anthropic schema keyword "${kw}".`);
+  const walk = (cur: any, curPath: string) => {
+    if (!cur || typeof cur !== "object") return;
+    if (Array.isArray(cur)) {
+      cur.forEach((item, idx) => walk(item, `${curPath}[${idx}]`));
+      return;
     }
-  }
 
-  const types = Array.isArray(node.type) ? node.type : typeof node.type === "string" ? [node.type] : [];
-  if (Array.isArray(node.type) && types.includes("object")) {
-    violations.push(`${path}: multi-type array containing "object" must use anyOf instead of type: ${JSON.stringify(node.type)}.`);
-  }
-  if (node.type === "object") {
-    if (node.additionalProperties !== false) {
-      violations.push(`${path}: object schema must explicitly set additionalProperties: false.`);
+    for (const kw of ANTHROPIC_STRIPPED_KEYWORDS) {
+      if (kw in cur) {
+        violations.push(`${curPath}: unsupported Anthropic schema keyword "${kw}".`);
+      }
     }
-    if (!node.properties || typeof node.properties !== "object" || Object.keys(node.properties).length === 0) {
-      violations.push(`${path}: object schema must define non-empty properties.`);
+
+    const types = Array.isArray(cur.type) ? cur.type : typeof cur.type === "string" ? [cur.type] : [];
+    if (Array.isArray(cur.type) && types.includes("object")) {
+      violations.push(
+        `${curPath}: multi-type array containing "object" must use anyOf instead of type: ${JSON.stringify(cur.type)}.`
+      );
     }
-    if (Array.isArray(node.required) && node.properties) {
-      for (const reqKey of node.required) {
-        if (!(reqKey in node.properties)) {
-          violations.push(`${path}: required key "${reqKey}" is missing from properties.`);
+    if (cur.type === "object") {
+      if (cur.additionalProperties !== false) {
+        violations.push(`${curPath}: object schema must explicitly set additionalProperties: false.`);
+      }
+      if (!cur.properties || typeof cur.properties !== "object" || Object.keys(cur.properties).length === 0) {
+        violations.push(`${curPath}: object schema must define non-empty properties.`);
+      }
+      if (Array.isArray(cur.required) && cur.properties) {
+        for (const reqKey of cur.required) {
+          if (!(reqKey in cur.properties)) {
+            violations.push(`${curPath}: required key "${reqKey}" is missing from properties.`);
+          }
         }
       }
     }
-  }
-  if (node.anyOf && ("type" in node || "properties" in node || "additionalProperties" in node)) {
-    violations.push(`${path}: anyOf node must not mix sibling type/properties/additionalProperties.`);
-  }
-  if (node.properties && typeof node.properties === "object") {
-    for (const [k, v] of Object.entries(node.properties)) {
-      violations.push(...auditAnthropicSchemaCompliance(v, `${path}.${k}`));
+    if (cur.anyOf && ("type" in cur || "properties" in cur || "additionalProperties" in cur)) {
+      violations.push(`${curPath}: anyOf node must not mix sibling type/properties/additionalProperties.`);
+    }
+    if (cur.properties && typeof cur.properties === "object") {
+      for (const [k, v] of Object.entries(cur.properties)) {
+        walk(v, `${curPath}.${k}`);
+      }
+    }
+    if (cur.items) {
+      walk(cur.items, `${curPath}[]`);
+    }
+    if (Array.isArray(cur.anyOf)) {
+      cur.anyOf.forEach((b: any, idx: number) => walk(b, `${curPath}.anyOf[${idx}]`));
+    }
+  };
+
+  walk(node, path);
+
+  // Enforce Anthropic's compiled-grammar complexity limits at root
+  if (path === "$") {
+    const metrics = measureAnthropicSchemaComplexity(node);
+    if (metrics.optionalParameters > ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxOptionalParameters) {
+      violations.push(
+        `$: Anthropic optional parameter budget exceeded (${metrics.optionalParameters} > ${ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxOptionalParameters}).`
+      );
+    }
+    if (metrics.unionParameters > ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxUnionParameters) {
+      violations.push(
+        `$: Anthropic union/anyOf parameter budget exceeded (${metrics.unionParameters} > ${ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxUnionParameters}).`
+      );
+    }
+    if (metrics.maxDepth > ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxDepth) {
+      violations.push(
+        `$: Anthropic schema depth exceeded (${metrics.maxDepth} > ${ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxDepth}).`
+      );
+    }
+    if (metrics.byteLength > ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxBytes) {
+      violations.push(
+        `$: Anthropic projected schema byte size exceeded (${metrics.byteLength} > ${ANTHROPIC_SCHEMA_COMPLEXITY_LIMITS.maxBytes}).`
+      );
     }
   }
-  if (node.items) {
-    violations.push(...auditAnthropicSchemaCompliance(node.items, `${path}[]`));
-  }
-  if (Array.isArray(node.anyOf)) {
-    node.anyOf.forEach((b: any, idx: number) =>
-      violations.push(...auditAnthropicSchemaCompliance(b, `${path}.anyOf[${idx}]`))
-    );
-  }
+
   return violations;
 }
 
